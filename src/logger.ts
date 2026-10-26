@@ -1,5 +1,6 @@
 import type { IncomingMessage } from './onebot/normalize.ts';
 import type { ConnectionStatus } from './onebot/types.ts';
+import type { Todo } from './domain.ts';
 
 export interface Logger {
   message(msg: IncomingMessage): void;
@@ -7,6 +8,10 @@ export interface Logger {
   error(message: string): void;
   status(status: ConnectionStatus): void;
   info(message: string): void;
+  /** 一条待办已入库 */
+  todo(todo: Todo): void;
+  /** 一批消息被攒批/抽取后的结果 */
+  batch(line: string): void;
 }
 
 /** 把文本压成单行，避免一条日志跨多行破坏日志结构 */
@@ -31,6 +36,14 @@ export function createLogger(write: (line: string) => void): Logger {
     },
     info(message: string): void {
       write(`[INFO] ${oneLine(message)}`);
+    },
+    todo(todo: Todo): void {
+      const due = todo.dueAt === null ? '无截止' : todo.dueAt;
+      const review = todo.needsReview ? ' | 待确认' : '';
+      write(`[待办] #${todo.id} ${oneLine(todo.title)} | ${due}${review}`);
+    },
+    batch(line: string): void {
+      write(`[批次] ${oneLine(line)}`);
     },
   };
 }

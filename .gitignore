@@ -33,5 +33,11 @@ build/
 out/
 *.tsbuildinfo
 
+# 本地运行时数据：SQLite 数据库、WAL 与日志，不应进版本库
+data/
+*.db
+*.db-shm
+*.db-wal
+
 # Scratch
 .scratch/

@@ -1,3 +1,14 @@
+import { isValidTimeZone } from './time.ts';
+
+/** AI 服务配置。未配置时整条管道降级为规则抽取。 */
+export interface AiConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  /** 单次调用超时（毫秒） */
+  timeoutMs: number;
+}
+
 export interface Config {
   /** NapCat 反向 WS 连接的监听端口 */
   onebotPort: number;
@@ -5,8 +16,20 @@ export interface Config {
   onebotToken: string;
   /** 关注群号白名单 */
   watchedGroupIds: Set<string>;
-  /** 面板端口（里程碑 1 未使用） */
+  /** 面板端口（里程碑 2 仍未使用） */
   httpPort: number;
+  /** 数据库目录；`:memory:` 表示内存库（测试用） */
+  dataDir: string;
+  /** 时区，决定相对时间换算与展示 */
+  timeZone: string;
+  /** 攒批条数阈值：同群攒够这么多条即送抽取 */
+  batchMaxCount: number;
+  /** 攒批时间上限（毫秒）：首批到点即送抽取 */
+  batchMaxWaitMs: number;
+  /** 去重窗口（毫秒） */
+  dedupWindowMs: number;
+  /** AI 配置；null 表示未配置，走规则抽取 */
+  ai: AiConfig | null;
 }
 
 export interface LoadResult {
@@ -16,6 +39,12 @@ export interface LoadResult {
 
 const DEFAULT_ONEBOT_PORT = 16700;
 const DEFAULT_HTTP_PORT = 8787;
+const DEFAULT_DATA_DIR = 'data';
+const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
+const DEFAULT_BATCH_MAX_COUNT = 30;
+const DEFAULT_BATCH_MAX_WAIT_MS = 3 * 60 * 1000;
+const DEFAULT_DEDUP_WINDOW_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_AI_TIMEOUT_MS = 60 * 1000;
 
 export function loadConfig(env: Record<string, string | undefined>): LoadResult {
   const errors: string[] = [];
@@ -41,9 +70,63 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
     return n;
   };
 
+  /** 正整数配置项。min 为下界（含）。 */
+  const positiveInt = (key: string, fallback: number, min: number): number => {
+    const raw = env[key];
+    if (raw === undefined || raw.trim() === '') return fallback;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < min) {
+      errors.push(`配置 ${key} 必须是不小于 ${min} 的整数，当前为 "${raw}"`);
+      return fallback;
+    }
+    return n;
+  };
+
+  const optional = (key: string): string | undefined => {
+    const raw = env[key];
+    if (raw === undefined || raw.trim() === '') return undefined;
+    return raw.trim();
+  };
+
   const onebotToken = required('ONEBOT_ACCESS_TOKEN');
   const onebotPort = port('ONEBOT_WS_PORT', DEFAULT_ONEBOT_PORT);
   const httpPort = port('HTTP_PORT', DEFAULT_HTTP_PORT);
+
+  const dataDir = optional('DATA_DIR') ?? DEFAULT_DATA_DIR;
+  const timeZone = optional('TZ') ?? DEFAULT_TIME_ZONE;
+  if (!isValidTimeZone(timeZone)) {
+    errors.push(`配置 TZ 不是合法时区名，当前为 "${timeZone}"`);
+  }
+
+  const batchMaxCount = positiveInt('BATCH_MAX_COUNT', DEFAULT_BATCH_MAX_COUNT, 1);
+  const batchMaxWaitMs = positiveInt('BATCH_MAX_WAIT_MS', DEFAULT_BATCH_MAX_WAIT_MS, 1);
+  const dedupWindowMs = positiveInt('DEDUP_WINDOW_MS', DEFAULT_DEDUP_WINDOW_MS, 1);
+  const aiTimeoutMs = positiveInt('AI_TIMEOUT_MS', DEFAULT_AI_TIMEOUT_MS, 1);
+
+  // AI 是可选层：三项齐全才启用，缺任一项则整条管道走规则抽取。
+  // 不把 AI 设为必填，是为了让「只想先跑通读写链路」和测试环境都能启动。
+  const aiBaseUrl = optional('AI_BASE_URL');
+  const aiApiKey = optional('AI_API_KEY');
+  const aiModel = optional('AI_MODEL');
+  const aiParts = [aiBaseUrl, aiApiKey, aiModel].filter((p) => p !== undefined).length;
+
+  let ai: AiConfig | null = null;
+  if (aiParts === 3) {
+    ai = {
+      baseUrl: aiBaseUrl as string,
+      apiKey: aiApiKey as string,
+      model: aiModel as string,
+      timeoutMs: aiTimeoutMs,
+    };
+  } else if (aiParts > 0) {
+    // 配一半比不配更危险：会静默降级且没人知道。直接判配置错误。
+    const missing = [
+      aiBaseUrl === undefined ? 'AI_BASE_URL' : null,
+      aiApiKey === undefined ? 'AI_API_KEY' : null,
+      aiModel === undefined ? 'AI_MODEL' : null,
+    ].filter((k): k is string => k !== null);
+    errors.push(`AI 配置不完整，缺少 ${missing.join(', ')}（三项都填才启用 AI，否则请全部留空）`);
+  }
 
   const watchedGroupIds = new Set(
     (env.WATCHED_GROUP_IDS ?? '')
@@ -65,7 +148,18 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
   if (errors.length > 0) return { config: null, errors };
 
   return {
-    config: { onebotPort, onebotToken, watchedGroupIds, httpPort },
+    config: {
+      onebotPort,
+      onebotToken,
+      watchedGroupIds,
+      httpPort,
+      dataDir,
+      timeZone,
+      batchMaxCount,
+      batchMaxWaitMs,
+      dedupWindowMs,
+      ai,
+    },
     errors,
   };
 }

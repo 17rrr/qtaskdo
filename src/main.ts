@@ -1,7 +1,18 @@
-import { loadConfig } from './config.ts';
+import { loadConfig, type Config } from './config.ts';
 import { createLogger } from './logger.ts';
 import { createOneBotServer } from './onebot/server.ts';
 import { normalizeGroupMessage } from './onebot/normalize.ts';
+import { openStore, type Store } from './store/index.ts';
+import { createBatcher } from './pipeline/batcher.ts';
+import { createProcessor } from './pipeline/processor.ts';
+import { createAiExtractor, type Extractor } from './ai/extractor.ts';
+
+/**
+ * 里程碑 2：NapCat → 攒批 → 抽取（AI 或规则兜底）→ 去重 → SQLite。
+ *
+ * 与里程碑 1 的区别只在 main 的接线：四个既有模块（config / onebot/server /
+ * onebot/normalize / logger）保持接口不变，新能力全部挂在这里。
+ */
 
 async function main(): Promise<void> {
   const logger = createLogger((line) => {
@@ -19,6 +30,67 @@ async function main(): Promise<void> {
     return;
   }
 
+  const store = openStore({ dataDir: config.dataDir });
+  store.migrate();
+  store.syncWatchedGroups(config.watchedGroupIds);
+
+  const extractor: Extractor | null =
+    config.ai === null
+      ? null
+      : createAiExtractor({
+          baseUrl: config.ai.baseUrl,
+          apiKey: config.ai.apiKey,
+          model: config.ai.model,
+          timeoutMs: config.ai.timeoutMs,
+          timeZone: config.timeZone,
+          onUsage: (usage) => {
+            const tokens =
+              usage.promptTokens === null
+                ? 'token 未知'
+                : `token ${usage.promptTokens}+${usage.completionTokens ?? 0}`;
+            logger.info(`AI 调用完成：${usage.durationMs}ms，${tokens}`);
+          },
+        });
+
+  const processor = createProcessor({
+    store,
+    extractor,
+    timeZone: config.timeZone,
+    dedupWindowMs: config.dedupWindowMs,
+    onError: (message) => logger.error(message),
+    onInfo: (message) => logger.info(message),
+  });
+
+  const batcher = createBatcher({
+    maxCount: config.batchMaxCount,
+    maxWaitMs: config.batchMaxWaitMs,
+    onBatch: (event) => {
+      logger.batch(
+        `群 ${event.batch.groupId} 攒批 ${event.batch.messages.length} 条（${event.reason}）`,
+      );
+      void processor
+        .process(event.batch)
+        .then((result) => {
+          for (const todo of result.inserted) logger.todo(todo);
+          logger.batch(
+            `群 ${event.batch.groupId} 产出 ${result.inserted.length} 条待办，去重跳过 ${result.skipped} 条，来源 ${result.source}` +
+              (result.note === null ? '' : `（${result.note}）`),
+          );
+        })
+        .catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          logger.error(`处理批次失败：${message}`);
+        });
+    },
+  });
+
+  // 攒批的时间上限需要一个节拍器驱动；用单调递增的定时器而不是 sleep。
+  const tickTimer = setInterval(() => {
+    batcher.tick();
+  }, Math.min(config.batchMaxWaitMs, 1000));
+  // 定时器不应阻止进程退出。
+  tickTimer.unref();
+
   const server = createOneBotServer({
     port: config.onebotPort,
     token: config.onebotToken,
@@ -27,6 +99,7 @@ async function main(): Promise<void> {
       const result = normalizeGroupMessage(raw, config.watchedGroupIds);
       if (result.ok) {
         logger.message(result.message);
+        batcher.add(result.message);
       } else {
         logger.filtered(result.reason);
       }
@@ -38,11 +111,26 @@ async function main(): Promise<void> {
   const port = await server.start();
   logger.info(`OneBot WebSocket 已监听 127.0.0.1:${port}`);
   logger.info(`关注群：${[...config.watchedGroupIds].join(', ')}`);
+  logger.info(
+    config.ai === null
+      ? '未配置 AI，所有待办走规则抽取并标记「待确认」。'
+      : `AI 抽取已启用：${config.ai.model}`,
+  );
+  logger.info(
+    `攒批阈值：${config.batchMaxCount} 条 或 ${Math.round(config.batchMaxWaitMs / 1000)} 秒；去重窗口 ${Math.round(config.dedupWindowMs / 3600_000)} 小时。`,
+  );
   logger.info('请在 NapCat 中配置反向 WebSocket 指向上述地址。');
 
+  let stopped = false;
   const shutdown = (): void => {
+    if (stopped) return;
+    stopped = true;
     logger.info('收到退出信号，正在关闭…');
+    clearInterval(tickTimer);
+    // 未成批的消息在退出时丢弃（不落盘），符合 spec 7.2。
+    batcher.discard();
     void server.stop().then(() => {
+      store.close();
       process.exit(0);
     });
   };
@@ -56,3 +144,6 @@ main().catch((error: unknown) => {
   process.stderr.write(`[FATAL] ${message}\n`);
   process.exit(1);
 });
+
+/** 供测试读取实际使用的配置形状 */
+export type { Config };

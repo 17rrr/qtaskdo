@@ -2,7 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable } from 'node:stream';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { WebSocket } from 'ws';
+import { openStore } from '../src/store/index.ts';
 
 const TOKEN = 'test-token';
 const GROUP_ID = '111';
@@ -15,16 +19,22 @@ interface RunningServer {
   port: number;
   output: () => string;
   stop: () => Promise<void>;
+  /** 该进程使用的数据目录，用于直接查库验证 */
+  dataDir: string;
 }
 
 /** 启动真实进程，等它把端口打到 stdout 后返回。 */
-async function startServer(): Promise<RunningServer> {
+async function startServer(extraEnv: Record<string, string> = {}): Promise<RunningServer> {
+  // 每个用例一个独立数据目录，避免互相污染，也不写仓库里的 data/。
+  const dataDir = mkdtempSync(join(tmpdir(), 'qtaskdo-e2e-'));
   const child = spawn(process.execPath, ['--env-file-if-exists=.env', 'src/main.ts'], {
     env: {
       ...process.env,
       ONEBOT_ACCESS_TOKEN: TOKEN,
       WATCHED_GROUP_IDS: GROUP_ID,
       ONEBOT_WS_PORT: '0',
+      DATA_DIR: dataDir,
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -65,14 +75,23 @@ async function startServer(): Promise<RunningServer> {
   return {
     process: child,
     port,
+    dataDir,
     output: () => buffer,
     stop: () =>
       new Promise<void>((resolve) => {
-        if (child.exitCode !== null) {
+        const cleanup = (): void => {
+          try {
+            rmSync(dataDir, { recursive: true, force: true });
+          } catch {
+            // 目录可能已被其它用例清理，忽略。
+          }
           resolve();
+        };
+        if (child.exitCode !== null) {
+          cleanup();
           return;
         }
-        child.on('exit', () => resolve());
+        child.on('exit', cleanup);
         child.kill('SIGTERM');
       }),
   };
@@ -218,4 +237,283 @@ test('缺少必填配置时进程以非零码退出', async () => {
 
   assert.equal(code, 1);
   assert.ok(output.includes('ONEBOT_ACCESS_TOKEN'), `退出前的输出应提示缺失项：\n${output}`);
+});
+
+// ────────────────────────────────────────────────────────────
+// 里程碑 2：接缝一扩展到「消息进 → 待办入库」
+// ────────────────────────────────────────────────────────────
+
+/** 直接打开该进程写过的库，读回待办 —— 断言外部可观察结果而非日志。 */
+function readTodos(dataDir: string): Array<{ title: string; dueAt: string | null; needsReview: boolean; sourceGroupId: string | null }> {
+  const store = openStore({ dataDir });
+  store.migrate();
+  const todos = store.listTodos().map((t) => ({
+    title: t.title,
+    dueAt: t.dueAt,
+    needsReview: t.needsReview,
+    sourceGroupId: t.sourceGroupId,
+  }));
+  store.close();
+  return todos;
+}
+
+test('消息进 → 规则抽取 → 待办写入数据库', async () => {
+  // 攒批阈值调到 1 条，消息一到就成批；不配 AI，走规则兜底。
+  const server = await startServer({ BATCH_MAX_COUNT: '1' });
+  try {
+    const socket = await connect(server.port, TOKEN);
+    socket.send(JSON.stringify(groupMessageEvent()));
+
+    await waitForOutput(server, (out) => out.includes('[待办]'), 8000);
+
+    const todos = readTodos(server.dataDir);
+    assert.equal(todos.length, 1, `库里应有一条待办。输出：\n${server.output()}`);
+    const todo = todos[0];
+    assert.ok(todo);
+    assert.equal(todo.title, '报告交到群里');
+    // 消息时间 1761500000 = 2025-10-27T01:33:20Z，「明天下午三点前」→ 次日 15:00 上海
+    assert.equal(todo.dueAt, '2025-10-28T15:00:00+08:00');
+    assert.equal(todo.needsReview, true, '规则产出必须标记待确认');
+    assert.equal(todo.sourceGroupId, GROUP_ID);
+    socket.close();
+  } finally {
+    await server.stop();
+  }
+});
+
+test('攒批未达阈值时不入库', async () => {
+  const server = await startServer({ BATCH_MAX_COUNT: '5' });
+  try {
+    const socket = await connect(server.port, TOKEN);
+    socket.send(JSON.stringify(groupMessageEvent()));
+    // 等消息被接收（证明它进了管道），但没有成批
+    await waitForOutput(server, (out) => out.includes('[消息]'));
+
+    const todos = readTodos(server.dataDir);
+    assert.equal(todos.length, 0, '攒批阈值未到不应入库');
+    socket.close();
+  } finally {
+    await server.stop();
+  }
+});
+
+test('时间上限到点后自动成批入库', async () => {
+  // 条数阈值设很大，只靠时间上限触发（100ms）
+  const server = await startServer({ BATCH_MAX_COUNT: '100', BATCH_MAX_WAIT_MS: '100' });
+  try {
+    const socket = await connect(server.port, TOKEN);
+    socket.send(JSON.stringify(groupMessageEvent()));
+
+    await waitForOutput(server, (out) => out.includes('[待办]'), 8000);
+    assert.equal(readTodos(server.dataDir).length, 1);
+    socket.close();
+  } finally {
+    await server.stop();
+  }
+});
+
+test('超过攒批阈值的多条消息合并成一批', async () => {
+  const server = await startServer({ BATCH_MAX_COUNT: '2' });
+  try {
+    const socket = await connect(server.port, TOKEN);
+    socket.send(
+      JSON.stringify(
+        groupMessageEvent({
+          message_id: 2001,
+          message: [{ type: 'text', data: { text: '明天下午三点前把报告交到群里' } }],
+        }),
+      ),
+    );
+    socket.send(
+      JSON.stringify(
+        groupMessageEvent({
+          message_id: 2002,
+          message: [{ type: 'text', data: { text: '后天上午十点开会' } }],
+        }),
+      ),
+    );
+
+    await waitForOutput(server, (out) => out.includes('产出') && !out.includes('产出 0 条'), 8000);
+    const todos = readTodos(server.dataDir);
+    assert.ok(todos.length >= 2, `两条任务消息应各产出一条待办，实际 ${todos.length}。输出：\n${server.output()}`);
+    socket.close();
+  } finally {
+    await server.stop();
+  }
+});
+
+test('同一批里重复的待办被去重，只入库一条', async () => {
+  const server = await startServer({ BATCH_MAX_COUNT: '2' });
+  try {
+    const socket = await connect(server.port, TOKEN);
+    // 同一件事说两遍（标题归一化后相同）
+    for (const id of [3001, 3002]) {
+      socket.send(
+        JSON.stringify(
+          groupMessageEvent({
+            message_id: id,
+            message: [{ type: 'text', data: { text: '明天下午三点前把报告交到群里' } }],
+          }),
+        ),
+      );
+    }
+
+    await waitForOutput(server, (out) => out.includes('产出'), 8000);
+    const todos = readTodos(server.dataDir);
+    assert.equal(todos.length, 1, `重复待办应只入库一条，实际 ${todos.length}。输出：\n${server.output()}`);
+    socket.close();
+  } finally {
+    await server.stop();
+  }
+});
+
+test('非关注群的消息不会入库', async () => {
+  const server = await startServer({ BATCH_MAX_COUNT: '1' });
+  try {
+    const socket = await connect(server.port, TOKEN);
+    socket.send(
+      JSON.stringify(
+        groupMessageEvent({
+          group_id: 777,
+          message: [{ type: 'text', data: { text: '明天交报告' } }],
+        }),
+      ),
+    );
+
+    await waitForOutput(server, (out) => out.includes('group_not_watched'));
+    assert.equal(readTodos(server.dataDir).length, 0);
+    socket.close();
+  } finally {
+    await server.stop();
+  }
+});
+
+// ────────────────────────────────────────────────────────────
+// 里程碑 2：接缝一扩展到 AI 路径（假 AI HTTP 端点）
+// ────────────────────────────────────────────────────────────
+
+/** 起一个假的 OpenAI 兼容端点，按预设内容回包 */
+async function startFakeAi(content: string): Promise<{ baseUrl: string; stop: () => Promise<void> }> {
+  const { createServer } = await import('node:http');
+  const server = createServer((req, res) => {
+    if (req.method !== 'POST') {
+      res.writeHead(404).end();
+      return;
+    }
+    let body = '';
+    req.on('data', (chunk) => {
+      body += String(chunk);
+    });
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content } }],
+          usage: { prompt_tokens: 100, completion_tokens: 20 },
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  const port = typeof address === 'object' && address !== null ? address.port : 0;
+
+  return {
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    stop: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  };
+}
+
+test('配置了 AI 时走 AI 抽取，待办带置信度且不需复核', async () => {
+  const aiContent = JSON.stringify([
+    {
+      title: '交实验报告',
+      detail: '明天下午三点前交到群里',
+      due_at: '2025-10-28T15:00:00+08:00',
+      priority: 'high',
+      confidence: 0.93,
+      source_message_index: 0,
+      is_for_owner: true,
+    },
+  ]);
+  const ai = await startFakeAi(aiContent);
+  const server = await startServer({
+    BATCH_MAX_COUNT: '1',
+    AI_BASE_URL: ai.baseUrl,
+    AI_API_KEY: 'sk-test',
+    AI_MODEL: 'test-model',
+  });
+  try {
+    const socket = await connect(server.port, TOKEN);
+    socket.send(JSON.stringify(groupMessageEvent()));
+
+    await waitForOutput(server, (out) => out.includes('[待办]'), 8000);
+
+    const todos = readTodos(server.dataDir);
+    assert.equal(todos.length, 1, `AI 路径应入库一条。输出：\n${server.output()}`);
+    const todo = todos[0];
+    assert.ok(todo);
+    assert.equal(todo.title, '交实验报告', 'AI 给的标题不应被规则覆盖');
+    assert.equal(todo.dueAt, '2025-10-28T15:00:00+08:00');
+    assert.equal(todo.needsReview, false, 'AI 成功时不该标待确认');
+    socket.close();
+  } finally {
+    await server.stop();
+    await ai.stop();
+  }
+});
+
+test('AI 端点不可用时降级为规则抽取，信息不丢', async () => {
+  const ai = await startFakeAi('[]');
+  const server = await startServer({
+    BATCH_MAX_COUNT: '1',
+    // 指向一个已关闭端口，让 AI 调用必然失败
+    AI_BASE_URL: 'http://127.0.0.1:1/v1',
+    AI_API_KEY: 'sk-test',
+    AI_MODEL: 'test-model',
+  });
+  try {
+    const socket = await connect(server.port, TOKEN);
+    socket.send(JSON.stringify(groupMessageEvent()));
+
+    await waitForOutput(server, (out) => out.includes('[待办]'), 10_000);
+
+    const todos = readTodos(server.dataDir);
+    assert.equal(todos.length, 1, `降级后仍应有待办。输出：\n${server.output()}`);
+    assert.equal(todos[0]?.needsReview, true, '规则降级必须标记待确认');
+    socket.close();
+  } finally {
+    await server.stop();
+    await ai.stop();
+  }
+});
+
+test('AI 返回 is_for_owner=false 时不入库', async () => {
+  const ai = await startFakeAi(
+    JSON.stringify([{ title: '别人的事', is_for_owner: false, source_message_index: 0 }]),
+  );
+  const server = await startServer({
+    BATCH_MAX_COUNT: '1',
+    AI_BASE_URL: ai.baseUrl,
+    AI_API_KEY: 'sk-test',
+    AI_MODEL: 'test-model',
+  });
+  try {
+    const socket = await connect(server.port, TOKEN);
+    socket.send(JSON.stringify(groupMessageEvent()));
+
+    // 等批次处理完（产出 0 条）
+    await waitForOutput(server, (out) => out.includes('产出 0 条'), 8000);
+    assert.equal(readTodos(server.dataDir).length, 0);
+    socket.close();
+  } finally {
+    await server.stop();
+    await ai.stop();
+  }
 });
