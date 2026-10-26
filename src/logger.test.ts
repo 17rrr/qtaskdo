@@ -71,3 +71,23 @@ test('文本中的换行被压成空格，保证一行一条', () => {
   assert.equal(lines.length, 1);
   assert.ok(!lines[0]?.includes('\n'));
 });
+
+test('群名中的换行也被压成单行', () => {
+  const lines: string[] = [];
+  const log = createLogger((line) => lines.push(line));
+
+  log.message({
+    groupId: '111',
+    groupName: '第一行\n第二行',
+    senderId: '555',
+    senderName: '张三',
+    messageId: '1001',
+    text: '交报告',
+    sentAt: '2026-10-26T07:00:00.000Z',
+  });
+
+  assert.equal(lines.length, 1);
+  assert.ok(!lines[0]?.includes('\n'));
+  assert.ok(lines[0]?.includes('111'));
+  assert.ok(lines[0]?.includes('交报告'));
+});

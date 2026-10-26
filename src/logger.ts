@@ -17,7 +17,7 @@ function oneLine(text: string): string {
 export function createLogger(write: (line: string) => void): Logger {
   return {
     message(msg: IncomingMessage): void {
-      const group = msg.groupName === '' ? msg.groupId : `${msg.groupName}(${msg.groupId})`;
+      const group = msg.groupName === '' ? msg.groupId : `${oneLine(msg.groupName)}(${msg.groupId})`;
       write(`[消息] ${group} | ${msg.senderName} | ${oneLine(msg.text)}`);
     },
     filtered(reason: string): void {
