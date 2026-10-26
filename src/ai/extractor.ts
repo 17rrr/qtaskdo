@@ -1,4 +1,4 @@
-import { extractJsonArray } from './validate.ts';
+import { extractJsonArray, renderBatchMessages } from './validate.ts';
 import type { IncomingMessage } from '../onebot/normalize.ts';
 
 /**
@@ -7,9 +7,12 @@ import type { IncomingMessage } from '../onebot/normalize.ts';
  * 返回值刻意声明为 `unknown`：抽取器只负责「拿到模型给的原始结构」，
  * 校验与规整统一由 `ai/validate` 负责。这样生产实现与测试假实现共用同一条闸门，
  * 也不会有「接口说已经校验过」的假承诺。
+ *
+ * `feedback` 只在重试时传入：规格 §7.3 要求「附上错误信息要求模型修正」。
+ * 把上一次失败原因告诉模型，重试才有意义；否则只是把同一个错误再犯一遍。
  */
 export interface Extractor {
-  extract(messages: IncomingMessage[]): Promise<unknown>;
+  extract(messages: IncomingMessage[], feedback?: string): Promise<unknown>;
 }
 
 export interface AiUsage {
@@ -57,15 +60,23 @@ export function createAiExtractor(options: AiExtractorOptions): Extractor {
   const endpoint = `${options.baseUrl.replace(/\/+$/, '')}/chat/completions`;
 
   return {
-    async extract(messages: IncomingMessage[]): Promise<unknown> {
+    async extract(messages: IncomingMessage[], feedback?: string): Promise<unknown> {
       const startedAt = now().getTime();
+      const userContent = renderMessages(messages, options.timeZone, options.ownerHint);
+      const messages_: Array<{ role: string; content: string }> = [
+        { role: 'system', content: SYSTEM_PROMPT },
+        {
+          role: 'user',
+          content:
+            feedback === undefined
+              ? userContent
+              : `${userContent}\n\n上一次你的返回有错误：${feedback}\n请修正后重新只输出 JSON 数组。`,
+        },
+      ];
       const body = {
         model: options.model,
         temperature: 0,
-        messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'user', content: renderMessages(messages, options.timeZone, options.ownerHint) },
-        ],
+        messages: messages_,
       };
 
       const response = await fetchImpl(endpoint, {
@@ -108,12 +119,13 @@ function renderMessages(
   timeZone: string,
   ownerHint: string | undefined,
 ): string {
-  const lines = messages.map((message, index) => {
-    return `[${index}] ${message.sentAt} ${message.senderName}: ${message.text}`;
-  });
+  // 复用 validate 里的渲染：它会把 sentAt 换算成目标时区的带偏移时间。
+  // 这里曾经有一份副本直接输出 UTC 原串，导致「模型看到的时间」与提示词里
+  // 声称的时区不一致，也让测试路径与生产路径不是同一段代码。
+  const body = renderBatchMessages(messages, timeZone);
   const header =
     ownerHint === undefined
       ? `以下是一批群消息（时区 ${timeZone}）：`
       : `号主的标识是「${ownerHint}」。以下是一批群消息（时区 ${timeZone}）：`;
-  return `${header}\n${lines.join('\n')}`;
+  return `${header}\n${body}`;
 }

@@ -135,3 +135,13 @@ test('连续两批互不串消息', () => {
     ['三', '四'],
   );
 });
+
+test('群名取批次内首个非空值', () => {
+  // 群首条消息的群名可能为空（NapCat 未提供），后续消息里的正确群名不应被丢掉。
+  const { batcher, events } = harness(2, 60_000);
+  batcher.add(msg({ groupName: '', text: '一' }));
+  batcher.add(msg({ groupName: '实验室群', text: '二' }));
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.batch.groupName, '实验室群');
+});

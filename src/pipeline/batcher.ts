@@ -56,12 +56,18 @@ export function createBatcher(options: BatcherOptions): Batcher {
     buckets.delete(groupId);
     const first = bucket.messages[0];
     if (first === undefined) return;
+
+    // 群名取批次内第一个非空值：群里首条消息的群名可能因 NapCat 未提供而为空，
+    // 若直接取 first.groupName，后面消息里的正确群名就被白白丢掉了。
+    const groupName = bucket.messages.find((m) => m.groupName !== '')?.groupName ?? '';
+
     options.onBatch({
       reason,
       batch: {
         groupId,
-        groupName: first.groupName,
+        groupName,
         messages: bucket.messages,
+        // 库内时间是 UTC 定长串（见 store/toStorageTime），这里对齐同一口径。
         startedAt: new Date(bucket.firstAt).toISOString(),
       },
     });

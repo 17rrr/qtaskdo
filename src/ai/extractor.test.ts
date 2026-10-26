@@ -86,9 +86,29 @@ test('消息按 [下标] 时间 发送者 排列，供模型定位来源', async
   await makeExtractor(fetchImpl).extract(MESSAGES);
   const body = captured()?.body as { messages: Array<{ content: string }> };
   const userContent = body.messages[1]?.content ?? '';
-  assert.match(userContent, /\[0\] 2025-10-27T01:00:00\.000Z 张三: 明天下午三点前把报告交到群里/);
+  // 渲染现在走 renderBatchMessages，会把 sentAt 换算成目标时区的带偏移时间。
+  // 模型看到的时刻必须与 system prompt 声称的时区一致，否则相对时间基准是错的。
+  assert.match(userContent, /\[0\] 2025-10-27T09:00:00\+08:00 张三: 明天下午三点前把报告交到群里/);
   assert.match(userContent, /Asia\/Shanghai/);
   assert.match(userContent, /号主/, '应告诉模型号主标识');
+});
+
+test('重试时把错误信息反馈给模型', async () => {
+  const { fetchImpl, captured } = fakeFetch(() => completion('[]'));
+  const extractor = makeExtractor(fetchImpl);
+  await extractor.extract(MESSAGES, '模型返回的不是合法 JSON');
+
+  const body = captured()?.body as { messages: Array<{ role: string; content: string }> };
+  const userContent = body.messages[1]?.content ?? '';
+  assert.match(userContent, /上一次你的返回有错误/, '重试必须把错误信息带回给模型');
+  assert.match(userContent, /不是合法 JSON/, '应包含具体错误原因');
+});
+
+test('首次调用不带错误反馈', async () => {
+  const { fetchImpl, captured } = fakeFetch(() => completion('[]'));
+  await makeExtractor(fetchImpl).extract(MESSAGES);
+  const body = captured()?.body as { messages: Array<{ content: string }> };
+  assert.ok(!(body.messages[1]?.content ?? '').includes('上一次你的返回有错误'));
 });
 
 test('返回内容被剥成 JSON 数组', async () => {

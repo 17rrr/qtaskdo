@@ -4,6 +4,7 @@ import { createProcessor, type ProcessorOptions } from './processor.ts';
 import type { Extractor } from '../ai/extractor.ts';
 import type { Batch } from './batcher.ts';
 import { openStore, type Store } from '../store/index.ts';
+import { parseDueAt } from '../rules/fallback.ts';
 import type { IncomingMessage } from '../onebot/normalize.ts';
 
 const TZ = 'Asia/Shanghai';
@@ -175,7 +176,6 @@ test('同群同名待办在窗口内被去重跳过', async () => {
 
 test('标题只差标点时也算重复', async () => {
   const options = makeOptions();
-  const processor = createProcessor(options);
   options.store.insertTodo({
     title: '交报告',
     detail: null,
@@ -246,4 +246,69 @@ test('抽取器返回空批次消息时不崩', async () => {
   const result = await processor.process(batch([]));
   assert.equal(result.inserted.length, 0);
   options.store.close();
+});
+
+test('重试会把上一次的错误信息回传给模型', async () => {
+  // 规格 §7.3：重试要「附上错误信息要求模型修正」。
+  // 不带反馈的重试等于把同一个错误再犯一遍。
+  const feedbacks: Array<string | undefined> = [];
+  let calls = 0;
+  const extractor: Extractor = {
+    async extract(_messages, feedback): Promise<unknown> {
+      calls += 1;
+      feedbacks.push(feedback);
+      if (calls === 1) throw new Error('模型返回的不是合法 JSON');
+      return [{ title: '交报告', source_message_index: 0 }];
+    },
+  };
+
+  const options = makeOptions({ extractor });
+  const processor = createProcessor(options);
+  const result = await processor.process(batch());
+
+  assert.equal(calls, 2);
+  assert.equal(feedbacks[0], undefined, '首次调用不应带反馈');
+  assert.ok(feedbacks[1], '重试必须带反馈');
+  assert.match(String(feedbacks[1]), /JSON/, '反馈里应含上一次的具体错误');
+  assert.equal(result.source, 'ai-retry');
+  options.store.close();
+});
+
+test('首次成功时不带反馈', async () => {
+  const feedbacks: Array<string | undefined> = [];
+  const extractor: Extractor = {
+    async extract(_messages, feedback): Promise<unknown> {
+      feedbacks.push(feedback);
+      return [{ title: '交报告' }];
+    },
+  };
+  const options = makeOptions({ extractor });
+  await createProcessor(options).process(batch());
+  assert.deepEqual(feedbacks, [undefined]);
+  options.store.close();
+});
+
+test('单条消息时间戳损坏不会拖垮整批', async () => {
+  // 曾经 parseIso 失败后退回 new Date(非法串) → Invalid Date →
+  // wallClockAt 里 toISOString() 抛 RangeError → 整批连同合法消息一起丢失。
+  const options = makeOptions();
+  const processor = createProcessor(options);
+  const result = await processor.process(
+    batch([
+      message({ messageId: '1', text: '明天交报告', sentAt: 'not-a-date' }),
+      message({ messageId: '2', text: '后天交材料', sentAt: '2025-10-27T01:00:00.000Z' }),
+    ]),
+  );
+
+  assert.equal(result.inserted.length, 2, '损坏的那条与合法的那条都应产出');
+  options.store.close();
+});
+
+test('大后天比后天多一天', () => {
+  // 回归：/(后天)/ 曾排在 /(大后天)/ 之前，导致「大后天」被抢先命中而少算一天。
+  const sentAt = new Date('2025-10-27T01:00:00Z');
+  const twoDays = parseDueAt('后天交报告', sentAt, TZ);
+  const threeDays = parseDueAt('大后天交报告', sentAt, TZ);
+  assert.notEqual(twoDays, threeDays, '「大后天」不应与「后天」同一天');
+  assert.equal(threeDays, '2025-10-30T23:59:00+08:00');
 });

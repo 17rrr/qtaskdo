@@ -89,10 +89,15 @@ export function zonedToInstant(wall: WallClock, timeZone: string): Date {
   return new Date(guess - secondOffset);
 }
 
-const ISO_WITH_OFFSET = /([+-])(\d{2}):(\d{2})$/;
+const ISO_WITH_OFFSET = /([+-](\d{2}):(\d{2})|Z)$/i;
 
-/** 带偏移的日期时间：先显式校验各字段，再交给 Date 换算偏移。 */
-const OFFSET_DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?[+-]\d{2}:\d{2}$/;
+/**
+ * 带偏移的日期时间：`2025-10-27T15:00:00+08:00`、`2025-10-27T07:00:00Z`、
+ * `2025-10-27T07:00:00.500Z` 都算合法。`Z` 必须与 `+08:00` 同等对待 ——
+ * 库里所有时间戳都是 `Z` 结尾，只认 `+08:00` 会把它们全判成非法。
+ */
+const OFFSET_DATE_TIME =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:[+-]\d{2}:\d{2}|Z)$/i;
 
 /** 把瞬时时间格式化为带偏移的 ISO8601 字符串，偏移取自指定时区。 */
 export function toIsoWithOffset(instant: Date, timeZone: string): string {

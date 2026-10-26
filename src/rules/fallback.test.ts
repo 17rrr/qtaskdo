@@ -78,7 +78,7 @@ test('规则抽取只保留含动作词或时间表达的消息', () => {
     msg('这个梗太好笑了', '2'),
     msg('周五前提交材料', '3'),
   ];
-  const todos = extractByRules(messages, { timeZone: TZ });
+  const todos = extractByRules(messages, { timeZone: TZ, batchStartedAt: MONDAY_9AM.toISOString() });
   assert.deepEqual(
     todos.map((t) => t.sourceMessageIndex),
     [0, 2],
@@ -87,7 +87,7 @@ test('规则抽取只保留含动作词或时间表达的消息', () => {
 });
 
 test('规则抽取的产出一律标记待确认', () => {
-  const todos = extractByRules([msg('明天交报告', '1')], { timeZone: TZ });
+  const todos = extractByRules([msg('明天交报告', '1')], { timeZone: TZ, batchStartedAt: MONDAY_9AM.toISOString() });
   assert.equal(todos.length, 1);
   assert.equal(todos[0]?.needsReview, true);
   assert.equal(todos[0]?.confidence, null, '规则产出没有置信度，不能编一个');
@@ -95,14 +95,14 @@ test('规则抽取的产出一律标记待确认', () => {
 
 test('急迫词给出高优先级，可等词给出低优先级', () => {
   assert.equal(
-    extractByRules([msg('尽快把这个处理了', '1')], { timeZone: TZ })[0]?.priority,
+    extractByRules([msg('尽快把这个处理了', '1')], { timeZone: TZ, batchStartedAt: MONDAY_9AM.toISOString() })[0]?.priority,
     'high',
   );
   assert.equal(
-    extractByRules([msg('有空时回复我一下', '1')], { timeZone: TZ })[0]?.priority,
+    extractByRules([msg('有空时回复我一下', '1')], { timeZone: TZ, batchStartedAt: MONDAY_9AM.toISOString() })[0]?.priority,
     'low',
   );
-  assert.equal(extractByRules([msg('交一下材料', '1')], { timeZone: TZ })[0]?.priority, null);
+  assert.equal(extractByRules([msg('交一下材料', '1')], { timeZone: TZ, batchStartedAt: MONDAY_9AM.toISOString() })[0]?.priority, null);
 });
 
 function msg(text: string, messageId: string): IncomingMessage {

@@ -10,6 +10,7 @@ import {
   wallClockAt,
   zonedToInstant,
 } from './time.ts';
+import { toStorageTime } from './store/index.ts';
 
 const SHANGHAI = 'Asia/Shanghai';
 
@@ -114,4 +115,31 @@ test('合法带偏移时间带小数秒也能解析', () => {
   const parsed = parseIso('2025-10-27T15:00:00.500+08:00', SHANGHAI);
   assert.ok(parsed);
   assert.equal(parsed.toISOString(), '2025-10-27T07:00:00.500Z');
+});
+
+test('Z 结尾的 UTC 时间必须能解析（库里所有时间戳都是这个格式）', () => {
+  // 回归：OFFSET_DATE_TIME 曾只认 `+08:00`，把库里的 `Z` 串全判成非法，
+  // 连带让规则抽取的时间基准退回系统时钟。
+  const parsed = parseIso('2025-10-27T01:00:00.000Z', SHANGHAI);
+  assert.ok(parsed, 'Z 结尾必须合法');
+  assert.equal(parsed.toISOString(), '2025-10-27T01:00:00.000Z');
+
+  const noMs = parseIso('2025-10-27T01:00:00Z', SHANGHAI);
+  assert.ok(noMs);
+  assert.equal(noMs.toISOString(), '2025-10-27T01:00:00.000Z');
+});
+
+test('Z 结尾的越界时刻同样被拒绝', () => {
+  assert.equal(parseIso('2025-10-27T24:00:00Z', SHANGHAI), null);
+  assert.equal(parseIso('2025-02-30T00:00:00Z', SHANGHAI), null);
+});
+
+test('toStorageTime 输出定长 UTC 串，可被 parseIso 原样读回', () => {
+  const instant = new Date('2025-10-27T07:00:00Z');
+  const stored = toStorageTime(instant);
+  assert.equal(stored, '2025-10-27T07:00:00.000Z');
+  assert.equal(stored.length, 24, '定长是字符串比较成立的前提');
+  const back = parseIso(stored, SHANGHAI);
+  assert.ok(back);
+  assert.equal(back.getTime(), instant.getTime());
 });

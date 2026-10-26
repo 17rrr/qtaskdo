@@ -75,13 +75,14 @@ export function createProcessor(options: ProcessorOptions): Processor {
           aiConfidence: item.confidence,
         };
 
-        // 去重：同群 + 归一化标题 + 时间窗内已存在 → 跳过
+        // 去重：同群 + 归一化标题 + 时间窗内已存在 → 跳过。
+        // 传瞬时值而非格式化后的字符串：格式化由 store 统一负责，
+        // 否则调用方拼出的 `+08:00` 串会与库里的 `Z` 串比较而错位（窗口缩短 8 小时）。
         const since = new Date(now().getTime() - options.dedupWindowMs);
-        const sinceIso = toIsoWithOffset(since, options.timeZone);
         const duplicate = options.store.findRecentByNormalizedTitle(
           batch.groupId,
           normalizeTitle(newTodo.title),
-          sinceIso,
+          since,
         );
         if (duplicate !== null) {
           skipped += 1;
@@ -89,8 +90,8 @@ export function createProcessor(options: ProcessorOptions): Processor {
           continue;
         }
 
-        const created = options.store.insertTodo(newTodo);
-        if (created !== null) inserted.push(created);
+        // insertTodo 失败会抛错（而不是返回 null），因此这里拿到的必然是新行。
+        inserted.push(options.store.insertTodo(newTodo));
       }
 
       return { inserted, skipped, source, note };
@@ -106,7 +107,7 @@ async function extractWithFallback(
   if (options.extractor === null) {
     options.onInfo?.('未配置 AI，本批走规则抽取');
     return {
-      todos: extractByRules(batch.messages, { timeZone: options.timeZone }),
+      todos: extractByRules(batch.messages, { timeZone: options.timeZone, batchStartedAt: batch.startedAt }),
       source: 'rules',
       note: '未配置 AI，使用规则抽取',
     };
@@ -118,8 +119,9 @@ async function extractWithFallback(
 
   options.onError?.(`AI 抽取失败，重试一次：${first.reason}`);
 
-  // 第二次尝试（附错误信息）
-  const second = await attemptExtraction(batch, options.extractor, options.timeZone);
+  // 第二次尝试：把上次的错误原因回传给模型（规格 §7.3 要求「附错误信息要求修正」）。
+  // 不带反馈的重试等于把同一个错误再犯一遍，价值接近于零。
+  const second = await attemptExtraction(batch, options.extractor, options.timeZone, first.reason);
   if (second.ok) {
     return { todos: second.todos, source: 'ai-retry', note: `首次失败已重试成功（${first.reason}）` };
   }
@@ -128,7 +130,7 @@ async function extractWithFallback(
 
   // 降级
   return {
-    todos: extractByRules(batch.messages, { timeZone: options.timeZone }),
+    todos: extractByRules(batch.messages, { timeZone: options.timeZone, batchStartedAt: batch.startedAt }),
     source: 'rules',
     note: `AI 失败（${second.reason}），已降级为规则抽取`,
   };
@@ -142,10 +144,11 @@ async function attemptExtraction(
   batch: Batch,
   extractor: Extractor,
   timeZone: string,
+  feedback?: string,
 ): Promise<AttemptResult> {
   let raw: unknown;
   try {
-    raw = await extractor.extract(batch.messages);
+    raw = await extractor.extract(batch.messages, feedback);
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : String(error) };
   }

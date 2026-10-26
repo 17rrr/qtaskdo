@@ -30,6 +30,11 @@ export interface Config {
   dedupWindowMs: number;
   /** AI 配置；null 表示未配置，走规则抽取 */
   ai: AiConfig | null;
+  /**
+   * 号主在群里的标识（群昵称或 QQ 号），供 AI 判断「这条是否与号主有关」。
+   * 规格 §7.2 要求每批携带，缺失时 AI 只能靠猜。
+   */
+  ownerHint: string | null;
 }
 
 export interface LoadResult {
@@ -108,17 +113,18 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
   const aiBaseUrl = optional('AI_BASE_URL');
   const aiApiKey = optional('AI_API_KEY');
   const aiModel = optional('AI_MODEL');
-  const aiParts = [aiBaseUrl, aiApiKey, aiModel].filter((p) => p !== undefined).length;
 
   let ai: AiConfig | null = null;
-  if (aiParts === 3) {
+  // 用显式 && 连判而不是 filter 计数 + 类型断言：这样三个变量在同一处被收窄成 string，
+  // 不需要 `as string`，将来加字段也不会漏判。
+  if (aiBaseUrl !== undefined && aiApiKey !== undefined && aiModel !== undefined) {
     ai = {
-      baseUrl: aiBaseUrl as string,
-      apiKey: aiApiKey as string,
-      model: aiModel as string,
+      baseUrl: aiBaseUrl,
+      apiKey: aiApiKey,
+      model: aiModel,
       timeoutMs: aiTimeoutMs,
     };
-  } else if (aiParts > 0) {
+  } else if (aiBaseUrl !== undefined || aiApiKey !== undefined || aiModel !== undefined) {
     // 配一半比不配更危险：会静默降级且没人知道。直接判配置错误。
     const missing = [
       aiBaseUrl === undefined ? 'AI_BASE_URL' : null,
@@ -159,6 +165,7 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
       batchMaxWaitMs,
       dedupWindowMs,
       ai,
+      ownerHint: optional('OWNER_HINT') ?? null,
     },
     errors,
   };

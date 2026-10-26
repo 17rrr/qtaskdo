@@ -1,8 +1,8 @@
-import { loadConfig, type Config } from './config.ts';
+import { loadConfig } from './config.ts';
 import { createLogger } from './logger.ts';
 import { createOneBotServer } from './onebot/server.ts';
 import { normalizeGroupMessage } from './onebot/normalize.ts';
-import { openStore, type Store } from './store/index.ts';
+import { openStore } from './store/index.ts';
 import { createBatcher } from './pipeline/batcher.ts';
 import { createProcessor } from './pipeline/processor.ts';
 import { createAiExtractor, type Extractor } from './ai/extractor.ts';
@@ -43,6 +43,8 @@ async function main(): Promise<void> {
           model: config.ai.model,
           timeoutMs: config.ai.timeoutMs,
           timeZone: config.timeZone,
+          // 规格 §7.2 要求把号主标识随批次交给 AI，否则 is_for_owner 只能靠猜。
+          ...(config.ownerHint === null ? {} : { ownerHint: config.ownerHint }),
           onUsage: (usage) => {
             const tokens =
               usage.promptTokens === null
@@ -79,7 +81,13 @@ async function main(): Promise<void> {
         })
         .catch((error: unknown) => {
           const message = error instanceof Error ? error.message : String(error);
-          logger.error(`处理批次失败：${message}`);
+          // processor 内部已对 AI 失败做过重试与降级，走到这里说明是存储等更底层故障。
+          // 不能只打一行日志就算完：把该批消息的文本原样留下，方便人工补救，
+          // 也让「整批消息不会静默消失」这句话在代码里成立。
+          logger.error(`处理批次失败（该批 ${event.batch.messages.length} 条消息未被保存）：${message}`);
+          for (const lost of event.batch.messages) {
+            logger.error(`  未保存的消息：${lost.messageId} | ${lost.senderName} | ${lost.text}`);
+          }
         });
     },
   });
@@ -144,6 +152,3 @@ main().catch((error: unknown) => {
   process.stderr.write(`[FATAL] ${message}\n`);
   process.exit(1);
 });
-
-/** 供测试读取实际使用的配置形状 */
-export type { Config };

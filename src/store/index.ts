@@ -25,17 +25,24 @@ export interface Store {
   /** 关注群：按配置同步，返回同步后的列表 */
   syncWatchedGroups(groupIds: Iterable<string>): WatchedGroup[];
   listWatchedGroups(): WatchedGroup[];
-  /** 待办写入。返回 null 表示命中去重被跳过。 */
-  insertTodo(todo: NewTodo): Todo | null;
+  /** 待办写入。命中去重由调用方在写入前查询判断，本方法总是返回新建的行。 */
+  insertTodo(todo: NewTodo): Todo;
   getTodo(id: number): Todo | null;
   listTodos(filter?: TodoFilter): Todo[];
   updateTodo(id: number, patch: TodoPatch): Todo | null;
   deleteTodo(id: number): boolean;
-  /** 去重查询：同群、标题归一化相同、且在窗口内创建过 */
+  /**
+   * 去重查询：同群、标题归一化相同、且在 `since` 之后创建过。
+   *
+   * 参数收 `Date` 而不是 ISO 字符串：库里的 `created_at` 一律以 UTC `Z` 写入，
+   * 而调用方若自己拼一个 `+08:00` 的字符串，SQL 的**字符串比较**会整体错位
+   * （`+08:00` 的串比同瞬时的 `Z` 串大 8 小时字符序，窗口被凭空缩短）。
+   * 收瞬时值、在库内统一格式化，这类错误就无法再被写出。
+   */
   findRecentByNormalizedTitle(
     groupId: string | null,
     normalizedTitle: string,
-    since: string,
+    since: Date,
   ): Todo | null;
   upsertBotContact(contact: BotContact): void;
   getBotContact(openid: string): BotContact | null;
@@ -64,6 +71,23 @@ export interface TodoPatch {
 
 const SCHEMA_VERSION = 1;
 const WRITE_RETRY_LIMIT = 3;
+
+/**
+ * 判断这个错误是否值得重试。
+ * SQLite 的「库被锁/忙」是暂时性的，等一下就过去；其余的（约束冲突、SQL 写错、
+ * 类型不符）重试多少次结果都一样，立刻抛出才能让调用方看到真正原因。
+ */
+function isRetryable(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === 'string') {
+    if (code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED' || code === 'SQLITE_PROTOCOL') {
+      return true;
+    }
+  }
+  // 错误码不可用时的兜底：按消息里的关键字判断。
+  return /database is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(error.message);
+}
 
 /** 数据库行形状。node:sqlite 返回 unknown 值的对象，这里显式收窄。 */
 interface TodoRow {
@@ -131,11 +155,19 @@ export function openStore(options: OpenStoreOptions): Store {
   db.exec('PRAGMA foreign_keys = ON');
 
   const timestamp = (): string => {
-    // 统一存 UTC 的 ISO8601，保证字符串比较与瞬时比较同序。
-    return now().toISOString();
+    // 所有入库时间统一为 UTC 的 ISO8601（`Z`、固定 24 字符、毫秒定长）。
+    // 库里需要按时间做字符串比较（去重窗口、排序），定长同格式是这种比较成立的前提；
+    // 一旦混入 `+08:00` 这类带偏移的串，字符序与瞬时序就会错位。
+    return toStorageTime(now());
   };
 
-  /** 在事务里执行写操作，失败重试。 */
+  /**
+   * 在事务里执行写操作，失败重试。
+   *
+   * 只重试「等一下可能就好了」的错误（库被锁、磁盘忙）：这类重试有意义。
+   * 约束冲突、语法错误这类重试多少次都不会成功的，立刻抛出原始错误，
+   * 否则失败被放大三倍、还会把真正的原因埋在「重试耗尽」后面。
+   */
   function write<T>(label: string, action: () => T): T {
     let lastError: unknown;
     for (let attempt = 1; attempt <= retryLimit; attempt += 1) {
@@ -149,6 +181,10 @@ export function openStore(options: OpenStoreOptions): Store {
           db.exec('ROLLBACK');
         } catch {
           // 事务可能已由 SQLite 回滚，忽略。
+        }
+        if (!isRetryable(error)) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(`${label} 失败（不可重试）：${message}`);
         }
         lastError = error;
       }
@@ -266,7 +302,7 @@ export function openStore(options: OpenStoreOptions): Store {
       }));
     },
 
-    insertTodo(todo: NewTodo): Todo | null {
+    insertTodo(todo: NewTodo): Todo {
       const at = timestamp();
       const created = write('写入待办', () => {
         const result = insertTodoStmt().run(
@@ -288,6 +324,11 @@ export function openStore(options: OpenStoreOptions): Store {
         const id = Number(result.lastInsertRowid);
         return store.getTodo(id);
       });
+      // 刚插入却读不回来，说明存储层出了真问题。抛错而不是返回 null：
+      // 返回 null 会被调用方误读成「命中去重」，把故障伪装成正常跳过。
+      if (created === null) {
+        throw new Error(`待办写入后无法读回（title=${todo.title}）`);
+      }
       return created;
     },
 
@@ -364,9 +405,9 @@ export function openStore(options: OpenStoreOptions): Store {
     findRecentByNormalizedTitle(
       groupId: string | null,
       normalizedTitle: string,
-      since: string,
+      since: Date,
     ): Todo | null {
-      // 标题归一化在 SQL 里做：去空白与标点依赖 SQLite 的能力有限，
+      // 标题归一化依赖去空白与去标点，SQLite 侧做不干净，
       // 因此取出候选行后在 JS 侧归一化比较。候选集由时间窗限制，量级可控。
       const rows = db
         .prepare(
@@ -376,7 +417,7 @@ export function openStore(options: OpenStoreOptions): Store {
              AND created_at >= ?
            ORDER BY created_at DESC`,
         )
-        .all(groupId, since) as unknown as TodoRow[];
+        .all(groupId, toStorageTime(since)) as unknown as TodoRow[];
 
       for (const row of rows) {
         if (normalizeTitle(row.title) === normalizedTitle) return rowToTodo(row);
@@ -426,6 +467,18 @@ export function openStore(options: OpenStoreOptions): Store {
   };
 
   return store;
+}
+
+/**
+ * 库内时间的唯一格式：UTC、24 字符、毫秒定长（`2025-10-27T04:00:00.000Z`）。
+ *
+ * 库里所有按时间比较的查询（去重窗口、截止时间排序）都是**字符串比较**，
+ * 所以入库与查询两侧必须用同一个格式，否则 `+08:00` 的串与 `Z` 的串相比
+ * 会整体错位 8 小时 —— 去重窗口凭空缩短，重复待办会漏判。
+ * 对外展示仍用带偏移的 ISO8601，转换只在这一层发生。
+ */
+export function toStorageTime(instant: Date): string {
+  return instant.toISOString();
 }
 
 /**

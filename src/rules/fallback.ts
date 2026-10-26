@@ -100,11 +100,13 @@ export function parseDueAt(text: string, sentAt: Date, timeZone: string): string
   const wall = wallClockAt(sentAt, timeZone);
 
   // ── 相对日 ────────────────────────────────────────
+  // 顺序关键：「大后天」必须先于「后天」判断，否则前者永远被后者抢先命中
+  // （「大后天」包含「后天」子串），解析结果会少一天。
   let dayOffset: number | null = null;
   if (/(今天|今日|今晚|今早)/.test(text)) dayOffset = 0;
   else if (/(明天|明日|明早|明晚)/.test(text)) dayOffset = 1;
-  else if (/(后天)/.test(text)) dayOffset = 2;
   else if (/(大后天)/.test(text)) dayOffset = 3;
+  else if (/(后天)/.test(text)) dayOffset = 2;
 
   // ── 周几 ──────────────────────────────────────────
   if (dayOffset === null) {
@@ -166,7 +168,7 @@ export function parseDueAt(text: string, sentAt: Date, timeZone: string): string
         if (parsedMinute !== null && parsedMinute >= 0 && parsedMinute < 60) minute = parsedMinute;
       }
       // 「下午三点」「晚上八点」需要 +12
-      if (/(下午|傍晚|晚上|夜里|夜里)/.test(text) && hour < 12) hour += 12;
+      if (/(下午|傍晚|晚上|夜里)/.test(text) && hour < 12) hour += 12;
       if (/(中午)/.test(text) && hour < 11) hour += 12;
       // 「凌晨」「早上」的十二点实际是 0 点
       if (/(凌晨|午夜)/.test(text) && hour === 12) hour = 0;
@@ -205,7 +207,9 @@ export function parseDueAt(text: string, sentAt: Date, timeZone: string): string
 export function deriveTitle(text: string): string {
   let title = text
     // 相对日
-    .replace(/(今天|今日|明天|明日|后天|大后天|今早|明早|今晚|明晚)/g, '')
+    // 相对日。「大后天」必须排在「后天」前面：JS 的 replace 按交替顺序取首个匹配，
+    // 若「后天」在前，「大后天」会被削成「大」，先少一天再残留一个「大」字。
+    .replace(/(今天|今日|大后天|后天|明天|明日|今早|明早|今晚|明晚)/g, '')
     // 周几
     .replace(/(下下|下|这|本)?(周|星期|礼拜)[一二三四五六日天1-7]/g, '')
     // 时刻
@@ -235,9 +239,12 @@ export function deriveTitle(text: string): string {
  */
 export function extractByRules(
   messages: IncomingMessage[],
-  options: { timeZone: string },
+  options: { timeZone: string; batchStartedAt: string },
 ): ExtractedTodo[] {
   const todos: ExtractedTodo[] = [];
+  // 单条消息时间戳损坏时的兜底参照点：用批次起始时间，而不是系统当前时间。
+  // 用系统时钟会让测试结果依赖「跑测试的那一天」，也偏离「以消息时间为基准」的语义。
+  const fallback = parseIso(options.batchStartedAt, options.timeZone);
 
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index];
@@ -245,7 +252,11 @@ export function extractByRules(
     const text = message.text.trim();
     if (text === '') continue;
 
-    const sentAt = parseIso(message.sentAt, options.timeZone) ?? new Date(message.sentAt);
+    // 解析不出时退回批次时间而不是 `new Date(非法串)`：
+    // 后者得到 Invalid Date，随后 wallClockAt 里的 toISOString() 会抛 RangeError，
+    // 异常冒到批处理层会把**整批消息连同其它合法消息一起丢掉** ——
+    // 这与「任何一条路径都不会让整批消息静默消失」直接冲突。
+    const sentAt = parseIso(message.sentAt, options.timeZone) ?? fallback ?? new Date();
     const dueAt = parseDueAt(text, sentAt, options.timeZone);
 
     const hasAction = ACTION_HINTS.some((hint) => text.includes(hint));
