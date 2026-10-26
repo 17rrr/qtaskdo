@@ -204,8 +204,16 @@ test('缺少必填配置时进程以非零码退出', async () => {
     output += chunk.toString();
   });
 
-  const code = await new Promise<number | null>((resolve) => {
-    child.on('exit', (c) => resolve(c));
+  const code = await new Promise<number | null>((resolve, reject) => {
+    // 看门狗：配置校验被破坏时进程会一直活着，没有它这条断言就变成静默挂起（见 ADR 0001）。
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      reject(new Error(`进程应在配置缺失时退出，但 10 秒内没有。输出：\n${output}`));
+    }, 10_000);
+    child.on('exit', (c) => {
+      clearTimeout(timer);
+      resolve(c);
+    });
   });
 
   assert.equal(code, 1);
