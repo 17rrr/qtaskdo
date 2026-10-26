@@ -59,7 +59,11 @@ function setPassword(value) {
   }
 }
 
-async function api(path, options = {}) {
+/**
+ * 调 API。
+ * `retried` 只允许一次 401 重试：用户输错口令时不能无限弹窗递归下去。
+ */
+async function api(path, options = {}, retried = false) {
   const password = getPassword();
   const response = await fetch(path, {
     ...options,
@@ -72,12 +76,17 @@ async function api(path, options = {}) {
   });
 
   if (response.status === 401) {
+    if (retried) {
+      // 已经重试过一次仍然 401：口令确实是错的，清掉并停止递归。
+      setPassword('');
+      throw new Error('口令错误，请刷新页面重新输入');
+    }
     // 口令缺失或错误：提示输入并重试一次。
     // 这条路径是「配置了 HTTP_PASSWORD 的部署」的唯一入口，不能只报错不给入口。
     const entered = window.prompt('请输入面板访问口令（HTTP_PASSWORD）');
     if (entered !== null && entered !== '') {
       setPassword(entered);
-      return api(path, options);
+      return api(path, options, true);
     }
     throw new Error('需要访问口令，但未提供');
   }
