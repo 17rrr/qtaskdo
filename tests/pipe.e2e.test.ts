@@ -872,3 +872,55 @@ test('AI 失败降级时，错误会出现在面板的 /api/status 里（用户�
     await server.stop();
   }
 });
+
+test('手工新增可带 detail 与 priority，且落库可读（用户故事 58/59）', async () => {
+  // 回归：新增表单曾缺 detail 字段，导致「详情」只能靠编辑补，而编辑当初也只改标题与截止。
+  const server = await startServer();
+  try {
+    const panelPort = await waitForPanelPort(server);
+    const base = `http://127.0.0.1:${String(panelPort)}`;
+
+    const created = await fetch(`${base}/api/todos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '带详情的任务', detail: '这是补充说明', priority: 'high' }),
+    });
+    assert.equal(created.status, 201);
+    const todo = (await created.json()) as { id: number; detail: string; priority: string };
+    assert.equal(todo.detail, '这是补充说明');
+    assert.equal(todo.priority, 'high');
+
+    // 直接查库确认持久化
+    const store = openStore({ dataDir: server.dataDir });
+    store.migrate();
+    const fromDb = store.getTodo(todo.id);
+    assert.equal(fromDb?.detail, '这是补充说明');
+    assert.equal(fromDb?.priority, 'high');
+    store.close();
+
+    // 编辑时四项一起改（用户故事 58）
+    const patched = await fetch(`${base}/api/todos/${String(todo.id)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        title: '改过的标题',
+        detail: '改过的详情',
+        dueAt: '2025-11-01T09:00',
+        priority: 'low',
+      }),
+    });
+    assert.equal(patched.status, 200);
+    const updated = (await patched.json()) as {
+      title: string;
+      detail: string;
+      dueAt: string;
+      priority: string;
+    };
+    assert.equal(updated.title, '改过的标题');
+    assert.equal(updated.detail, '改过的详情');
+    assert.equal(updated.dueAt, '2025-11-01T09:00:00+08:00');
+    assert.equal(updated.priority, 'low');
+  } finally {
+    await server.stop();
+  }
+});

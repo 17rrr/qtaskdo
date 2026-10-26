@@ -375,6 +375,8 @@ async function createTodo(event) {
   if (title === '') return;
 
   const payload = { title };
+  const detail = String(form.get('detail') ?? '').trim();
+  if (detail !== '') payload.detail = detail;
   const dueRaw = String(form.get('dueAt') ?? '').trim();
   if (dueRaw !== '') payload.dueAt = dueRaw;
   const priority = String(form.get('priority') ?? '').trim();
