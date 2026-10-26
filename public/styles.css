@@ -140,7 +140,16 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 @media (max-width: 640px) {
   .todo { flex-direction: column; }
   .todo-actions { width: 100%; }
-  .todo-actions button { flex: 1; }
+  /* 手机上的触控目标：低于 44px 的按钮不好点，触控场景统一放大。
+     桌面端保持紧凑，因为鼠标精度远高于手指。 */
+  .todo-actions button {
+    flex: 1;
+    min-height: 44px;
+    font-size: 14px;
+  }
+  .row input, .row select, .row button { min-height: 44px; }
+  .chip { padding: 8px 10px; }
+  .chip button { min-height: 32px; min-width: 32px; }
 }
 
 /* 关注群 chips */

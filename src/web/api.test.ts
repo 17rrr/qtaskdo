@@ -422,3 +422,64 @@ test('未知路径与方法返回 404 / 405', () => {
   assert.equal(call(req('GET', '/other'), d).status, 404);
   d.store.close();
 });
+
+test('POST /api/groups 的 name 非法时返回 400，不静默存成 null', () => {
+  // 回归：name 曾是 priority/detail 之外唯一还会静默吞值的字段。
+  const d = deps();
+  for (const bad of [{ evil: 1 }, 123, ['x']]) {
+    const response = call(req('POST', '/api/groups', { body: { groupId: '555', name: bad } }), d);
+    assert.equal(response.status, 400, `name=${JSON.stringify(bad)} 应 400`);
+    assert.deepEqual(response.json, { error: 'invalid_group_name' });
+  }
+  assert.equal(d.store.listWatchedGroups().length, 0, '非法输入不应写入');
+
+  // 不传 / null / 空串都合法
+  for (const ok of [undefined, null, '']) {
+    const body = ok === undefined ? { groupId: '666' } : { groupId: '666', name: ok };
+    const response = call(req('POST', '/api/groups', { body }), d);
+    assert.equal(response.status, 201, `name=${String(ok)} 应被接受`);
+  }
+  d.store.close();
+});
+
+test('PATCH 空 body 或全是未知字段时返回 400，不是静默 200', () => {
+  // 回归：曾经 {} 与 {due_at:...}（拼错字段名）都返回 200，调用方以为改成功了。
+  const d = deps();
+  const created = call(req('POST', '/api/todos', { body: { title: 'A' } }), d);
+  const id = (created.json as { id: number }).id;
+
+  for (const body of [{}, { totallyUnknownField: 123 }, { due_at: '2025-10-28T15:00' }]) {
+    const response = call(req('PATCH', `/api/todos/${String(id)}`, { body }), d);
+    assert.equal(response.status, 400, `${JSON.stringify(body)} 应 400`);
+    const payload = response.json as { error: string; accepted?: string[] };
+    assert.equal(payload.error, 'no_known_fields');
+    assert.ok(Array.isArray(payload.accepted), '错误体应列出可接受字段名');
+    assert.ok(payload.accepted?.includes('dueAt'), '应提示正确拼写 dueAt');
+  }
+  d.store.close();
+});
+
+test('PATCH 至少一个已知字段时正常更新', () => {
+  const d = deps();
+  const created = call(req('POST', '/api/todos', { body: { title: 'A' } }), d);
+  const id = (created.json as { id: number }).id;
+  const response = call(
+    req('PATCH', `/api/todos/${String(id)}`, { body: { title: 'B', junk: 1 } }),
+    d,
+  );
+  assert.equal(response.status, 200, '有已知字段时未知字段被忽略即可');
+  assert.equal((response.json as { title: string }).title, 'B');
+  d.store.close();
+});
+
+test('AI 错误能通过状态收集器进入面板（用户故事 64）', () => {
+  // 要求「推送错误、AI 错误、WS 错误的最近记录」三类，ai 不能缺。
+  const tracker = createStatusTracker(() => new Date('2025-10-27T10:00:00Z'));
+  tracker.recordError('ai', 'AI 抽取重试仍失败，降级为规则抽取：超时');
+  tracker.recordError('ws', 'WS 连接错误');
+  tracker.recordError('push', '推送失败');
+
+  const snapshot = tracker.snapshot({ aiEnabled: false, pushEnabled: true, timeZone: TZ });
+  const sources = snapshot.recentErrors.map((e) => e.source).sort();
+  assert.deepEqual(sources, ['ai', 'push', 'ws'], '三类错误都要能被面板看到');
+});

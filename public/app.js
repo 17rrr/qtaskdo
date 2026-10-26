@@ -311,9 +311,18 @@ async function patchTodo(id, patch) {
   }
 }
 
+/**
+ * 编辑待办（用户故事 58：标题、详情、截止时间、优先级四项都要能改）。
+ *
+ * 用 prompt 串联四次输入而不是做一个编辑弹窗：这一版优先保证「四项都能改」，
+ * 交互形态后续可以换成表单。取消任意一步即放弃本次编辑，不做部分保存。
+ */
 async function editTodo(todo) {
   const title = window.prompt('标题', todo.title);
   if (title === null || title.trim() === '') return;
+
+  const detail = window.prompt('详情（留空表示清除）', todo.detail ?? '');
+  if (detail === null) return;
 
   // datetime-local 需要 yyyy-MM-ddTHH:mm，把 ISO 转成本地时间显示
   let dueDefault = '';
@@ -327,10 +336,19 @@ async function editTodo(todo) {
   const dueInput = window.prompt('截止时间（留空表示无截止，格式 2025-10-28T15:00）', dueDefault);
   if (dueInput === null) return;
 
+  const priorityInput = window.prompt('优先级（low / normal / high，留空表示不设）', todo.priority ?? '');
+  if (priorityInput === null) return;
+  const priority = priorityInput.trim().toLowerCase();
+
   try {
     await api(`/api/todos/${String(todo.id)}`, {
       method: 'PATCH',
-      body: JSON.stringify({ title: title.trim(), dueAt: dueInput.trim() === '' ? null : dueInput.trim() }),
+      body: JSON.stringify({
+        title: title.trim(),
+        detail: detail.trim() === '' ? null : detail.trim(),
+        dueAt: dueInput.trim() === '' ? null : dueInput.trim(),
+        priority: priority === '' ? null : priority,
+      }),
     });
     await loadTodos();
     setStatus('已保存');

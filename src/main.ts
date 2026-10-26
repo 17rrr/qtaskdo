@@ -69,7 +69,12 @@ async function main(): Promise<void> {
     extractor,
     timeZone: config.timeZone,
     dedupWindowMs: config.dedupWindowMs,
-    onError: (message) => logger.error(message),
+    // AI 失败要同时进日志与面板（用户故事 64 明确要求「AI 错误」可见）：
+    // 降级为规则抽取时待办会标「待确认」，但号主还需要知道「为什么」。
+    onError: (message) => {
+      logger.error(message);
+      statusTracker.recordError('ai', message);
+    },
     onInfo: (message) => logger.info(message),
   });
 

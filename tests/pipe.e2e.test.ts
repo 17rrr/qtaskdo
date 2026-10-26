@@ -33,6 +33,10 @@ async function startServer(extraEnv: Record<string, string> = {}): Promise<Runni
       ONEBOT_ACCESS_TOKEN: TOKEN,
       WATCHED_GROUP_IDS: GROUP_ID,
       ONEBOT_WS_PORT: '0',
+      // 面板端口也必须动态分配：里程碑 4 起 main 会真的监听 HTTP_PORT。
+      // 漏了这一项时所有 e2e 子进程都抢默认的 8787，而 node --test 默认并发跑
+      // 多个测试文件 → EADDRINUSE，失败条数随机漂移，最糟时进程挂住不退。
+      HTTP_PORT: '0',
       DATA_DIR: dataDir,
       ...extraEnv,
     },
@@ -837,6 +841,33 @@ test('面板能通过 API 管理关注群（用户故事 10）', async () => {
       groups: Array<{ groupId: string }>;
     };
     assert.ok(!after.groups.some((g) => g.groupId === '999'), '取消后不应再出现');
+  } finally {
+    await server.stop();
+  }
+});
+
+test('AI 失败降级时，错误会出现在面板的 /api/status 里（用户故事 64）', async () => {
+  const server = await startServer({
+    BATCH_MAX_COUNT: '1',
+    // 指向必然连不上的 AI 端点，触发「失败 → 重试 → 降级」整条路径
+    AI_BASE_URL: 'http://127.0.0.1:1/v1',
+    AI_API_KEY: 'sk-test',
+    AI_MODEL: 'test-model',
+  });
+  try {
+    const socket = await connect(server.port, TOKEN);
+    socket.send(JSON.stringify(groupMessageEvent()));
+    // 等降级完成（待办仍会产出，但标记待确认）
+    await waitForOutput(server, (out) => out.includes('[待办]'), 12_000);
+
+    const panelPort = await waitForPanelPort(server);
+    const status = (await (
+      await fetch(`http://127.0.0.1:${String(panelPort)}/api/status`)
+    ).json()) as { recentErrors: Array<{ source: string; message: string }> };
+
+    const aiErrors = status.recentErrors.filter((e) => e.source === 'ai');
+    assert.ok(aiErrors.length > 0, `AI 错误应出现在面板状态里。实际：${JSON.stringify(status.recentErrors)}`);
+    socket.close();
   } finally {
     await server.stop();
   }

@@ -128,7 +128,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
     }
 
     const type = servedIndex
-      ? MIME_TYPES['.html']
+      ? (MIME_TYPES['.html'] ?? 'text/html; charset=utf-8')
       : (MIME_TYPES[extname(filePath).toLowerCase()] ?? 'application/octet-stream');
     response.writeHead(200, {
       'content-type': type,

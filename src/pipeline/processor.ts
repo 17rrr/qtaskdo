@@ -5,7 +5,6 @@ import { extractByRules } from '../rules/fallback.ts';
 import type { Batch } from '../pipeline/batcher.ts';
 import type { Store } from '../store/index.ts';
 import { normalizeTitle } from '../store/index.ts';
-import { toIsoWithOffset } from '../time.ts';
 import { toSnippet, type NewTodo, type Todo } from '../domain.ts';
 
 /**

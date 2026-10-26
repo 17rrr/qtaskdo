@@ -196,8 +196,16 @@ function addGroup(request: ApiRequest, deps: ApiDeps): ApiResponse {
   if (groupId === '') return json(400, { error: 'group_id_required' });
   if (!/^\d+$/.test(groupId)) return json(400, { error: 'invalid_group_id' });
 
-  const name = asString(body.name)?.trim() ?? null;
-  const group = deps.store.setGroupWatched(groupId, true, name === '' ? null : name);
+  // name 与 detail 同构：可以不传，或传字符串；传对象/数字等一律 400。
+  // 不能静默存成 null —— 那样调用方会以为群名写进去了。
+  let name: string | null = null;
+  if (body.name !== undefined && body.name !== null) {
+    const parsed = asString(body.name);
+    if (parsed === null) return json(400, { error: 'invalid_group_name' });
+    name = parsed.trim() === '' ? null : parsed.trim();
+  }
+
+  const group = deps.store.setGroupWatched(groupId, true, name);
   return group === null ? json(500, { error: 'write_failed' }) : json(201, group);
 }
 
@@ -350,6 +358,15 @@ function updateTodo(id: number, request: ApiRequest, deps: ApiDeps): ApiResponse
     const status = parseStatus(body.status);
     if (status === null) return json(400, { error: 'invalid_status' });
     patch.status = status;
+  }
+
+  // 一个字段都没认出来就返回 400，而不是 200。
+  // 否则调用方把 dueAt 写成 due_at 时会拿到「成功」，却什么也没改。
+  if (Object.keys(patch).length === 0) {
+    return json(400, {
+      error: 'no_known_fields',
+      accepted: ['title', 'detail', 'dueAt', 'status', 'priority', 'needsReview'],
+    });
   }
 
   const updated = deps.store.updateTodo(id, patch);
