@@ -104,6 +104,7 @@ NapCat（你的 QQ 大号）
 | `ONEBOT_WS_PORT` | 否 | `16700` | 反向 WS 监听端口 |
 | `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | 否 | — | 三项齐全才启用 AI；填一半会拒绝启动 |
 | `AI_TIMEOUT_MS` | 否 | `60000` | 单次 AI 调用超时 |
+| `OWNER_HINT` | 否 | — | 号主群昵称或 QQ 号，供 AI 判断「这条是否与号主有关」，不填则只能靠猜 |
 | `BATCH_MAX_COUNT` | 否 | `30` | 同群攒够这么多条即送抽取 |
 | `BATCH_MAX_WAIT_MS` | 否 | `180000` | 首批消息最多等这么久 |
 | `DEDUP_WINDOW_MS` | 否 | `86400000` | 去重窗口（24 小时） |
