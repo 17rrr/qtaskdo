@@ -6,6 +6,8 @@ import { openStore } from './store/index.ts';
 import { createBatcher } from './pipeline/batcher.ts';
 import { createProcessor } from './pipeline/processor.ts';
 import { createAiExtractor, type Extractor } from './ai/extractor.ts';
+import { createQqBotClient } from './notify/qqbot.ts';
+import { createScheduler } from './notify/scheduler.ts';
 
 /**
  * 里程碑 2：NapCat → 攒批 → 抽取（AI 或规则兜底）→ 去重 → SQLite。
@@ -63,6 +65,25 @@ async function main(): Promise<void> {
     onInfo: (message) => logger.info(message),
   });
 
+  // 推送链路：未配置 QQ 机器人时整条链路关闭，其余功能照常跑。
+  // spec §4.2 的关键点：读（NapCat）与推（官方 Bot）相互解耦，
+  // 大号掉线时推送仍能送达，这也是这里分两个 try 的原因。
+  const scheduler =
+    config.qqbot === null
+      ? null
+      : createScheduler({
+          store,
+          client: createQqBotClient({
+            appId: config.qqbot.appId,
+            clientSecret: config.qqbot.clientSecret,
+            ownerOpenId: config.qqbot.ownerOpenId,
+          }),
+          timeZone: config.timeZone,
+          dueLeadMs: config.dueLeadMs,
+          onInfo: (message) => logger.info(message),
+          onError: (message) => logger.error(message),
+        });
+
   const batcher = createBatcher({
     maxCount: config.batchMaxCount,
     maxWaitMs: config.batchMaxWaitMs,
@@ -72,12 +93,18 @@ async function main(): Promise<void> {
       );
       void processor
         .process(event.batch)
-        .then((result) => {
+        .then(async (result) => {
           for (const todo of result.inserted) logger.todo(todo);
           logger.batch(
             `群 ${event.batch.groupId} 产出 ${result.inserted.length} 条待办，去重跳过 ${result.skipped} 条，来源 ${result.source}` +
               (result.note === null ? '' : `（${result.note}）`),
           );
+
+          // 入库后立即推送新待办（spec §7.5「入库后立即推送」）。
+          // 推送失败不能让批次处理抛错 —— 待办已经安全落库，推送下次节拍会重试。
+          if (scheduler !== null && result.inserted.length > 0) {
+            await scheduler.pushNewTodos();
+          }
         })
         .catch((error: unknown) => {
           const message = error instanceof Error ? error.message : String(error);
@@ -91,6 +118,19 @@ async function main(): Promise<void> {
         });
     },
   });
+
+  // 到期扫描节拍（spec §7.5：每分钟一次）。
+  // 除了扫到期，也顺带补发「入库时推送失败」的新待办。
+  const schedulerTimer =
+    scheduler === null
+      ? null
+      : setInterval(() => {
+          void scheduler.tick().catch((error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error);
+            logger.error(`推送节拍失败：${message}`);
+          });
+        }, config.schedulerIntervalMs);
+  schedulerTimer?.unref();
 
   // 攒批的时间上限需要一个节拍器驱动；用单调递增的定时器而不是 sleep。
   const tickTimer = setInterval(() => {
@@ -127,6 +167,11 @@ async function main(): Promise<void> {
   logger.info(
     `攒批阈值：${config.batchMaxCount} 条 或 ${Math.round(config.batchMaxWaitMs / 1000)} 秒；去重窗口 ${Math.round(config.dedupWindowMs / 3600_000)} 小时。`,
   );
+  logger.info(
+    scheduler === null
+      ? '未配置 QQ 机器人，推送链路关闭（待办仍会正常入库）。'
+      : `推送已启用：到期前 ${Math.round(config.dueLeadMs / 60000)} 分钟提醒，每 ${Math.round(config.schedulerIntervalMs / 1000)} 秒扫描一次。`,
+  );
   logger.info('请在 NapCat 中配置反向 WebSocket 指向上述地址。');
 
   let stopped = false;
@@ -135,6 +180,7 @@ async function main(): Promise<void> {
     stopped = true;
     logger.info('收到退出信号，正在关闭…');
     clearInterval(tickTimer);
+    if (schedulerTimer !== null) clearInterval(schedulerTimer);
     // 未成批的消息在退出时丢弃（不落盘），符合 spec 7.2。
     batcher.discard();
     void server.stop().then(() => {

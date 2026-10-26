@@ -29,6 +29,13 @@ export interface Store {
   insertTodo(todo: NewTodo): Todo;
   getTodo(id: number): Todo | null;
   listTodos(filter?: TodoFilter): Todo[];
+  /**
+   * 到期扫描：pending、有截止时间、未推过到期提醒、且 `due_at_ms <= beforeMs`。
+   * 传毫秒而不是字符串，调用方不必关心时区格式。
+   */
+  listDueForNotification(beforeMs: number, limit?: number): Todo[];
+  /** 新待办推送：pending 且从未推送过。 */
+  listPendingUnnotified(limit?: number): Todo[];
   updateTodo(id: number, patch: TodoPatch): Todo | null;
   deleteTodo(id: number): boolean;
   /**
@@ -69,7 +76,7 @@ export interface TodoPatch {
   dueNotifiedAt?: string | null;
 }
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const WRITE_RETRY_LIMIT = 3;
 
 /**
@@ -95,6 +102,7 @@ interface TodoRow {
   title: string;
   detail: string | null;
   due_at: string | null;
+  due_at_ms: number | null;
   status: string;
   priority: string | null;
   needs_review: number;
@@ -196,11 +204,21 @@ export function openStore(options: OpenStoreOptions): Store {
   const insertTodoStmt = (): ReturnType<DatabaseSync['prepare']> =>
     db.prepare(`
       INSERT INTO todos (
-        title, detail, due_at, status, priority, needs_review,
+        title, detail, due_at, due_at_ms, status, priority, needs_review,
         source_group_id, source_sender_id, source_sender_name, source_message_id,
         source_snippet, ai_confidence, notified_at, due_notified_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
     `);
+
+  /**
+   * 把带偏移的 ISO 时间换算成 epoch 毫秒。
+   * 无法解析返回 null —— 到期扫描宁可漏扫一条，也不按假时间推送。
+   */
+  function toEpochMs(iso: string | null): number | null {
+    if (iso === null) return null;
+    const parsed = Date.parse(iso);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
 
   function rowToTodo(row: TodoRow): Todo {
     return {
@@ -240,6 +258,7 @@ export function openStore(options: OpenStoreOptions): Store {
           title               TEXT NOT NULL,
           detail              TEXT,
           due_at              TEXT,
+          due_at_ms           INTEGER,
           status              TEXT NOT NULL,
           priority            TEXT,
           needs_review        INTEGER NOT NULL DEFAULT 0,
@@ -270,8 +289,35 @@ export function openStore(options: OpenStoreOptions): Store {
         );
       `);
 
+      // v1 建库时没有 due_at_ms。旧库要补列并回填，否则到期扫描查不到历史数据。
+      // 注意：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，必须显式 ALTER。
+      // 补列必须发生在建 due_at_ms 索引之前 —— 否则旧库上建索引会因列不存在而直接抛错，
+      // 整个迁移失败、进程起不来。
+      const columns = db.prepare('PRAGMA table_info(todos)').all() as unknown as Array<{
+        name: string;
+      }>;
+      const hasDueMs = columns.some((column) => column.name === 'due_at_ms');
+      if (!hasDueMs) {
+        db.exec('ALTER TABLE todos ADD COLUMN due_at_ms INTEGER');
+      }
+
+      // 到期扫描与按截止时间排序都走这一列：整数比较不受时区偏移影响。
+      db.exec('CREATE INDEX IF NOT EXISTS idx_todos_status_due_ms ON todos(status, due_at_ms)');
+
+      // 回填：把已有的 due_at 字符串换算成毫秒。解析失败的行留 NULL（不猜）。
+      const needsBackfill = db
+        .prepare('SELECT id, due_at FROM todos WHERE due_at IS NOT NULL AND due_at_ms IS NULL')
+        .all() as unknown as Array<{ id: number; due_at: string }>;
+      if (needsBackfill.length > 0) {
+        const update = db.prepare('UPDATE todos SET due_at_ms = ? WHERE id = ?');
+        for (const row of needsBackfill) {
+          const parsed = Date.parse(row.due_at);
+          if (!Number.isNaN(parsed)) update.run(parsed, row.id);
+        }
+      }
+
       const current = store.getMeta('schema_version');
-      if (current === null) {
+      if (current === null || Number(current) < SCHEMA_VERSION) {
         store.setMeta('schema_version', String(SCHEMA_VERSION));
       }
     },
@@ -309,6 +355,7 @@ export function openStore(options: OpenStoreOptions): Store {
           todo.title,
           todo.detail,
           todo.dueAt,
+          toEpochMs(todo.dueAt),
           'pending',
           todo.priority,
           todo.needsReview ? 1 : 0,
@@ -359,10 +406,44 @@ export function openStore(options: OpenStoreOptions): Store {
 
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
       const limit = filter.limit !== undefined ? `LIMIT ${Math.max(1, filter.limit)}` : '';
-      // 待办按截止时间排序：无截止的排最后（SQLite 中 NULL 最小，故用 IS NULL 显式下沉）。
+      // 按截止时间排序用整数毫秒列，不用字符串：带偏移的 ISO 串字符序 ≠ 瞬时序
+      // （`+08:00` 与 `Z` 混在同一列表里会排错）。无截止的排最后。
       const rows = db
-        .prepare(`SELECT * FROM todos ${where} ORDER BY due_at IS NULL, due_at ASC, id ASC ${limit}`)
+        .prepare(
+          `SELECT * FROM todos ${where} ORDER BY due_at_ms IS NULL, due_at_ms ASC, id ASC ${limit}`,
+        )
         .all(...params) as unknown as TodoRow[];
+      return rows.map(rowToTodo);
+    },
+
+    listDueForNotification(beforeMs: number, limit = 100): Todo[] {
+      // 到期扫描：只要 pending、有截止时间、还没推过到期提醒、且已进入提醒窗口。
+      // 用整数比较，避免时区偏移带来的字符串错位。
+      const rows = db
+        .prepare(
+          `SELECT * FROM todos
+           WHERE status = 'pending'
+             AND due_at_ms IS NOT NULL
+             AND due_at_ms <= ?
+             AND due_notified_at IS NULL
+           ORDER BY due_at_ms ASC
+           LIMIT ?`,
+        )
+        .all(beforeMs, limit) as unknown as TodoRow[];
+      return rows.map(rowToTodo);
+    },
+
+    listPendingUnnotified(limit = 100): Todo[] {
+      // 新待办推送：入库后从未推送过的 pending 待办。按创建时间正序，先来先推。
+      const rows = db
+        .prepare(
+          `SELECT * FROM todos
+           WHERE status = 'pending'
+             AND notified_at IS NULL
+           ORDER BY created_at ASC, id ASC
+           LIMIT ?`,
+        )
+        .all(limit) as unknown as TodoRow[];
       return rows.map(rowToTodo);
     },
 
@@ -377,7 +458,11 @@ export function openStore(options: OpenStoreOptions): Store {
 
       if (patch.title !== undefined) set('title', patch.title);
       if (patch.detail !== undefined) set('detail', patch.detail);
-      if (patch.dueAt !== undefined) set('due_at', patch.dueAt);
+      if (patch.dueAt !== undefined) {
+        // due_at 与 due_at_ms 必须成对更新，否则扫描会看到旧时间。
+        set('due_at', patch.dueAt);
+        set('due_at_ms', toEpochMs(patch.dueAt));
+      }
       if (patch.status !== undefined) set('status', patch.status);
       if (patch.priority !== undefined) set('priority', patch.priority);
       if (patch.needsReview !== undefined) set('needs_review', patch.needsReview ? 1 : 0);

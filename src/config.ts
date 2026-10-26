@@ -9,6 +9,14 @@ export interface AiConfig {
   timeoutMs: number;
 }
 
+/** 官方 QQ 机器人配置。未配置时整条推送链路关闭，其余功能照常。 */
+export interface QqBotConfig {
+  appId: string;
+  clientSecret: string;
+  /** 号主的 openid（机器人维度，需号主先私聊机器人一句才能取得） */
+  ownerOpenId: string;
+}
+
 export interface Config {
   /** NapCat 反向 WS 连接的监听端口 */
   onebotPort: number;
@@ -16,7 +24,7 @@ export interface Config {
   onebotToken: string;
   /** 关注群号白名单 */
   watchedGroupIds: Set<string>;
-  /** 面板端口（里程碑 2 仍未使用） */
+  /** 面板端口（里程碑 3 仍未使用） */
   httpPort: number;
   /** 数据库目录；`:memory:` 表示内存库（测试用） */
   dataDir: string;
@@ -35,6 +43,12 @@ export interface Config {
    * 规格 §7.2 要求每批携带，缺失时 AI 只能靠猜。
    */
   ownerHint: string | null;
+  /** QQ 机器人配置；null 表示未配置，推送链路关闭 */
+  qqbot: QqBotConfig | null;
+  /** 到期提醒提前量（毫秒），默认 60 分钟 */
+  dueLeadMs: number;
+  /** 到期扫描节拍（毫秒），默认 60 秒 */
+  schedulerIntervalMs: number;
 }
 
 export interface LoadResult {
@@ -50,6 +64,8 @@ const DEFAULT_BATCH_MAX_COUNT = 30;
 const DEFAULT_BATCH_MAX_WAIT_MS = 3 * 60 * 1000;
 const DEFAULT_DEDUP_WINDOW_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_AI_TIMEOUT_MS = 60 * 1000;
+const DEFAULT_DUE_LEAD_MS = 60 * 60 * 1000;
+const DEFAULT_SCHEDULER_INTERVAL_MS = 60 * 1000;
 
 export function loadConfig(env: Record<string, string | undefined>): LoadResult {
   const errors: string[] = [];
@@ -134,6 +150,33 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
     errors.push(`AI 配置不完整，缺少 ${missing.join(', ')}（三项都填才启用 AI，否则请全部留空）`);
   }
 
+  // QQ 机器人同样是可选层：三项齐全才启用推送，缺任一项则整条推送链路关闭。
+  // 与 AI 一致地采用「填一半即报错」，避免静默不推送却没人知道。
+  const qqbotAppId = optional('QQBOT_APP_ID');
+  const qqbotSecret = optional('QQBOT_CLIENT_SECRET');
+  const qqbotOpenId = optional('QQBOT_OWNER_OPENID');
+
+  let qqbot: QqBotConfig | null = null;
+  if (qqbotAppId !== undefined && qqbotSecret !== undefined && qqbotOpenId !== undefined) {
+    qqbot = { appId: qqbotAppId, clientSecret: qqbotSecret, ownerOpenId: qqbotOpenId };
+  } else if (qqbotAppId !== undefined || qqbotSecret !== undefined || qqbotOpenId !== undefined) {
+    const missing = [
+      qqbotAppId === undefined ? 'QQBOT_APP_ID' : null,
+      qqbotSecret === undefined ? 'QQBOT_CLIENT_SECRET' : null,
+      qqbotOpenId === undefined ? 'QQBOT_OWNER_OPENID' : null,
+    ].filter((k): k is string => k !== null);
+    errors.push(
+      `QQ 机器人配置不完整，缺少 ${missing.join(', ')}（三项都填才启用推送，否则请全部留空）`,
+    );
+  }
+
+  const dueLeadMs = positiveInt('DUE_LEAD_MS', DEFAULT_DUE_LEAD_MS, 1);
+  const schedulerIntervalMs = positiveInt(
+    'SCHEDULER_INTERVAL_MS',
+    DEFAULT_SCHEDULER_INTERVAL_MS,
+    1,
+  );
+
   const watchedGroupIds = new Set(
     (env.WATCHED_GROUP_IDS ?? '')
       .split(',')
@@ -166,6 +209,9 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
       dedupWindowMs,
       ai,
       ownerHint: optional('OWNER_HINT') ?? null,
+      qqbot,
+      dueLeadMs,
+      schedulerIntervalMs,
     },
     errors,
   };

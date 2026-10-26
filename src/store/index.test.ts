@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,7 +34,7 @@ function sampleTodo(overrides: Partial<NewTodo> = {}): NewTodo {
 test('迁移可重复执行且写入 schema 版本', () => {
   const store = freshStore();
   store.migrate();
-  assert.equal(store.getMeta('schema_version'), '1');
+  assert.equal(store.getMeta('schema_version'), '2', 'v2 加 due_at_ms 与到期扫描索引');
   store.close();
 });
 
@@ -235,5 +236,106 @@ test('insertTodo 读不回时抛错，不返回 null', () => {
   const created = store.insertTodo(sampleTodo());
   assert.ok(created, '正常写入应返回值而不是 null');
   assert.equal(typeof created.id, 'number');
+  store.close();
+});
+
+test('从 v1 旧库升级会补出 due_at_ms 并回填', () => {
+  // 旧库没有 due_at_ms 列。CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，
+  // 必须靠显式 ALTER + 回填，否则到期扫描看不到历史待办。
+  const dir = mkdtempSync(join(tmpdir(), 'qtaskdo-migrate-'));
+  try {
+    const db = new DatabaseSync(join(dir, 'qtaskdo.db'));
+    db.exec(`
+      CREATE TABLE todos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL, detail TEXT, due_at TEXT, status TEXT NOT NULL,
+        priority TEXT, needs_review INTEGER NOT NULL DEFAULT 0,
+        source_group_id TEXT, source_sender_id TEXT, source_sender_name TEXT,
+        source_message_id TEXT, source_snippet TEXT, ai_confidence REAL,
+        notified_at TEXT, due_notified_at TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      INSERT INTO todos (title, due_at, status, created_at, updated_at)
+      VALUES ('旧待办', '2025-10-28T15:00:00+08:00', 'pending', '2025-10-27T00:00:00.000Z', '2025-10-27T00:00:00.000Z');
+    `);
+    db.close();
+
+    const store = openStore({ dataDir: dir });
+    store.migrate();
+
+    assert.equal(store.listTodos().length, 1);
+    assert.equal(store.listTodos()[0]?.title, '旧待办');
+
+    // 回填后的毫秒列必须可用于到期扫描
+    const due = store.listDueForNotification(Date.parse('2025-10-28T15:00:00+08:00'));
+    assert.equal(due.length, 1, '旧待办应能被到期扫描查到');
+    assert.equal(store.getMeta('schema_version'), '2');
+    store.close();
+  } finally {
+    // Windows 上 SQLite 的 WAL/SHM 句柄可能稍后才释放，删目录会 EPERM。
+    // 清理失败不该让测试失败——断言已经跑完了。
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // 临时目录留给系统清理即可。
+    }
+  }
+});
+
+test('到期扫描只返回未推送且进入窗口的 pending 待办', () => {
+  const store = freshStore();
+  const soon = store.insertTodo(sampleTodo({ title: '快到期', dueAt: '2025-10-28T15:00:00+08:00' }));
+  const later = store.insertTodo(sampleTodo({ title: '还早', dueAt: '2025-10-30T15:00:00+08:00' }));
+  const done = store.insertTodo(sampleTodo({ title: '已完成', dueAt: '2025-10-28T15:00:00+08:00' }));
+  const noDue = store.insertTodo(sampleTodo({ title: '无截止' }));
+  assert.ok(soon && later && done && noDue);
+  store.updateTodo(done.id, { status: 'done' });
+
+  const before = Date.parse('2025-10-28T15:00:00+08:00');
+  const due = store.listDueForNotification(before);
+
+  assert.deepEqual(
+    due.map((t) => t.title),
+    ['快到期'],
+    '只应命中快到期那条',
+  );
+
+  // 已推送过的不再返回（保证各只推一次）
+  store.updateTodo(soon.id, { dueNotifiedAt: '2025-10-28T14:30:00+08:00' });
+  assert.equal(store.listDueForNotification(before).length, 0);
+  store.close();
+});
+
+test('新待办推送扫描排除已推送与已完成', () => {
+  const store = freshStore();
+  const a = store.insertTodo(sampleTodo({ title: 'A' }));
+  store.insertTodo(sampleTodo({ title: 'B' }));
+  assert.ok(a);
+
+  assert.deepEqual(
+    store.listPendingUnnotified().map((t) => t.title),
+    ['A', 'B'],
+  );
+
+  store.updateTodo(a.id, { notifiedAt: '2025-10-27T10:00:00+08:00' });
+  assert.deepEqual(
+    store.listPendingUnnotified().map((t) => t.title),
+    ['B'],
+    '已推送的应被排除',
+  );
+  store.close();
+});
+
+test('按截止时间排序不受时区偏移影响（整数毫秒列）', () => {
+  // 回归：按 due_at 字符串排序时，`+08:00` 与 `Z` 混在同一列表会排错。
+  const store = freshStore();
+  store.insertTodo(sampleTodo({ title: '晚', dueAt: '2025-10-28T10:00:00+08:00' })); // 02:00Z
+  store.insertTodo(sampleTodo({ title: '早', dueAt: '2025-10-27T20:00:00Z' }));       // 更早
+  store.insertTodo(sampleTodo({ title: '中', dueAt: '2025-10-28T00:00:00Z' }));
+
+  assert.deepEqual(
+    store.listTodos().map((t) => t.title),
+    ['早', '中', '晚'],
+  );
   store.close();
 });

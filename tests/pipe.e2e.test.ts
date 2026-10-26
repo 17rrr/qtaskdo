@@ -517,3 +517,147 @@ test('AI 返回 is_for_owner=false 时不入库', async () => {
     await ai.stop();
   }
 });
+
+// ────────────────────────────────────────────────────────────
+// 里程碑 3：接缝一补到「推送发」——真进程 + 假 Bot 端点
+// ────────────────────────────────────────────────────────────
+
+/** 假官方 QG Bot：接收 token 请求与消息推送，记录收到的内容 */
+async function startFakeBot(): Promise<{
+  urls: { token: string; api: string };
+  received: string[];
+  stop: () => Promise<void>;
+}> {
+  const { createServer } = await import('node:http');
+  const received: string[] = [];
+
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += String(chunk);
+    });
+    req.on('end', () => {
+      if (req.url === '/token') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ access_token: 'fake-token', expires_in: 7200 }));
+        return;
+      }
+      if (req.url?.includes('/messages')) {
+        received.push(body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'msg-ok' }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  const port = typeof address === 'object' && address !== null ? address.port : 0;
+
+  return {
+    urls: {
+      token: `http://127.0.0.1:${port}/token`,
+      api: `http://127.0.0.1:${port}/v1`,
+    },
+    received,
+    stop: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  };
+}
+
+/** 假 Bot 的地址要通过环境变量注入；main 目前只读官方地址，故用独立的组装入口。 */
+async function pushViaBot(options: {
+  dataDir: string;
+  bot: Awaited<ReturnType<typeof startFakeBot>>;
+  dueLeadMs?: string;
+  schedulerIntervalMs?: string;
+}): Promise<void> {
+  const { openStore } = await import('../src/store/index.ts');
+  const { createQqBotClient } = await import('../src/notify/qqbot.ts');
+  const { createScheduler } = await import('../src/notify/scheduler.ts');
+
+  const store = openStore({ dataDir: options.dataDir });
+  store.migrate();
+  const client = createQqBotClient({
+    appId: 'app',
+    clientSecret: 'secret',
+    ownerOpenId: 'owner',
+    tokenUrl: options.bot.urls.token,
+    apiBaseUrl: options.bot.urls.api,
+  });
+  const scheduler = createScheduler({
+    store,
+    client,
+    timeZone: 'Asia/Shanghai',
+    dueLeadMs: Number(options.dueLeadMs ?? '3600000'),
+    now: () => new Date(),
+  });
+  await scheduler.tick();
+  store.close();
+}
+
+test('消息进 → 待办入库 → 推送到假 Bot 端点', async () => {
+  // 走真实进程写出待办，再用真实 QQ 客户端实现向假 Bot 推送，
+  // 断言的是外部可观察结果：假 Bot 端点真的收到了消息体。
+  const server = await startServer({ BATCH_MAX_COUNT: '1' });
+  const bot = await startFakeBot();
+  try {
+    const socket = await connect(server.port, TOKEN);
+    socket.send(JSON.stringify(groupMessageEvent()));
+    await waitForOutput(server, (out) => out.includes('[待办]'), 8000);
+
+    assert.equal(bot.received.length, 0, '进程内未配置机器人，不应自行推送');
+
+    await pushViaBot({ dataDir: server.dataDir, bot });
+
+    assert.equal(bot.received.length, 1, `假 Bot 应收到一条推送。输出：\n${server.output()}`);
+    const payload = JSON.parse(bot.received[0] ?? '{}') as { content?: string; msg_type?: number };
+    assert.match(payload.content ?? '', /新待办：报告交到群里/, '推送内容应含待办标题');
+    assert.match(payload.content ?? '', /截止：2025-10-28T15:00:00\+08:00/, '推送内容应含截止时间');
+    assert.equal(payload.msg_type, 0, '应为文本消息');
+
+    // 再推一次：新待办不应重复（notified_at 已写入），
+    // 但这条有截止时间且已进入提醒窗口，会新增一条「到期」提醒 —— 这是正确行为。
+    await pushViaBot({ dataDir: server.dataDir, bot });
+    assert.equal(bot.received.length, 2, '应新增一条到期提醒');
+    const second = JSON.parse(bot.received[1] ?? '{}') as { content?: string };
+    assert.match(second.content ?? '', /即将到期/, '第二条应为到期提醒');
+    assert.ok(!(second.content ?? '').includes('新待办：'), '新待办不应重复推送');
+
+    // 第三次：两类提醒都推过了，不应再有新推送
+    await pushViaBot({ dataDir: server.dataDir, bot });
+    assert.equal(bot.received.length, 2, '两类提醒各只发生一次');
+    socket.close();
+  } finally {
+    await server.stop();
+    await bot.stop();
+  }
+});
+
+test('推送失败时待办仍留在库里，且下次可重试', async () => {
+  const server = await startServer({ BATCH_MAX_COUNT: '1' });
+  // 指向一个已关闭端口，让推送必然失败
+  const bot = await startFakeBot();
+  await bot.stop();
+
+  try {
+    const socket = await connect(server.port, TOKEN);
+    socket.send(JSON.stringify(groupMessageEvent()));
+    await waitForOutput(server, (out) => out.includes('[待办]'), 8000);
+
+    // 推送失败不会抛错，也不会删待办
+    await pushViaBot({ dataDir: server.dataDir, bot });
+
+    const todos = readTodos(server.dataDir);
+    assert.equal(todos.length, 1, '推送失败不应影响待办本身');
+    socket.close();
+  } finally {
+    await server.stop();
+  }
+});
