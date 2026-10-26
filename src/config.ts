@@ -26,6 +26,10 @@ export interface Config {
   watchedGroupIds: Set<string>;
   /** 面板端口（里程碑 3 仍未使用） */
   httpPort: number;
+  /** 面板监听地址，默认 127.0.0.1（仅本机可访问） */
+  httpHost: string;
+  /** 面板访问口令；非回环地址时必填 */
+  httpPassword: string | null;
   /** 数据库目录；`:memory:` 表示内存库（测试用） */
   dataDir: string;
   /** 时区，决定相对时间换算与展示 */
@@ -49,6 +53,11 @@ export interface Config {
   dueLeadMs: number;
   /** 到期扫描节拍（毫秒），默认 60 秒 */
   schedulerIntervalMs: number;
+  /**
+   * NapCat 的 HTTP API 基址，用于面板「拉取群列表供勾选」（用户故事 9）。
+   * null 表示未配置，面板退化为手工输入群号。
+   */
+  napcatHttpUrl: string | null;
 }
 
 export interface LoadResult {
@@ -66,6 +75,7 @@ const DEFAULT_DEDUP_WINDOW_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_AI_TIMEOUT_MS = 60 * 1000;
 const DEFAULT_DUE_LEAD_MS = 60 * 60 * 1000;
 const DEFAULT_SCHEDULER_INTERVAL_MS = 60 * 1000;
+const DEFAULT_HTTP_HOST = '127.0.0.1';
 
 export function loadConfig(env: Record<string, string | undefined>): LoadResult {
   const errors: string[] = [];
@@ -112,6 +122,20 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
   const onebotToken = required('ONEBOT_ACCESS_TOKEN');
   const onebotPort = port('ONEBOT_WS_PORT', DEFAULT_ONEBOT_PORT);
   const httpPort = port('HTTP_PORT', DEFAULT_HTTP_PORT);
+
+  // 面板默认只监听回环地址（用户故事 69）：不配置就绝不暴露到局域网。
+  const httpHost = optional('HTTP_HOST') ?? DEFAULT_HTTP_HOST;
+  // 外网访问必须显式设口令（用户故事 70），否则任何人都能改你的待办。
+  // 回环地址下不强制：只有本机能访问，口令没有实际防护收益。
+  const httpPassword = optional('HTTP_PASSWORD') ?? null;
+  const loopbackHosts = new Set(['127.0.0.1', 'localhost', '::1']);
+  if (!loopbackHosts.has(httpHost)) {
+    if (httpPassword === null) {
+      errors.push(
+        `配置 HTTP_HOST=${httpHost} 不是回环地址，必须同时设置 HTTP_PASSWORD，否则面板会对局域网无口令开放`,
+      );
+    }
+  }
 
   const dataDir = optional('DATA_DIR') ?? DEFAULT_DATA_DIR;
   const timeZone = optional('TZ') ?? DEFAULT_TIME_ZONE;
@@ -202,6 +226,8 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
       onebotToken,
       watchedGroupIds,
       httpPort,
+      httpHost,
+      httpPassword,
       dataDir,
       timeZone,
       batchMaxCount,
@@ -212,6 +238,7 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
       qqbot,
       dueLeadMs,
       schedulerIntervalMs,
+      napcatHttpUrl: optional('NAPCAT_HTTP_URL') ?? null,
     },
     errors,
   };

@@ -1,0 +1,424 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  createStatusTracker,
+  handleApiRequest,
+  type ApiDeps,
+  type ApiRequest,
+  type ApiResponse,
+} from './api.ts';
+import { openStore, type Store } from '../store/index.ts';
+import type { NapCatApi } from '../onebot/api.ts';
+
+const TZ = 'Asia/Shanghai';
+
+/** 造一个 NapCat 假实现 */
+function fakeNapCat(result: Awaited<ReturnType<NapCatApi['listGroups']>>): NapCatApi {
+  return { listGroups: () => Promise.resolve(result) };
+}
+
+function deps(store?: Store, napcat: NapCatApi | null = null): ApiDeps {
+  const s = store ?? openStore({ dataDir: ':memory:' });
+  s.migrate();
+  const tracker = createStatusTracker(() => new Date('2025-10-27T10:00:00Z'));
+  return {
+    store: s,
+    timeZone: TZ,
+    status: () => tracker.snapshot({ aiEnabled: false, pushEnabled: false, timeZone: TZ }),
+    napcat,
+  };
+}
+
+function req(
+  method: string,
+  path: string,
+  options: { query?: Record<string, string>; body?: unknown } = {},
+): ApiRequest {
+  return {
+    method,
+    path,
+    query: new URLSearchParams(options.query ?? {}),
+    body: options.body,
+  };
+}
+
+/**
+ * 同步调用助手：断言该路由确实同步返回。
+ * 同步路由占绝大多数，这样用例不必每条都写 await。
+ */
+function call(request: ApiRequest, d: ApiDeps): ApiResponse {
+  const result = handleApiRequest(request, d);
+  assert.ok(!(result instanceof Promise), `${request.method} ${request.path} 不应返回 Promise`);
+  return result;
+}
+
+// ── 待办：读 ───────────────────────────────────────────────
+
+test('GET /api/todos 返回空列表', () => {
+  const d = deps();
+  const response = call(req('GET', '/api/todos'), d);
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.json, { todos: [] });
+  d.store.close();
+});
+
+test('GET /api/todos/:id 读取单条，不存在返回 404，非法 id 返回 400', () => {
+  const d = deps();
+  const created = call(req('POST', '/api/todos', { body: { title: 'A' } }), d);
+  const id = (created.json as { id: number }).id;
+
+  const found = call(req('GET', `/api/todos/${String(id)}`), d);
+  assert.equal(found.status, 200);
+  assert.equal((found.json as { title: string }).title, 'A');
+
+  assert.equal(call(req('GET', '/api/todos/9999'), d).status, 404);
+  assert.equal(call(req('GET', '/api/todos/abc'), d).status, 400);
+  d.store.close();
+});
+
+// ── 待办：写 ───────────────────────────────────────────────
+
+test('POST /api/todos 手工新增并返回创建后的对象', () => {
+  const d = deps();
+  const response = call(
+    req('POST', '/api/todos', { body: { title: '写周报', priority: 'high' } }),
+    d,
+  );
+  assert.equal(response.status, 201);
+  const created = response.json as {
+    id: number;
+    title: string;
+    status: string;
+    priority: string;
+    needsReview: boolean;
+  };
+  assert.equal(created.title, '写周报');
+  assert.equal(created.status, 'pending');
+  assert.equal(created.priority, 'high');
+  assert.equal(created.needsReview, false, '手工补录不需要再让号主自己核对');
+  assert.ok(created.id > 0);
+  d.store.close();
+});
+
+test('POST 缺标题返回 400', () => {
+  const d = deps();
+  assert.equal(call(req('POST', '/api/todos', { body: {} }), d).status, 400);
+  assert.equal(call(req('POST', '/api/todos', { body: { title: '  ' } }), d).status, 400);
+  assert.equal(call(req('POST', '/api/todos'), d).status, 400);
+  d.store.close();
+});
+
+test('POST 的裸时间按配置时区解释并存成带偏移字符串', () => {
+  const d = deps();
+  const response = call(
+    req('POST', '/api/todos', { body: { title: '交报告', dueAt: '2025-10-28T15:00' } }),
+    d,
+  );
+  assert.equal(response.status, 201);
+  assert.equal((response.json as { dueAt: string }).dueAt, '2025-10-28T15:00:00+08:00');
+  d.store.close();
+});
+
+test('dueAt 缺省 / null / 空串都表示无截止时间', () => {
+  const d = deps();
+  for (const body of [{ title: 'a' }, { title: 'b', dueAt: null }, { title: 'c', dueAt: '' }]) {
+    const response = call(req('POST', '/api/todos', { body }), d);
+    assert.equal(response.status, 201, `${JSON.stringify(body)} 应被接受`);
+    assert.equal((response.json as { dueAt: string | null }).dueAt, null);
+  }
+  d.store.close();
+});
+
+test('非法截止时间返回 400 而不是存个假时间', () => {
+  const d = deps();
+  const response = call(req('POST', '/api/todos', { body: { title: 'x', dueAt: '明天下午' } }), d);
+  assert.equal(response.status, 400);
+  assert.deepEqual(response.json, { error: 'invalid_due_at' });
+  assert.equal(d.store.listTodos().length, 0, '不应写入任何东西');
+  d.store.close();
+});
+
+test('POST 的可选字段非法时返回 400，不静默存成 null', () => {
+  // 之前 detail:{} 会 201 并落库 null，让前端以为写成功了。
+  const d = deps();
+  assert.equal(
+    call(req('POST', '/api/todos', { body: { title: 'a', detail: {} } }), d).status,
+    400,
+  );
+  assert.equal(
+    call(req('POST', '/api/todos', { body: { title: 'b', priority: 'URGENT' } }), d).status,
+    400,
+  );
+  assert.equal(d.store.listTodos().length, 0);
+  d.store.close();
+});
+
+test('PATCH 局部更新只改点名字段并返回更新后对象', () => {
+  const d = deps();
+  const created = call(req('POST', '/api/todos', { body: { title: 'A' } }), d);
+  const id = (created.json as { id: number }).id;
+
+  const patched = call(req('PATCH', `/api/todos/${String(id)}`, { body: { status: 'done' } }), d);
+  assert.equal(patched.status, 200);
+  const todo = patched.json as { status: string; title: string };
+  assert.equal(todo.status, 'done');
+  assert.equal(todo.title, 'A', '未点名的字段不应变');
+  d.store.close();
+});
+
+test('PATCH 可清空截止时间与优先级', () => {
+  const d = deps();
+  const created = call(
+    req('POST', '/api/todos', {
+      body: { title: 'A', dueAt: '2025-10-28T15:00', priority: 'high' },
+    }),
+    d,
+  );
+  const id = (created.json as { id: number }).id;
+
+  const patched = call(
+    req('PATCH', `/api/todos/${String(id)}`, { body: { dueAt: null, priority: null } }),
+    d,
+  );
+  const todo = patched.json as { dueAt: string | null; priority: string | null };
+  assert.equal(todo.dueAt, null);
+  assert.equal(todo.priority, null);
+  d.store.close();
+});
+
+test('PATCH 各字段的校验策略一致：非法值一律 400', () => {
+  // 曾经 status 报 400，而 priority / needsReview / detail 静默吞值，
+  // 同一文件里三种策略会让调用方无法判断值有没有生效。
+  const d = deps();
+  const created = call(req('POST', '/api/todos', { body: { title: 'A' } }), d);
+  const id = (created.json as { id: number }).id;
+
+  const cases: Array<[Record<string, unknown>, string]> = [
+    [{ status: 'nope' }, 'invalid_status'],
+    [{ priority: 'URGENT' }, 'invalid_priority'],
+    [{ needsReview: 'yes' }, 'invalid_needs_review'],
+    [{ detail: {} }, 'invalid_detail'],
+    [{ dueAt: '明天' }, 'invalid_due_at'],
+  ];
+  for (const [body, expected] of cases) {
+    const response = call(req('PATCH', `/api/todos/${String(id)}`, { body }), d);
+    assert.equal(response.status, 400, `${JSON.stringify(body)} 应 400`);
+    assert.deepEqual(response.json, { error: expected });
+  }
+
+  // 非法输入不应改动任何字段
+  const todo = d.store.getTodo(id);
+  assert.equal(todo?.status, 'pending');
+  assert.equal(todo?.priority, null);
+  d.store.close();
+});
+
+test('PATCH 不存在的 id 返回 404（不是静默成功）', () => {
+  const d = deps();
+  assert.equal(
+    call(req('PATCH', '/api/todos/12345', { body: { status: 'done' } }), d).status,
+    404,
+  );
+  d.store.close();
+});
+
+test('DELETE 删除后返回 200，再删返回 404', () => {
+  const d = deps();
+  const created = call(req('POST', '/api/todos', { body: { title: 'A' } }), d);
+  const id = (created.json as { id: number }).id;
+
+  assert.equal(call(req('DELETE', `/api/todos/${String(id)}`), d).status, 200);
+  assert.equal(call(req('DELETE', `/api/todos/${String(id)}`), d).status, 404);
+  d.store.close();
+});
+
+// ── 待办：筛选 ─────────────────────────────────────────────
+
+test('按状态与关键字筛选', () => {
+  const d = deps();
+  call(req('POST', '/api/todos', { body: { title: '写周报' } }), d);
+  const second = call(req('POST', '/api/todos', { body: { title: '交报告' } }), d);
+  call(
+    req('PATCH', `/api/todos/${String((second.json as { id: number }).id)}`, {
+      body: { status: 'done' },
+    }),
+    d,
+  );
+
+  const pending = call(req('GET', '/api/todos', { query: { status: 'pending' } }), d);
+  assert.deepEqual(
+    (pending.json as { todos: Array<{ title: string }> }).todos.map((t) => t.title),
+    ['写周报'],
+  );
+
+  const keyword = call(req('GET', '/api/todos', { query: { keyword: '报告' } }), d);
+  assert.deepEqual(
+    (keyword.json as { todos: Array<{ title: string }> }).todos.map((t) => t.title),
+    ['交报告'],
+  );
+  d.store.close();
+});
+
+test('status=all 表示不过滤', () => {
+  const d = deps();
+  call(req('POST', '/api/todos', { body: { title: 'A' } }), d);
+  const response = call(req('GET', '/api/todos', { query: { status: 'all' } }), d);
+  assert.equal((response.json as { todos: unknown[] }).todos.length, 1);
+  d.store.close();
+});
+
+test('非法 limit 返回 400，过大 limit 被夹紧', () => {
+  const d = deps();
+  assert.equal(call(req('GET', '/api/todos', { query: { limit: 'abc' } }), d).status, 400);
+  assert.equal(call(req('GET', '/api/todos', { query: { limit: '0' } }), d).status, 400);
+  assert.equal(call(req('GET', '/api/todos', { query: { limit: '99999' } }), d).status, 200);
+  d.store.close();
+});
+
+// ── 关注群 ─────────────────────────────────────────────────
+
+test('GET /api/groups 返回关注群', () => {
+  const d = deps();
+  d.store.syncWatchedGroups(['111', '222']);
+  const response = call(req('GET', '/api/groups'), d);
+  assert.equal(response.status, 200);
+  const groups = (response.json as { groups: Array<{ groupId: string }> }).groups;
+  assert.deepEqual(
+    groups.map((g) => g.groupId),
+    ['111', '222'],
+  );
+  d.store.close();
+});
+
+test('POST /api/groups 新增关注群（用户故事 10）', () => {
+  const d = deps();
+  const response = call(req('POST', '/api/groups', { body: { groupId: '333', name: '实验室群' } }), d);
+  assert.equal(response.status, 201);
+  const group = response.json as { groupId: string; name: string; watched: boolean };
+  assert.equal(group.groupId, '333');
+  assert.equal(group.name, '实验室群');
+  assert.equal(group.watched, true);
+  assert.deepEqual(
+    d.store.listWatchedGroups().map((g) => g.groupId),
+    ['333'],
+  );
+  d.store.close();
+});
+
+test('POST /api/groups 校验群号', () => {
+  const d = deps();
+  assert.equal(call(req('POST', '/api/groups', { body: {} }), d).status, 400);
+  assert.equal(call(req('POST', '/api/groups', { body: { groupId: 'abc' } }), d).status, 400);
+  assert.equal(call(req('POST', '/api/groups'), d).status, 400);
+  d.store.close();
+});
+
+test('DELETE /api/groups/:id 取消关注', () => {
+  const d = deps();
+  d.store.syncWatchedGroups(['111', '222']);
+  const response = call(req('DELETE', '/api/groups/111'), d);
+  assert.equal(response.status, 200);
+  assert.equal((response.json as { watched: boolean }).watched, false);
+  assert.deepEqual(
+    d.store.listWatchedGroups().map((g) => g.groupId),
+    ['222'],
+  );
+  assert.equal(call(req('DELETE', '/api/groups/999'), d).status, 404);
+  d.store.close();
+});
+
+test('未配置 NapCat 时 /api/groups/available 返回 503 与可读说明', async () => {
+  const d = deps();
+  const response = await handleApiRequest(req('GET', '/api/groups/available'), d);
+  assert.ok(!(response instanceof Promise));
+  assert.equal(response.status, 503);
+  assert.equal((response.json as { error: string }).error, 'napcat_not_configured');
+  d.store.close();
+});
+
+test('配置 NapCat 后能拉取群列表并标出已关注（用户故事 9）', async () => {
+  const store = openStore({ dataDir: ':memory:' });
+  store.migrate();
+  store.syncWatchedGroups(['111']);
+  const d = deps(
+    store,
+    fakeNapCat({
+      ok: true,
+      groups: [
+        { groupId: '111', groupName: '已有群' },
+        { groupId: '222', groupName: '新群' },
+      ],
+    }),
+  );
+
+  const response = await handleApiRequest(req('GET', '/api/groups/available'), d);
+  assert.ok(!(response instanceof Promise));
+  assert.equal(response.status, 200);
+  const groups = (response.json as { groups: Array<{ groupId: string; watched: boolean }> }).groups;
+  assert.deepEqual(
+    groups.map((g) => `${g.groupId}:${String(g.watched)}`),
+    ['111:true', '222:false'],
+  );
+  store.close();
+});
+
+test('NapCat 拉取失败时返回 503 而不是 500', async () => {
+  const store = openStore({ dataDir: ':memory:' });
+  store.migrate();
+  const d = deps(store, fakeNapCat({ ok: false, reason: '连接 NapCat 失败：ECONNREFUSED' }));
+  const response = await handleApiRequest(req('GET', '/api/groups/available'), d);
+  assert.ok(!(response instanceof Promise));
+  assert.equal(response.status, 503);
+  assert.equal((response.json as { error: string }).error, 'napcat_unavailable');
+  assert.match((response.json as { message: string }).message, /ECONNREFUSED/);
+  store.close();
+});
+
+// ── 运行状态 ───────────────────────────────────────────────
+
+test('GET /api/status 返回运行状态快照', () => {
+  const d = deps();
+  const response = call(req('GET', '/api/status'), d);
+  assert.equal(response.status, 200);
+  const status = response.json as Record<string, unknown>;
+  assert.equal(status.connection, 'connecting');
+  assert.equal(status.lastMessageAt, null);
+  assert.deepEqual(status.bufferCounts, {});
+  assert.deepEqual(status.recentErrors, []);
+  d.store.close();
+});
+
+test('状态收集器记录连接、消息、缓冲与错误', () => {
+  const tracker = createStatusTracker(() => new Date('2025-10-27T10:00:00Z'));
+  tracker.setConnection('connected');
+  tracker.recordMessage('2025-10-27T02:00:00.000Z');
+  tracker.setBufferCounts({ '111': 3 });
+  tracker.recordError('push', '推送失败');
+
+  const snapshot = tracker.snapshot({ aiEnabled: true, pushEnabled: true, timeZone: TZ });
+  assert.equal(snapshot.connection, 'connected');
+  assert.equal(snapshot.lastMessageAt, '2025-10-27T02:00:00.000Z');
+  assert.deepEqual(snapshot.bufferCounts, { '111': 3 });
+  assert.equal(snapshot.recentErrors.length, 1);
+  assert.equal(snapshot.recentErrors[0]?.source, 'push');
+  assert.equal(snapshot.aiEnabled, true);
+});
+
+test('状态收集器只保留最近若干条错误，且最新的在前', () => {
+  const tracker = createStatusTracker(() => new Date('2025-10-27T10:00:00Z'));
+  for (let i = 0; i < 30; i += 1) tracker.recordError('ws', `错误 ${String(i)}`);
+
+  const snapshot = tracker.snapshot({ aiEnabled: false, pushEnabled: false, timeZone: TZ });
+  assert.equal(snapshot.recentErrors.length, 20, '应截断到上限');
+  assert.equal(snapshot.recentErrors[0]?.message, '错误 29', '最新的排在最前');
+});
+
+// ── 路由兜底 ───────────────────────────────────────────────
+
+test('未知路径与方法返回 404 / 405', () => {
+  const d = deps();
+  assert.equal(call(req('GET', '/api/nope'), d).status, 404);
+  assert.equal(call(req('PUT', '/api/todos'), d).status, 405);
+  assert.equal(call(req('GET', '/other'), d).status, 404);
+  d.store.close();
+});

@@ -8,6 +8,10 @@ import { createProcessor } from './pipeline/processor.ts';
 import { createAiExtractor, type Extractor } from './ai/extractor.ts';
 import { createQqBotClient } from './notify/qqbot.ts';
 import { createScheduler } from './notify/scheduler.ts';
+import { createStatusTracker } from './web/api.ts';
+import { createWebServer } from './web/server.ts';
+import { createNapCatApi } from './onebot/api.ts';
+import { resolve } from 'node:path';
 
 /**
  * 里程碑 2：NapCat → 攒批 → 抽取（AI 或规则兜底）→ 去重 → SQLite。
@@ -35,6 +39,10 @@ async function main(): Promise<void> {
   const store = openStore({ dataDir: config.dataDir });
   store.migrate();
   store.syncWatchedGroups(config.watchedGroupIds);
+
+  // 运行状态收集器：面板读它来回答「管道是不是还活着」。
+  // 由 main 在接线处往里写，各业务模块不反向依赖面板。
+  const statusTracker = createStatusTracker();
 
   const extractor: Extractor | null =
     config.ai === null
@@ -81,7 +89,10 @@ async function main(): Promise<void> {
           timeZone: config.timeZone,
           dueLeadMs: config.dueLeadMs,
           onInfo: (message) => logger.info(message),
-          onError: (message) => logger.error(message),
+          onError: (message) => {
+            logger.error(message);
+            statusTracker.recordError('push', message);
+          },
         });
 
   const batcher = createBatcher({
@@ -148,16 +159,53 @@ async function main(): Promise<void> {
       if (result.ok) {
         logger.message(result.message);
         batcher.add(result.message);
+        statusTracker.recordMessage(result.message.sentAt);
+        statusTracker.setBufferCounts(batcher.bufferCounts());
       } else {
         logger.filtered(result.reason);
       }
     },
-    onStatus: (status) => logger.status(status),
-    onError: (message) => logger.error(message),
+    onStatus: (status) => {
+      logger.status(status);
+      statusTracker.setConnection(status);
+    },
+    onError: (message) => {
+      logger.error(message);
+      statusTracker.recordError('ws', message);
+    },
   });
+
+  // 面板：与 OneBot 同进程、独立端口（spec §5「单进程单端口」指面板自身同源）。
+  const webServer = createWebServer({
+    port: config.httpPort,
+    host: config.httpHost,
+    password: config.httpPassword,
+    staticDir: resolve(import.meta.dirname, '..', 'public'),
+    api: {
+      store,
+      timeZone: config.timeZone,
+      // 未配置 NapCat HTTP API 时面板退化为手工输入群号（用户故事 9 的降级路径）
+      napcat:
+        config.napcatHttpUrl === null
+          ? null
+          : createNapCatApi({ baseUrl: config.napcatHttpUrl, token: config.onebotToken }),
+      status: () =>
+        statusTracker.snapshot({
+          aiEnabled: config.ai !== null,
+          pushEnabled: config.qqbot !== null,
+          timeZone: config.timeZone,
+        }),
+    },
+    onError: (message) => {
+      logger.error(message);
+      statusTracker.recordError('web', message);
+    },
+  });
+  const webPort = await webServer.start();
 
   const port = await server.start();
   logger.info(`OneBot WebSocket 已监听 127.0.0.1:${port}`);
+  logger.info(`面板已就绪：http://${config.httpHost}:${webPort}`);
   logger.info(`关注群：${[...config.watchedGroupIds].join(', ')}`);
   logger.info(
     config.ai === null
@@ -183,7 +231,8 @@ async function main(): Promise<void> {
     if (schedulerTimer !== null) clearInterval(schedulerTimer);
     // 未成批的消息在退出时丢弃（不落盘），符合 spec 7.2。
     batcher.discard();
-    void server.stop().then(() => {
+    // 两个服务都要停：只停一个会让进程挂在那里不退。
+    void Promise.all([server.stop(), webServer.stop()]).then(() => {
       store.close();
       process.exit(0);
     });

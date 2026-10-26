@@ -1,6 +1,7 @@
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import type { IncomingMessage as HttpRequest } from 'node:http';
 import type { ConnectionStatus } from './types.ts';
+import { extractToken, hashCode } from '../auth.ts';
 
 export interface OneBotServerOptions {
   /** 监听端口，传 0 表示由系统分配 */
@@ -91,14 +92,7 @@ export function createOneBotServer(options: OneBotServerOptions): OneBotServer {
 
 /** 校验 Authorization 头。接受 "Bearer <token>" 形式，也接受裸 token。 */
 function isAuthorized(header: string | undefined, expected: string): boolean {
-  if (header === undefined || header === '') return false;
-  const trimmed = header.trim();
-  const match = /^Bearer\s+(.+)$/i.exec(trimmed);
-  const provided = match !== null && match[1] !== undefined ? match[1] : trimmed;
-  if (provided.length !== expected.length) return false;
-  let diff = 0;
-  for (let i = 0; i < provided.length; i += 1) {
-    diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
-  }
-  return diff === 0;
+  const provided = extractToken(header);
+  if (provided === null) return false;
+  return hashCode(provided, expected);
 }

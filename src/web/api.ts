@@ -1,0 +1,406 @@
+import type { Store, TodoFilter } from '../store/index.ts';
+import { TODO_PRIORITIES, TODO_STATUSES, type TodoPriority, type TodoStatus } from '../domain.ts';
+import { parseIso, toIsoWithOffset } from '../time.ts';
+import type { NapCatApi } from '../onebot/api.ts';
+
+/**
+ * 面板 JSON API 的路由与处理。
+ *
+ * 这一层只做三件事：解析请求 → 调用 store → 序列化响应。
+ * 业务规则（去重、推送时机、AI 抽取）都不在这里，避免和管道逻辑重复实现。
+ *
+ * 契约（spec §7.5「API 契约」）：
+ *   GET    /api/todos            列表，支持 status / groupId / keyword / limit
+ *   POST   /api/todos            新增（手工补录，用户故事 59）
+ *   GET    /api/todos/:id        读取单条
+ *   PATCH  /api/todos/:id        局部更新（标题/详情/截止/优先级/状态）
+ *   DELETE /api/todos/:id        删除
+ *   GET    /api/groups           关注群列表
+ *   GET    /api/status           运行状态
+ *
+ * 约定：所有写操作返回更新后的对象，前端不必重取（spec 明确要求）。
+ */
+
+export interface ApiRequest {
+  method: string;
+  /** 已去掉查询串的路径，如 `/api/todos/3` */
+  path: string;
+  /** 查询参数（已解码） */
+  query: URLSearchParams;
+  /** 已解析的 JSON 体；无体或解析失败为 undefined */
+  body: unknown;
+}
+
+export interface ApiResponse {
+  status: number;
+  /** JSON 响应体；静态资源走 null 由上层处理 */
+  json: unknown;
+}
+
+/** 运行状态快照，供面板展示「管道是不是还活着」。 */
+export interface RuntimeStatus {
+  /** NapCat 连接状态 */
+  connection: 'connecting' | 'connected' | 'disconnected';
+  /** 最近一次收到群消息的时间（ISO8601），没有则 null */
+  lastMessageAt: string | null;
+  /** 每个群当前缓冲区条数 */
+  bufferCounts: Record<string, number>;
+  /** 最近错误（推送 / AI / WS 分类） */
+  recentErrors: Array<{ at: string; source: string; message: string }>;
+  /** AI 是否启用 */
+  aiEnabled: boolean;
+  /** 推送是否启用 */
+  pushEnabled: boolean;
+  /** 当前时间 */
+  now: string;
+}
+
+export interface ApiDeps {
+  store: Store;
+  timeZone: string;
+  /** 读取当前运行状态；由 main 提供，面板每轮轮询 */
+  status: () => RuntimeStatus;
+  /**
+   * NapCat 群列表拉取（用户故事 9：从列表勾选而不是手抄群号）。
+   * null 表示未配置 NapCat HTTP API，面板退化为手工输入群号。
+   */
+  napcat: NapCatApi | null;
+}
+
+const MAX_LIMIT = 500;
+const MAX_ERRORS = 20;
+
+function json(status: number, body: unknown): ApiResponse {
+  return { status, json: body };
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+/** 校验并规整状态值。 */
+function parseStatus(raw: unknown): TodoStatus | null {
+  if (typeof raw !== 'string') return null;
+  return (TODO_STATUSES as readonly string[]).includes(raw) ? (raw as TodoStatus) : null;
+}
+
+function parsePriority(raw: unknown): TodoPriority | null {
+  if (typeof raw !== 'string') return null;
+  return (TODO_PRIORITIES as readonly string[]).includes(raw) ? (raw as TodoPriority) : null;
+}
+
+/**
+ * 解析截止时间。无偏移的输入按配置时区解释（面板输入的就是本地时间），
+ * 统一存成带偏移字符串。
+ *
+ * 三种情况要分清：
+ *   - 字段缺省（undefined）或显式 null / 空串 → 无截止时间
+ *   - 解析失败 → 'invalid'，调用方报 400，而不是悄悄存个假时间
+ *   - 解析成功 → 带偏移的 ISO8601
+ */
+function parseDueInput(raw: unknown, timeZone: string): string | null | 'invalid' {
+  // POST 未提供该字段时是 undefined，与「显式清空」同义，都表示无截止。
+  if (raw === undefined || raw === null) return null;
+  const text = asString(raw);
+  if (text === null) return 'invalid';
+  if (text.trim() === '') return null;
+  const parsed = parseIso(text, timeZone);
+  if (parsed === null) return 'invalid';
+  return toIsoWithOffset(parsed, timeZone);
+}
+
+/**
+ * 路由入口：把请求分派到具体处理函数。
+ *
+ * 返回 `ApiResponse | Promise<ApiResponse>`：绝大多数路由是同步的（只碰本地 SQLite），
+ * 只有「拉取 NapCat 群列表」需要等 HTTP，所以只让那一条返回 Promise，
+ * 不把整层都改成异步、也不因此给每个调用方加 await 负担。
+ */
+export function handleApiRequest(
+  request: ApiRequest,
+  deps: ApiDeps,
+): ApiResponse | Promise<ApiResponse> {
+  const { path, method } = request;
+  const segments = path.split('/').filter((s) => s !== '');
+
+  // 所有 /api/* 都要求 segments[0] === 'api'
+  if (segments[0] !== 'api') return json(404, { error: 'not_found' });
+
+  const resource = segments[1];
+  const idPart = segments[2];
+
+  if (resource === 'status' && method === 'GET') {
+    return json(200, deps.status());
+  }
+
+  if (resource === 'groups') {
+    // 关注群集合：列表 / 拉取 NapCat 群列表 / 增删关注（spec「API 契约」）
+    if (idPart === undefined) {
+      if (method === 'GET') return json(200, { groups: deps.store.listWatchedGroups() });
+      if (method === 'POST') return addGroup(request, deps);
+      return json(405, { error: 'method_not_allowed' });
+    }
+
+    // /api/groups/available：从 NapCat 拉取可勾选的群列表（用户故事 9）
+    if (idPart === 'available' && method === 'GET') {
+      if (deps.napcat === null) {
+        return json(503, {
+          error: 'napcat_not_configured',
+          message: '未配置 NAPCAT_HTTP_URL，无法拉取群列表；可以手工输入群号。',
+        });
+      }
+      return availableGroups(deps);
+    }
+
+    // /api/groups/:groupId：取消关注（用户故事 10）
+    if (method === 'DELETE') {
+      const existing = deps.store.setGroupWatched(idPart, false);
+      return existing === null ? json(404, { error: 'not_found' }) : json(200, existing);
+    }
+    return json(405, { error: 'method_not_allowed' });
+  }
+
+  if (resource === 'todos') {
+    if (idPart === undefined) {
+      if (method === 'GET') return listTodos(request, deps);
+      if (method === 'POST') return createTodo(request, deps);
+      return json(405, { error: 'method_not_allowed' });
+    }
+
+    const id = Number(idPart);
+    if (!Number.isInteger(id) || id <= 0) return json(400, { error: 'invalid_id' });
+
+    if (method === 'GET') {
+      const todo = deps.store.getTodo(id);
+      return todo === null ? json(404, { error: 'not_found' }) : json(200, todo);
+    }
+    if (method === 'PATCH') return updateTodo(id, request, deps);
+    if (method === 'DELETE') {
+      const removed = deps.store.deleteTodo(id);
+      return removed ? json(200, { ok: true, id }) : json(404, { error: 'not_found' });
+    }
+    return json(405, { error: 'method_not_allowed' });
+  }
+
+  return json(404, { error: 'not_found' });
+}
+
+/** 新增关注群（用户故事 10）。群号必须是纯数字，与配置校验口径一致。 */
+function addGroup(request: ApiRequest, deps: ApiDeps): ApiResponse {
+  if (typeof request.body !== 'object' || request.body === null) {
+    return json(400, { error: 'body_required' });
+  }
+  const body = request.body as Record<string, unknown>;
+
+  const groupId = asString(body.groupId)?.trim() ?? '';
+  if (groupId === '') return json(400, { error: 'group_id_required' });
+  if (!/^\d+$/.test(groupId)) return json(400, { error: 'invalid_group_id' });
+
+  const name = asString(body.name)?.trim() ?? null;
+  const group = deps.store.setGroupWatched(groupId, true, name === '' ? null : name);
+  return group === null ? json(500, { error: 'write_failed' }) : json(201, group);
+}
+
+/** 拉取 NapCat 群列表供勾选（用户故事 9），并标出哪些已在关注中。 */
+async function availableGroups(deps: ApiDeps): Promise<ApiResponse> {
+  if (deps.napcat === null) return json(503, { error: 'napcat_not_configured' });
+
+  const result = await deps.napcat.listGroups();
+  if (!result.ok) {
+    // 503 而不是 500：这是「上游没连上」，不是本服务的缺陷，面板据此提示检查 NapCat。
+    return json(503, { error: 'napcat_unavailable', message: result.reason });
+  }
+
+  const watched = new Set(deps.store.listWatchedGroups().map((g) => g.groupId));
+  return json(200, {
+    groups: result.groups.map((g) => ({
+      groupId: g.groupId,
+      groupName: g.groupName,
+      watched: watched.has(g.groupId),
+    })),
+  });
+}
+
+function listTodos(request: ApiRequest, deps: ApiDeps): ApiResponse {
+  const filter: TodoFilter = {};
+
+  const statusParam = request.query.get('status');
+  if (statusParam !== null && statusParam !== '' && statusParam !== 'all') {
+    const status = parseStatus(statusParam);
+    if (status === null) return json(400, { error: 'invalid_status' });
+    filter.status = status;
+  }
+
+  const groupParam = request.query.get('groupId');
+  if (groupParam !== null && groupParam !== '') filter.groupId = groupParam;
+
+  const keywordParam = request.query.get('keyword');
+  if (keywordParam !== null && keywordParam !== '') filter.keyword = keywordParam;
+
+  const limitParam = request.query.get('limit');
+  if (limitParam !== null && limitParam !== '') {
+    const limit = Number(limitParam);
+    if (!Number.isInteger(limit) || limit <= 0) return json(400, { error: 'invalid_limit' });
+    filter.limit = Math.min(limit, MAX_LIMIT);
+  }
+
+  return json(200, { todos: deps.store.listTodos(filter) });
+}
+
+function createTodo(request: ApiRequest, deps: ApiDeps): ApiResponse {
+  if (typeof request.body !== 'object' || request.body === null) {
+    return json(400, { error: 'body_required' });
+  }
+  const body = request.body as Record<string, unknown>;
+
+  const title = asString(body.title)?.trim() ?? '';
+  if (title === '') return json(400, { error: 'title_required' });
+
+  const due = parseDueInput(body.dueAt, deps.timeZone);
+  if (due === 'invalid') return json(400, { error: 'invalid_due_at' });
+
+  // 可选字段出现即必须合法：静默把 `{}` 存成 null 会让前端以为写成功了。
+  let detail: string | null = null;
+  if (body.detail !== undefined && body.detail !== null) {
+    const parsed = asString(body.detail);
+    if (parsed === null) return json(400, { error: 'invalid_detail' });
+    detail = parsed === '' ? null : parsed;
+  }
+
+  let priority: TodoPriority | null = null;
+  if (body.priority !== undefined && body.priority !== null) {
+    const parsed = parsePriority(body.priority);
+    if (parsed === null) return json(400, { error: 'invalid_priority' });
+    priority = parsed;
+  }
+
+  // 手工补录的待办没有来源群与 AI 置信度；needsReview 恒为 false
+  // —— 是号主自己填的，不需要再让号主自己核对。
+  const created = deps.store.insertTodo({
+    title,
+    detail,
+    dueAt: due,
+    priority,
+    needsReview: false,
+    sourceGroupId: null,
+    sourceSenderId: null,
+    sourceSenderName: null,
+    sourceMessageId: null,
+    sourceSnippet: null,
+    aiConfidence: null,
+  });
+
+  return json(201, created);
+}
+
+function updateTodo(id: number, request: ApiRequest, deps: ApiDeps): ApiResponse {
+  if (typeof request.body !== 'object' || request.body === null) {
+    return json(400, { error: 'body_required' });
+  }
+  const body = request.body as Record<string, unknown>;
+
+  // 先确认存在，避免 PATCH 不存在的 id 被当成「无字段变更」而静默成功。
+  const existing = deps.store.getTodo(id);
+  if (existing === null) return json(404, { error: 'not_found' });
+
+  const patch: Parameters<Store['updateTodo']>[1] = {};
+
+  // 校验策略统一：字段一旦出现，就必须是合法值或明确的「清空」。
+  // 三种字段三种做法（status 报错、priority 静默 null、needsReview 静默 false）
+  // 会让调用方无法判断「我这个值到底生效了没有」。
+  if ('title' in body) {
+    const title = asString(body.title)?.trim() ?? '';
+    if (title === '') return json(400, { error: 'title_required' });
+    patch.title = title;
+  }
+
+  if ('detail' in body) {
+    // detail 允许 null / 空串表示清空；其余类型必须报错，不能把对象静默存成 null。
+    if (body.detail === null || body.detail === undefined) {
+      patch.detail = null;
+    } else {
+      const detail = asString(body.detail);
+      if (detail === null) return json(400, { error: 'invalid_detail' });
+      patch.detail = detail === '' ? null : detail;
+    }
+  }
+
+  if ('priority' in body) {
+    if (body.priority === null) {
+      patch.priority = null;
+    } else {
+      const priority = parsePriority(body.priority);
+      if (priority === null) return json(400, { error: 'invalid_priority' });
+      patch.priority = priority;
+    }
+  }
+
+  if ('needsReview' in body) {
+    if (typeof body.needsReview !== 'boolean') return json(400, { error: 'invalid_needs_review' });
+    patch.needsReview = body.needsReview;
+  }
+
+  if ('dueAt' in body) {
+    const due = parseDueInput(body.dueAt, deps.timeZone);
+    if (due === 'invalid') return json(400, { error: 'invalid_due_at' });
+    patch.dueAt = due;
+  }
+
+  if ('status' in body) {
+    const status = parseStatus(body.status);
+    if (status === null) return json(400, { error: 'invalid_status' });
+    patch.status = status;
+  }
+
+  const updated = deps.store.updateTodo(id, patch);
+  return updated === null ? json(404, { error: 'not_found' }) : json(200, updated);
+}
+
+/**
+ * 运行状态收集器。
+ *
+ * 面板需要看到「管道是不是还活着」（用户故事 63/64），但管道各模块不该反向依赖面板。
+ * 用一个小对象收集事件，由 main 在接线时往里写，API 只读快照。
+ */
+export interface StatusTracker {
+  setConnection(connection: RuntimeStatus['connection']): void;
+  recordMessage(at: string): void;
+  setBufferCounts(counts: Record<string, number>): void;
+  recordError(source: string, message: string): void;
+  snapshot(options: { aiEnabled: boolean; pushEnabled: boolean; timeZone: string }): RuntimeStatus;
+}
+
+export function createStatusTracker(now: () => Date = () => new Date()): StatusTracker {
+  let connection: RuntimeStatus['connection'] = 'connecting';
+  let lastMessageAt: string | null = null;
+  let bufferCounts: Record<string, number> = {};
+  const errors: Array<{ at: string; source: string; message: string }> = [];
+
+  return {
+    setConnection(next): void {
+      connection = next;
+    },
+    recordMessage(at: string): void {
+      lastMessageAt = at;
+    },
+    setBufferCounts(counts: Record<string, number>): void {
+      bufferCounts = counts;
+    },
+    recordError(source: string, message: string): void {
+      errors.push({ at: now().toISOString(), source, message });
+      // 只保留最近若干条：面板是排障入口，不是日志系统。
+      if (errors.length > MAX_ERRORS) errors.splice(0, errors.length - MAX_ERRORS);
+    },
+    snapshot(options): RuntimeStatus {
+      return {
+        connection,
+        lastMessageAt,
+        bufferCounts,
+        recentErrors: [...errors].reverse(),
+        aiEnabled: options.aiEnabled,
+        pushEnabled: options.pushEnabled,
+        now: toIsoWithOffset(now(), options.timeZone),
+      };
+    },
+  };
+}

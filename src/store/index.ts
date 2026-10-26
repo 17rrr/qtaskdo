@@ -24,6 +24,11 @@ export interface Store {
   migrate(): void;
   /** 关注群：按配置同步，返回同步后的列表 */
   syncWatchedGroups(groupIds: Iterable<string>): WatchedGroup[];
+  /**
+   * 设置/取消某个群的关注状态（用户故事 10）。
+   * `name` 用于回填群名（从 NapCat 群列表勾选时拿到，用户故事 9）。
+   */
+  setGroupWatched(groupId: string, watched: boolean, name?: string | null): WatchedGroup | null;
   listWatchedGroups(): WatchedGroup[];
   /** 待办写入。命中去重由调用方在写入前查询判断，本方法总是返回新建的行。 */
   insertTodo(todo: NewTodo): Todo;
@@ -334,6 +339,42 @@ export function openStore(options: OpenStoreOptions): Store {
         for (const id of ids) upsert.run(id, at);
       });
       return store.listWatchedGroups();
+    },
+
+    setGroupWatched(groupId: string, watched: boolean, name: string | null = null): WatchedGroup | null {
+      const at = timestamp();
+      return write('更新关注群', () => {
+        // 取消关注时，只有本来就存在的群才算成功。
+        // 否则「取消一个从没关注过的群」会被 INSERT 出一行 watched=0 的空记录，
+        // 调用方拿到 200 却什么也没取消掉。
+        if (!watched) {
+          const existing = db
+            .prepare('SELECT group_id FROM groups WHERE group_id = ?')
+            .get(groupId) as unknown as { group_id: string } | undefined;
+          if (existing === undefined) return null;
+        }
+
+        // 取消关注用 watched = 0 而不是删行：待办里还留着 source_group_id，
+        // 删行会让历史待办失去群信息。
+        db.prepare(
+          `INSERT INTO groups (group_id, name, watched, created_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(group_id) DO UPDATE SET
+             watched = excluded.watched,
+             name = COALESCE(excluded.name, groups.name)`,
+        ).run(groupId, name, watched ? 1 : 0, at);
+
+        const row = db
+          .prepare('SELECT group_id, name, watched, created_at FROM groups WHERE group_id = ?')
+          .get(groupId) as unknown as GroupRow | undefined;
+        if (row === undefined) return null;
+        return {
+          groupId: row.group_id,
+          name: row.name,
+          watched: row.watched === 1,
+          createdAt: row.created_at,
+        };
+      });
     },
 
     listWatchedGroups(): WatchedGroup[] {

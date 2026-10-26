@@ -1,0 +1,170 @@
+// qtaskdo 面板样式。无构建，直接由后端托管。
+// 设计取向：这是一台本机常驻工具，信息密度优先，装饰从简。
+
+:root {
+  --bg: #14161a;
+  --panel: #1c1f26;
+  --border: #2b303a;
+  --text: #e6e8ec;
+  --muted: #9aa2b1;
+  --accent: #5b9cff;
+  --danger: #ff6b6b;
+  --warn: #f0b429;
+  --ok: #4ec9a5;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f5f6f8;
+    --panel: #ffffff;
+    --border: #e2e5ea;
+    --text: #1c1f26;
+    --muted: #5f6773;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+
+.topbar h1 { font-size: 16px; margin: 0; letter-spacing: 0.02em; }
+
+.status { font-size: 12px; color: var(--muted); }
+.status.error { color: var(--danger); }
+
+main {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 16px;
+  display: grid;
+  gap: 12px;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.panel h2 { font-size: 13px; margin: 0 0 10px; color: var(--muted); font-weight: 600; letter-spacing: 0.04em; }
+
+.health-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+
+.health-grid > div { display: flex; flex-direction: column; gap: 2px; }
+.health-grid .label { font-size: 11px; color: var(--muted); }
+
+.row { display: flex; gap: 8px; flex-wrap: wrap; }
+.row input, .row select, .row button { font: inherit; }
+
+input, select, button {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+
+input:focus, select:focus, button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+#createForm input[name="title"] { flex: 1 1 240px; }
+.filters { align-items: center; }
+#filterKeyword { flex: 1 1 180px; }
+
+.todo {
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  align-items: flex-start;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+.todo:first-child { border-top: none; }
+
+.todo-title { font-size: 14px; margin: 0 0 4px; font-weight: 600; }
+.todo.done .todo-title { text-decoration: line-through; color: var(--muted); }
+.todo-meta { font-size: 12px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
+.todo-source { font-size: 11px; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
+
+.badge {
+  display: inline-block;
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+.badge.high { color: var(--danger); border-color: var(--danger); }
+.badge.review { color: var(--warn); border-color: var(--warn); }
+.badge.overdue { color: var(--danger); border-color: var(--danger); }
+
+.todo-actions { display: flex; gap: 4px; flex-shrink: 0; }
+.todo-actions button { font-size: 12px; padding: 4px 8px; }
+
+.empty { color: var(--muted); padding: 16px 0; text-align: center; }
+
+#errorsBox { margin-top: 10px; }
+#errorsBox summary { cursor: pointer; font-size: 12px; color: var(--warn); }
+#errors { margin: 8px 0 0; padding-left: 18px; font-size: 12px; color: var(--muted); }
+#errors li { margin-bottom: 4px; overflow-wrap: anywhere; }
+
+@media (max-width: 640px) {
+  .todo { flex-direction: column; }
+  .todo-actions { width: 100%; }
+  .todo-actions button { flex: 1; }
+}
+
+/* 关注群 chips */
+.group-list { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  padding: 3px 4px 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg);
+}
+.chip.clickable { padding: 3px 10px; cursor: pointer; }
+.chip.clickable:hover { border-color: var(--accent); }
+.chip button {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 4px;
+  border-radius: 999px;
+}
+.chip button:hover { color: var(--danger); }
+.hint { font-size: 12px; color: var(--muted); margin: 8px 0 0; }

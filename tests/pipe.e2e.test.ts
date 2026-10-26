@@ -661,3 +661,183 @@ test('推送失败时待办仍留在库里，且下次可重试', async () => {
     await server.stop();
   }
 });
+
+// ────────────────────────────────────────────────────────────
+// 里程碑 4：面板随进程起来，能加载页面并操作待办
+// ────────────────────────────────────────────────────────────
+
+/** 从进程输出里等面板端口 */
+async function waitForPanelPort(server: RunningServer): Promise<number> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const match = /面板已就绪：http:\/\/[^\s:]+:(\d+)/.exec(server.output());
+    if (match !== null && match[1] !== undefined) return Number(match[1]);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`未等到面板端口。输出：\n${server.output()}`);
+}
+
+test('面板随进程启动，首页与静态资源可加载', async () => {
+  const server = await startServer();
+  try {
+    const panelPort = await waitForPanelPort(server);
+    const base = `http://127.0.0.1:${String(panelPort)}`;
+
+    const page = await fetch(`${base}/`);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get('content-type') ?? '', /text\/html/);
+    const html = await page.text();
+    assert.match(html, /待办面板/, '首页应是面板而不是 404');
+
+    // 无构建前端依赖这两个静态资源单独可加载
+    assert.equal((await fetch(`${base}/styles.css`)).status, 200);
+    assert.equal((await fetch(`${base}/app.js`)).status, 200);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('从面板手工新增的待办真的落库，并能读回', async () => {
+  const server = await startServer();
+  try {
+    const panelPort = await waitForPanelPort(server);
+    const base = `http://127.0.0.1:${String(panelPort)}`;
+
+    const created = await fetch(`${base}/api/todos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '面板补录的任务', dueAt: '2025-10-30T15:00', priority: 'high' }),
+    });
+    assert.equal(created.status, 201);
+    const todo = (await created.json()) as { id: number; dueAt: string };
+
+    // 直接查库确认：走的是真 store，不是内存假对象
+    const todos = readTodos(server.dataDir);
+    assert.equal(todos.length, 1);
+    assert.equal(todos[0]?.title, '面板补录的任务');
+    // 裸时间按配置时区解释
+    assert.equal(todos[0]?.dueAt, '2025-10-30T15:00:00+08:00');
+
+    // 通过 API 勾选完成，库里的状态应真的变了
+    const patched = await fetch(`${base}/api/todos/${String(todo.id)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'done' }),
+    });
+    assert.equal(patched.status, 200);
+
+    const store = openStore({ dataDir: server.dataDir });
+    store.migrate();
+    assert.equal(store.getTodo(todo.id)?.status, 'done');
+    store.close();
+  } finally {
+    await server.stop();
+  }
+});
+
+test('群消息产生的待办也能在面板列表里看到', async () => {
+  // 这条把两条链路接起来：NapCat 进来的待办 → 面板可见
+  const server = await startServer({ BATCH_MAX_COUNT: '1' });
+  try {
+    const panelPort = await waitForPanelPort(server);
+    const base = `http://127.0.0.1:${String(panelPort)}`;
+
+    const socket = await connect(server.port, TOKEN);
+    socket.send(JSON.stringify(groupMessageEvent()));
+    await waitForOutput(server, (out) => out.includes('[待办]'), 8000);
+
+    const list = await fetch(`${base}/api/todos`);
+    const data = (await list.json()) as { todos: Array<{ title: string; needsReview: boolean; sourceGroupId: string | null }> };
+    const fromGroup = data.todos.find((t) => t.sourceGroupId === GROUP_ID);
+    assert.ok(fromGroup, `面板应能看到群消息派生的待办。输出：\n${server.output()}`);
+    assert.equal(fromGroup.title, '报告交到群里');
+    assert.equal(fromGroup.needsReview, true, '规则抽取的应标记待确认');
+
+    socket.close();
+  } finally {
+    await server.stop();
+  }
+});
+
+test('配置口令时：面板壳可加载，数据接口要口令，前端会带 authorization', async () => {
+  // 回归：曾经前端从不发 Authorization 头，导致配置口令后浏览器里完全不可用。
+  const server = await startServer({ HTTP_PASSWORD: 'panel-secret' });
+  try {
+    const panelPort = await waitForPanelPort(server);
+    const base = `http://127.0.0.1:${String(panelPort)}`;
+
+    // 面板壳不需要口令，否则浏览器连页面都拿不到
+    assert.equal((await fetch(`${base}/`)).status, 200);
+
+    // 前端代码必须会发 authorization 并在 401 时索要口令
+    const appJs = await (await fetch(`${base}/app.js`)).text();
+    assert.match(appJs, /authorization/i, 'app.js 必须发送 authorization 头');
+    assert.match(appJs, /prompt\(/, 'app.js 必须提供口令输入入口');
+
+    // 数据接口要口令
+    assert.equal((await fetch(`${base}/api/todos`)).status, 401);
+
+    // 带上口令后可读写
+    const created = await fetch(`${base}/api/todos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer panel-secret' },
+      body: JSON.stringify({ title: '需要口令才能建' }),
+    });
+    assert.equal(created.status, 201);
+    assert.equal(readTodos(server.dataDir).length, 1);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('静态资源回落用 HTML 类型，且面板能加载真实 frontend 文件', async () => {
+  const server = await startServer();
+  try {
+    const panelPort = await waitForPanelPort(server);
+    const base = `http://127.0.0.1:${String(panelPort)}`;
+
+    // 真实 public/ 目录下的三个文件都要能取到
+    const html = await (await fetch(`${base}/`)).text();
+    assert.match(html, /待办面板/);
+    assert.equal((await fetch(`${base}/styles.css`)).status, 200);
+    assert.equal((await fetch(`${base}/app.js`)).status, 200);
+
+    // 未知扩展名的路径回落成 index.html 时，类型必须是 HTML
+    const fallback = await fetch(`${base}/nope.png`);
+    assert.equal(fallback.status, 200);
+    assert.match(fallback.headers.get('content-type') ?? '', /text\/html/);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('面板能通过 API 管理关注群（用户故事 10）', async () => {
+  const server = await startServer();
+  try {
+    const panelPort = await waitForPanelPort(server);
+    const base = `http://127.0.0.1:${String(panelPort)}`;
+
+    const added = await fetch(`${base}/api/groups`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ groupId: '999', name: '新关注的群' }),
+    });
+    assert.equal(added.status, 201);
+
+    const list = (await (await fetch(`${base}/api/groups`)).json()) as {
+      groups: Array<{ groupId: string; name: string | null }>;
+    };
+    const found = list.groups.find((g) => g.groupId === '999');
+    assert.ok(found, '新增的关注群应出现在列表里');
+    assert.equal(found.name, '新关注的群');
+
+    // 取消关注
+    assert.equal((await fetch(`${base}/api/groups/999`, { method: 'DELETE' })).status, 200);
+    const after = (await (await fetch(`${base}/api/groups`)).json()) as {
+      groups: Array<{ groupId: string }>;
+    };
+    assert.ok(!after.groups.some((g) => g.groupId === '999'), '取消后不应再出现');
+  } finally {
+    await server.stop();
+  }
+});
