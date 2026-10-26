@@ -716,16 +716,29 @@ test('携带正确 token 的客户端能连上', async () => {
   await stop();
 });
 
-test('token 错误的客户端被拒绝', async () => {
+test('token 错误的客户端被拒绝', async (t) => {
   const errors: string[] = [];
-  const { port, stop } = await startServer(() => {}, undefined, (m) => errors.push(m));
+  const events: unknown[] = [];
+  const statuses: ConnectionStatus[] = [];
+  const { port, stop } = await startServer(
+    (e) => events.push(e),
+    (s) => statuses.push(s),
+    (m) => errors.push(m),
+  );
+  t.after(stop);
 
-  await assert.rejects(connect(port, 'wrong-token'));
+  // 注意：不能用 assert.rejects(connect(...))。ws 在握手（101）完成之后才在服务端触发
+  // 'connection'，所以鉴权失败的客户端一定是先 'open' 再收到 close(4001)。
+  // 断言必须落在 close code 上，否则等的是一个永远不会发生的拒绝。
+  const { code } = await connectExpectingClose(port, 'wrong-token');
+
+  assert.equal(code, 4001);
   await new Promise((r) => setTimeout(r, 50));
 
   assert.ok(errors.some((e) => e.includes('AccessToken')));
-
-  await stop();
+  // 安全属性：被拒绝的连接既不算作 connected，也无法投递事件。
+  assert.ok(!statuses.includes('connected'));
+  assert.equal(events.length, 0);
 });
 
 test('收到的事件被传给 onEvent', async () => {
@@ -1355,7 +1368,19 @@ test('自己发的消息不出现在 stdout 上', async () => {
 test('错误 token 无法连接', async () => {
   const server = await startServer();
   try {
-    await assert.rejects(connect(server.port, 'wrong-token'));
+    // 握手会成功（101），随后服务端以 4001 关闭——见 Task 5 的说明。
+    const closed = await new Promise<number>((resolve, reject) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${server.port}`, {
+        headers: { Authorization: 'Bearer wrong-token' },
+      });
+      const timer = setTimeout(() => reject(new Error('错误 token 的连接既未关闭也未报错')), 2000);
+      socket.on('error', () => {});
+      socket.on('close', (code: number) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+    assert.equal(closed, 4001);
     await waitForOutput(server, (out) => out.includes('AccessToken'));
   } finally {
     await server.stop();
