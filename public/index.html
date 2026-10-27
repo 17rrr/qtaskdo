@@ -3,6 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
     <title>qtaskdo · 待办面板</title>
     <!--
       无构建前端：原生 ES 模块 + fetch，直接由后端静态托管。
@@ -12,80 +13,140 @@
   </head>
   <body>
     <header class="topbar">
-      <h1>qtaskdo</h1>
-      <div class="status" id="status" aria-live="polite">正在连接…</div>
+      <div class="brand">qtaskdo <small>待办面板</small></div>
+      <div class="topbar-spacer"></div>
+      <div class="status" id="status" role="status" aria-live="polite">正在连接</div>
     </header>
 
     <main>
-      <!-- 运行状态：连接、管道是否活着、最近错误（用户故事 63/64） -->
-      <section class="panel" id="health">
-        <div class="health-grid">
-          <div><span class="label">NapCat</span><span id="conn">—</span></div>
-          <div><span class="label">最近消息</span><span id="lastMsg">—</span></div>
-          <div><span class="label">缓冲区</span><span id="buffers">—</span></div>
-          <div><span class="label">AI</span><span id="aiState">—</span></div>
-          <div><span class="label">推送</span><span id="pushState">—</span></div>
-        </div>
-        <details id="errorsBox" hidden>
-          <summary>最近错误</summary>
-          <ul id="errors"></ul>
-        </details>
-      </section>
+      <!-- 左主区：待办 -->
+      <div class="col-main">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>待办</h2>
+            <span class="count-chip" id="todoCount">0</span>
+          </div>
 
-      <!-- 手工补录（用户故事 59） -->
-      <section class="panel">
-        <h2>新增待办</h2>
-        <form id="createForm" class="row">
-          <input name="title" placeholder="要做什么" required maxlength="100" />
-          <input name="detail" placeholder="详情（可选）" />
-          <input name="dueAt" type="datetime-local" />
-          <select name="priority">
-            <option value="">优先级</option>
-            <option value="low">低</option>
-            <option value="normal">普通</option>
-            <option value="high">高</option>
-          </select>
-          <button type="submit">添加</button>
-        </form>
-      </section>
+          <div class="filters" role="search">
+            <label class="sr-only" for="filterStatus">状态</label>
+            <select id="filterStatus">
+              <option value="pending">待办</option>
+              <option value="done">已完成</option>
+              <option value="dismissed">已忽略</option>
+              <option value="all">全部</option>
+            </select>
 
-      <!-- 关注群管理（用户故事 9/10）：从 NapCat 列表勾选，或手工输入群号 -->
-      <section class="panel">
-        <h2>关注群</h2>
-        <div id="groupList" class="group-list"></div>
-        <form id="groupForm" class="row">
-          <input name="groupId" placeholder="手工输入群号" inputmode="numeric" pattern="\d+" />
-          <button type="submit">关注</button>
-          <button id="loadAvailable" type="button">从 NapCat 拉取群列表</button>
-        </form>
-        <p id="groupHint" class="hint" hidden></p>
-      </section>
+            <label class="sr-only" for="filterGroup">群</label>
+            <select id="filterGroup"><option value="">全部群</option></select>
 
-      <!-- 筛选（用户故事 55/56） -->
-      <section class="panel">
-        <div class="row filters">
-          <select id="filterStatus">
-            <option value="pending">待办</option>
-            <option value="done">已完成</option>
-            <option value="dismissed">已忽略</option>
-            <option value="all">全部</option>
-          </select>
-          <select id="filterGroup"><option value="">全部群</option></select>
-          <input id="filterKeyword" placeholder="搜索标题或详情" />
-          <button id="refresh" type="button">刷新</button>
-        </div>
-      </section>
+            <label class="sr-only" for="filterKeyword">搜索</label>
+            <input id="filterKeyword" placeholder="搜索标题或详情" />
 
-      <section class="panel">
-        <h2>待办列表</h2>
-        <div id="list" aria-live="polite"></div>
-      </section>
+            <button id="refresh" type="button">刷新</button>
+          </div>
+
+          <div id="list" aria-live="polite" aria-busy="true">
+            <div class="skeleton">
+              <div class="skeleton-row"></div>
+              <div class="skeleton-row"></div>
+              <div class="skeleton-row"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 右侧栏：状态 / 新增 / 关注群 -->
+      <div class="col-side">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>运行状态</h2>
+          </div>
+          <div class="health-grid">
+            <div>
+              <span class="label">NapCat</span>
+              <span class="value off" id="conn">未知</span>
+            </div>
+            <div>
+              <span class="label">最近消息</span>
+              <span class="value" id="lastMsg">无</span>
+            </div>
+            <div>
+              <span class="label">缓冲区</span>
+              <span class="value" id="buffers">空闲</span>
+            </div>
+            <div>
+              <span class="label">AI</span>
+              <span class="value off" id="aiState">未启用</span>
+            </div>
+            <div>
+              <span class="label">推送</span>
+              <span class="value off" id="pushState">未配置</span>
+            </div>
+            <div>
+              <span class="label">服务时间</span>
+              <span class="value" id="serverTime">—</span>
+            </div>
+          </div>
+
+          <details id="errorsBox" hidden>
+            <summary>最近错误</summary>
+            <ul id="errors"></ul>
+          </details>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>新增待办</h2>
+          </div>
+          <form id="createForm">
+            <div class="field">
+              <label for="newTitle">标题</label>
+              <input id="newTitle" name="title" placeholder="要做什么" required maxlength="100" />
+            </div>
+            <div class="field">
+              <label for="newDetail">详情（可选）</label>
+              <input id="newDetail" name="detail" placeholder="补充说明" />
+            </div>
+            <div class="row">
+              <div class="field">
+                <label for="newDue">截止时间</label>
+                <input id="newDue" name="dueAt" type="datetime-local" />
+              </div>
+              <div class="field">
+                <label for="newPriority">优先级</label>
+                <select id="newPriority" name="priority">
+                  <option value="">未设置</option>
+                  <option value="low">低</option>
+                  <option value="normal">普通</option>
+                  <option value="high">高</option>
+                </select>
+              </div>
+            </div>
+            <button class="primary" type="submit">添加待办</button>
+          </form>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>关注群</h2>
+          </div>
+          <div id="groupList" class="group-list"></div>
+          <form id="groupForm">
+            <label class="sr-only" for="newGroupId">群号</label>
+            <input id="newGroupId" name="groupId" placeholder="输入群号关注" inputmode="numeric" pattern="\d+" />
+            <button type="submit">关注</button>
+            <button id="loadAvailable" type="button">从 NapCat 拉取群列表</button>
+          </form>
+          <p id="groupHint" class="hint" hidden></p>
+        </section>
+      </div>
     </main>
 
     <template id="todoTemplate">
       <article class="todo">
         <div class="todo-main">
           <h3 class="todo-title"></h3>
+          <div class="todo-detail"></div>
           <div class="todo-meta"></div>
           <div class="todo-source"></div>
         </div>
@@ -93,7 +154,7 @@
           <button class="act-done" type="button">完成</button>
           <button class="act-dismiss" type="button">忽略</button>
           <button class="act-edit" type="button">编辑</button>
-          <button class="act-delete" type="button">删除</button>
+          <button class="act-delete danger" type="button">删除</button>
         </div>
       </article>
     </template>

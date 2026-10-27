@@ -13,6 +13,7 @@ const els = {
   buffers: document.getElementById('buffers'),
   aiState: document.getElementById('aiState'),
   pushState: document.getElementById('pushState'),
+  serverTime: document.getElementById('serverTime'),
   errorsBox: document.getElementById('errorsBox'),
   errors: document.getElementById('errors'),
   createForm: document.getElementById('createForm'),
@@ -21,6 +22,7 @@ const els = {
   filterKeyword: document.getElementById('filterKeyword'),
   refresh: document.getElementById('refresh'),
   list: document.getElementById('list'),
+  todoCount: document.getElementById('todoCount'),
   template: document.getElementById('todoTemplate'),
   groupList: document.getElementById('groupList'),
   groupForm: document.getElementById('groupForm'),
@@ -107,6 +109,18 @@ function formatTime(iso) {
   return date.toLocaleString('zh-CN', { hour12: false });
 }
 
+/**
+ * 只要时分秒。
+ * 状态网格里的单元格很窄，完整日期会被 ellipsis 截成 `2026/10/27 13:28:...`，
+ * 反而看不出时刻。日期对「服务时间」这一格没有意义。
+ */
+function formatClock(iso) {
+  if (iso === null || iso === undefined || iso === '') return '—';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleTimeString('zh-CN', { hour12: false });
+}
+
 /** 截止时间是否已过（用于标红） */
 function isOverdue(todo) {
   if (todo.dueAt === null || todo.status !== 'pending') return false;
@@ -114,26 +128,93 @@ function isOverdue(todo) {
   return !Number.isNaN(date.getTime()) && date.getTime() < Date.now();
 }
 
+/** 截止时间是否在今天之内（未过期但临近，用琥珀色提示） */
+function isDueToday(todo) {
+  if (todo.dueAt === null || todo.status !== 'pending' || isOverdue(todo)) return false;
+  const date = new Date(todo.dueAt);
+  if (Number.isNaN(date.getTime())) return false;
+  const now = new Date();
+  return (
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  );
+}
+
+/** 相对时间，让「多久之后到期」一眼可读 */
+function relativeDue(iso) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  const diffMs = date.getTime() - Date.now();
+  const absMin = Math.abs(diffMs) / 60000;
+
+  if (absMin < 1) return '刚刚';
+  const unit = (n, label) => `${String(n)} ${label}`;
+  let text;
+  if (absMin < 60) text = unit(Math.round(absMin), '分钟');
+  else if (absMin < 60 * 24) text = unit(Math.round(absMin / 60), '小时');
+  else text = unit(Math.round(absMin / (60 * 24)), '天');
+
+  return diffMs < 0 ? `已过期 ${text}` : `${text}后`;
+}
+
+function renderSkeleton() {
+  els.list.textContent = '';
+  els.list.classList.remove('is-empty');
+  const box = document.createElement('div');
+  box.className = 'skeleton';
+  for (let i = 0; i < 3; i += 1) {
+    const row = document.createElement('div');
+    row.className = 'skeleton-row';
+    box.append(row);
+  }
+  els.list.append(box);
+}
+
 function renderTodos() {
   els.list.textContent = '';
+  els.list.setAttribute('aria-busy', 'false');
+
+  // 计数徽标：让「现在有多少事」不点开也知道
+  els.todoCount.textContent = String(todos.length);
+
   if (todos.length === 0) {
+    els.list.classList.add('is-empty');
     const empty = document.createElement('div');
     empty.className = 'empty';
-    empty.textContent = '这里还没有待办';
+    const title = document.createElement('strong');
+    title.textContent = '这里还没有待办';
+    empty.append(title);
+    empty.append('群消息进来后会自动出现在这里，也可以在右侧手动添加一条。');
     els.list.append(empty);
     return;
   }
+
+  els.list.classList.remove('is-empty');
 
   const fragment = document.createDocumentFragment();
   for (const todo of todos) {
     const node = els.template.content.cloneNode(true);
     const article = node.querySelector('.todo');
-    article.classList.toggle('done', todo.status === 'done');
     article.dataset.id = String(todo.id);
+
+    // 左侧状态条按急迫度着色
+    article.classList.toggle('is-done', todo.status === 'done');
+    article.classList.toggle('is-dismissed', todo.status === 'dismissed');
+    article.classList.toggle('is-overdue', isOverdue(todo));
+    article.classList.toggle('is-today', isDueToday(todo));
 
     node.querySelector('.todo-title').textContent = todo.title;
 
-    // 元信息：状态、截止、优先级、待确认
+    // 详情单独一行，不塞进元信息行
+    const detailEl = node.querySelector('.todo-detail');
+    if (todo.detail === null || todo.detail === '') {
+      detailEl.remove();
+    } else {
+      detailEl.textContent = todo.detail;
+    }
+
+    // 元信息：状态、截止（含相对时间）、优先级、待确认
     const meta = node.querySelector('.todo-meta');
     const addMeta = (text, cls) => {
       const span = document.createElement('span');
@@ -141,13 +222,21 @@ function renderTodos() {
       if (cls !== undefined) span.className = cls;
       meta.append(span);
     };
+
     addMeta(STATUS_LABELS[todo.status] ?? todo.status);
+
     if (todo.dueAt !== null) {
-      addMeta(`截止 ${formatTime(todo.dueAt)}`, isOverdue(todo) ? 'badge overdue' : undefined);
+      const rel = relativeDue(todo.dueAt);
+      const dueClass = isOverdue(todo) ? 'badge overdue' : 'badge due';
+      addMeta(rel === null ? formatTime(todo.dueAt) : rel, dueClass);
+      // 相对时间给「还有多久」，绝对时间给「几点」，两者互补
+      addMeta(formatClock(todo.dueAt));
     }
+
     if (todo.priority !== null) {
       addMeta(PRIORITY_LABELS[todo.priority] ?? todo.priority, todo.priority === 'high' ? 'badge high' : 'badge');
     }
+
     if (todo.needsReview) addMeta('待确认', 'badge review');
 
     // 来源（用户故事 61）：群号、发送者、原话片段
@@ -157,6 +246,7 @@ function renderTodos() {
     if (todo.sourceSenderName !== null) bits.push(todo.sourceSenderName);
     if (todo.sourceSnippet !== null) bits.push(`「${todo.sourceSnippet}」`);
     source.textContent = bits.join(' · ');
+    if (source.textContent === '') source.remove();
 
     node.querySelector('.act-done').addEventListener('click', () => patchTodo(todo.id, { status: 'done' }));
     node.querySelector('.act-dismiss').addEventListener('click', () => patchTodo(todo.id, { status: 'dismissed' }));
@@ -283,13 +373,25 @@ async function loadAvailableGroups() {
 
 async function loadStatus() {
   const status = await api('/api/status');
-  els.conn.textContent = { connected: '已连接', connecting: '连接中', disconnected: '未连接' }[status.connection] ?? status.connection;
-  els.lastMsg.textContent = formatTime(status.lastMessageAt);
+
+  const connLabels = { connected: '已连接', connecting: '连接中', disconnected: '未连接' };
+  els.conn.textContent = connLabels[status.connection] ?? status.connection;
+  els.conn.className = `value ${status.connection === 'connected' ? 'ok' : 'off'}`;
+
+  els.lastMsg.textContent = status.lastMessageAt === null ? '无' : formatClock(status.lastMessageAt);
+
   const buffers = Object.entries(status.bufferCounts);
   els.buffers.textContent =
     buffers.length === 0 ? '空闲' : buffers.map(([group, count]) => `群${group}:${count}`).join(' ');
+  els.buffers.className = `value ${buffers.length === 0 ? 'off' : 'ok'}`;
+
   els.aiState.textContent = status.aiEnabled ? '已启用' : '规则抽取';
+  els.aiState.className = `value ${status.aiEnabled ? 'ok' : 'off'}`;
+
   els.pushState.textContent = status.pushEnabled ? '已启用' : '未配置';
+  els.pushState.className = `value ${status.pushEnabled ? 'ok' : 'off'}`;
+
+  els.serverTime.textContent = formatClock(status.now);
 
   const hasErrors = status.recentErrors.length > 0;
   els.errorsBox.hidden = !hasErrors;
@@ -423,10 +525,12 @@ els.filterKeyword.addEventListener('input', () => {
 
 // 初始加载 + 状态轮询（用户故事 63：发现管道静默）
 void (async () => {
+  renderSkeleton();
   try {
     await loadGroups();
     await refreshAll();
   } catch (error) {
+    els.list.setAttribute('aria-busy', 'false');
     setStatus(error.message, true);
   }
   // 每 15 秒刷新状态与列表，随时看到新进来的待办

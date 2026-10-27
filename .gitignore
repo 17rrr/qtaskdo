@@ -39,5 +39,9 @@ data/
 *.db-shm
 *.db-wal
 
+# 本地 UI 截图与临时验证脚本（验证完即删，不进版本库）
+ui-*.png
+shot*.mjs
+
 # Scratch
 .scratch/
