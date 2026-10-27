@@ -60,16 +60,21 @@ NapCat（你的 QQ 大号）
    npm start
    ```
 
-   看到下面这段即成功：
+   看到下面这段即成功（这是实测输出，不是示意）：
 
-   ```
-   [STATUS] connecting
-   [INFO] OneBot WebSocket 已监听 127.0.0.1:16700
-   [INFO] 关注群：123456789
-   [INFO] 未配置 AI，所有待办走规则抽取并标记「待确认」。
-   [INFO] 攒批阈值：30 条 或 180 秒；去重窗口 24 小时。
-   [INFO] 请在 NapCat 中配置反向 WebSocket 指向上述地址。
-   ```
+    ```
+    [STATUS] connecting
+    [INFO] OneBot WebSocket 已监听 127.0.0.1:16700
+    [INFO] 面板已就绪：http://127.0.0.1:8787
+    [INFO] 关注群：123456789
+    [INFO] 未配置 AI，所有待办走规则抽取并标记「待确认」。
+    [INFO] 攒批阈值：30 条 或 180 秒；去重窗口 24 小时。
+    [INFO] 未配置 QQ 机器人，推送链路关闭（待办仍会正常入库）。
+    [INFO] 请在 NapCat 中配置反向 WebSocket 指向上述地址。
+    ```
+
+   **此时面板已经可用**：浏览器打开 <http://127.0.0.1:8787>。
+   即使 NapCat 还没接上，也可以先在面板里手动新增待办、验证界面。
 
 4. 在 NapCat 的 WebUI 里配置网络：
 
@@ -77,7 +82,7 @@ NapCat（你的 QQ 大号）
    - URL 填 `ws://127.0.0.1:16700`
    - Token 填与 `ONEBOT_ACCESS_TOKEN` 相同的值
 
-   NapCat 连上后会再打印一行 `[STATUS] connected`。
+   NapCat 连上后会再打印一行 `[STATUS] connected`，面板「NapCat」一栏也会变成「已连接」。
 
 5. 在关注群里发一条消息，终端应出现：
 
@@ -95,7 +100,8 @@ NapCat（你的 QQ 大号）
    [批次] 群 123456789 产出 1 条待办，去重跳过 0 条，来源 rules（未配置 AI，使用规则抽取）
    ```
 
-   待办写在 `data/qtaskdo.db`，可以用任意 SQLite 客户端打开查看。
+   待办写在 `data/qtaskdo.db`，可以用任意 SQLite 客户端打开查看；
+   面板每 15 秒自动刷新，也能立刻看到这条待办。
 
 ## 配置项
 
