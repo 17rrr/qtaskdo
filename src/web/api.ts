@@ -2,6 +2,7 @@ import type { Store, TodoFilter } from '../store/index.ts';
 import { TODO_PRIORITIES, TODO_STATUSES, type TodoPriority, type TodoStatus } from '../domain.ts';
 import { parseIso, toIsoWithOffset } from '../time.ts';
 import type { NapCatApi } from '../onebot/api.ts';
+import type { NapCatProcessStatus } from '../napcat/process.ts';
 
 /**
  * 面板 JSON API 的路由与处理。
@@ -66,6 +67,12 @@ export interface NapCatSetup {
   status(): NapCatStatusView;
   /** 把一个账号的配置写成指向本程序；不指定 qq 时作用于全部账号 */
   configure(qq: string | null): ConfigureResult[];
+  /** NapCat 进程状态（含登录阶段与日志尾巴） */
+  processStatus(): NapCatProcessStatus;
+  /** 启动或停止 NapCat 进程 */
+  controlProcess(action: 'start' | 'stop'): Promise<NapCatProcessStatus>;
+  /** 读取登录二维码为 data URL；没有则 null */
+  qrcode(): string | null;
 }
 
 export interface NapCatStatusView {
@@ -166,7 +173,7 @@ export function handleApiRequest(
     return json(200, deps.status());
   }
 
-  // /api/napcat：NapCat 引导（检测 / 写入配置）。只操作配置文件，不下载不打包。
+  // /api/napcat：NapCat 引导（检测 / 写入配置 / 进程控制）。只操作配置与进程，不下载不打包。
   if (resource === 'napcat') {
     if (idPart === undefined || idPart === 'status') {
       if (method === 'GET') return json(200, deps.napcatSetup.status());
@@ -175,6 +182,20 @@ export function handleApiRequest(
     if (idPart === 'configure') {
       if (method !== 'POST') return json(405, { error: 'method_not_allowed' });
       return configureNapCat(request, deps);
+    }
+    // /api/napcat/process：GET 查进程状态，POST 启动/停止
+    if (idPart === 'process') {
+      if (method === 'GET') return json(200, deps.napcatSetup.processStatus());
+      if (method === 'POST') return controlProcess(request, deps);
+      return json(405, { error: 'method_not_allowed' });
+    }
+    // /api/napcat/qrcode：登录取二维码（data URL）
+    if (idPart === 'qrcode') {
+      if (method !== 'GET') return json(405, { error: 'method_not_allowed' });
+      const qrcode = deps.napcatSetup.qrcode();
+      return qrcode === null
+        ? json(404, { error: 'no_qrcode', message: '还没有生成二维码，请先启动 NapCat' })
+        : json(200, { qrcode });
     }
     return json(404, { error: 'not_found' });
   }
@@ -278,6 +299,30 @@ function configureNapCat(request: ApiRequest, deps: ApiDeps): ApiResponse {
 
   // 返回写后的最新阶段，前端不必再请求一次
   return json(200, { results, status: deps.napcatSetup.status() });
+}
+
+/** 启动 / 停止 NapCat 进程。 */
+async function controlProcess(request: ApiRequest, deps: ApiDeps): Promise<ApiResponse> {
+  const body = typeof request.body === 'object' && request.body !== null ? (request.body as Record<string, unknown>) : {};
+  const action = asString(body.action)?.trim() ?? '';
+
+  if (action !== 'start' && action !== 'stop') {
+    return json(400, { error: 'invalid_action', accepted: ['start', 'stop'] });
+  }
+
+  // 启动前先确认装好了：没装就给出可执行的提示，而不是抛一个 spawn 错误
+  const view = deps.napcatSetup.status();
+  if (view.stage === 'not_installed') {
+    return json(409, { error: 'napcat_not_installed', message: view.hint });
+  }
+
+  try {
+    const status = await deps.napcatSetup.controlProcess(action);
+    return json(200, status);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return json(500, { error: 'process_control_failed', message });
+  }
 }
 
 /** 新增关注群（用户故事 10）。群号必须是纯数字，与配置校验口径一致。 */

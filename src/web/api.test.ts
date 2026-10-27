@@ -30,6 +30,26 @@ function stubSetup(overrides: Partial<NapCatSetup> = {}): NapCatSetup {
       targetUrl: 'ws://127.0.0.1:16700',
     }),
     configure: () => [],
+    processStatus: () => ({
+      state: 'stopped',
+      pid: null,
+      startedAt: null,
+      exitCode: null,
+      loginPhase: 'unknown',
+      logTail: [],
+      hasQrcode: false,
+    }),
+    controlProcess: () =>
+      Promise.resolve({
+        state: 'stopped',
+        pid: null,
+        startedAt: null,
+        exitCode: null,
+        loginPhase: 'unknown',
+        logTail: [],
+        hasQrcode: false,
+      }),
+    qrcode: () => null,
     ...overrides,
   };
 }

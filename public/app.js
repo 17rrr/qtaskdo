@@ -34,6 +34,13 @@ const els = {
   napcatRefresh: document.getElementById('napcatRefresh'),
   napcatDetail: document.getElementById('napcatDetail'),
   napcatTarget: document.getElementById('napcatTarget'),
+  napcatStart: document.getElementById('napcatStart'),
+  napcatStop: document.getElementById('napcatStop'),
+  napcatQrcode: document.getElementById('napcatQrcode'),
+  napcatQrcodeImg: document.getElementById('napcatQrcodeImg'),
+  napcatQrcodeTip: document.getElementById('napcatQrcodeTip'),
+  napcatLogBox: document.getElementById('napcatLogBox'),
+  napcatLog: document.getElementById('napcatLog'),
 };
 
 /** 内存里的上次数据，用于渲染与避免不必要的重绘 */
@@ -536,6 +543,7 @@ void (async () => {
     await loadGroups();
     await refreshAll();
     await loadNapCat();
+    await loadNapCatProcess();
   } catch (error) {
     els.list.setAttribute('aria-busy', 'false');
     setStatus(error.message, true);
@@ -545,6 +553,7 @@ void (async () => {
   setInterval(() => {
     void refreshAll();
     void loadNapCat();
+    void loadNapCatProcess();
   }, 15_000);
 })();
 
@@ -593,6 +602,9 @@ function renderNapCat(view) {
   els.napcatConfigure.textContent =
     view.accounts.length > 1 ? `写入配置（${String(view.accounts.length)} 个账号）` : '一键写入配置';
 
+  // 没装 NapCat 时连「启动」都不该给
+  els.napcatStart.hidden = view.stage === 'not_installed';
+
   // 已连接后把地址收起来，减少噪音；未连接时展开，方便用户复制到 NapCat 里
   els.napcatDetail.hidden = view.stage === 'not_installed';
   els.napcatDetail.open = view.stage !== 'connected';
@@ -619,5 +631,88 @@ async function configureNapCat() {
   }
 }
 
+// ── NapCat 进程控制 ────────────────────────────────────────
+//
+// 状态由后端从子进程与日志推断，前端只负责展示与发指令。
+// 二维码由 NapCat 写到 cache/qrcode.png，后端读成 data URL 传回来。
+
+const LOGIN_PHASE_LABELS = {
+  unknown: '未登录',
+  launching: '启动中',
+  waiting_qrcode: '等待扫码',
+  qrcode_scanned: '等待确认',
+  logged_in: '已登录',
+  error: '登录出错',
+};
+
+async function loadNapCatProcess() {
+  try {
+    const status = await api('/api/napcat/process');
+    renderNapCatProcess(status);
+
+    // 有二维码且还没登录时才去取图，避免每轮都传一遍 base64
+    if (status.hasQrcode && status.loginPhase !== 'logged_in') {
+      await loadNapCatQrcode();
+    }
+  } catch (error) {
+    // 进程接口失败不该打断整个面板刷新
+    els.napcatStart.disabled = false;
+  }
+}
+
+function renderNapCatProcess(status) {
+  const running = status.state === 'running' || status.state === 'starting';
+
+  els.napcatStart.hidden = running;
+  els.napcatStop.hidden = !running;
+  els.napcatStart.disabled = status.state === 'starting';
+
+  // 日志：有内容才显示折叠区，避免空占位
+  const hasLog = status.logTail.length > 0;
+  els.napcatLogBox.hidden = !hasLog;
+  if (hasLog) {
+    els.napcatLog.textContent = status.logTail.join('\n');
+  }
+
+  // 二维码只在「等待扫码」阶段显示
+  const showQrcode = status.loginPhase === 'waiting_qrcode' || status.loginPhase === 'qrcode_scanned';
+  els.napcatQrcode.hidden = !showQrcode;
+  els.napcatQrcodeTip.textContent =
+    status.loginPhase === 'qrcode_scanned' ? '已扫描，请在手机上确认登录' : '用手机 QQ 扫描上面的二维码';
+}
+
+async function loadNapCatQrcode() {
+  try {
+    const result = await api('/api/napcat/qrcode');
+    els.napcatQrcodeImg.src = result.qrcode;
+    els.napcatQrcode.hidden = false;
+  } catch {
+    // 还没生成二维码：保持隐藏
+    els.napcatQrcode.hidden = true;
+  }
+}
+
+async function controlNapCat(action) {
+  const button = action === 'start' ? els.napcatStart : els.napcatStop;
+  button.disabled = true;
+  const original = button.textContent;
+  button.textContent = action === 'start' ? '启动中…' : '停止中…';
+  try {
+    const status = await api('/api/napcat/process', {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    });
+    renderNapCatProcess(status);
+    setStatus(action === 'start' ? 'NapCat 已启动' : 'NapCat 已停止');
+  } catch (error) {
+    setStatus(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
+  }
+}
+
 els.napcatRefresh.addEventListener('click', () => void loadNapCat());
 els.napcatConfigure.addEventListener('click', () => void configureNapCat());
+els.napcatStart.addEventListener('click', () => void controlNapCat('start'));
+els.napcatStop.addEventListener('click', () => void controlNapCat('stop'));

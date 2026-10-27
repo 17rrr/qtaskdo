@@ -1,11 +1,12 @@
 import { detectNapCat, describeStage, ensureOurClient, listAccounts } from './setup.ts';
+import { createNapCatProcess, readQrcodeDataUrl, type NapCatProcess, type NapCatProcessStatus } from './process.ts';
 import type { ConfigureResult, NapCatSetup, NapCatStatusView } from '../web/api.ts';
 
 /**
- * 把 setup.ts 的纯函数组装成 API 层要的 `NapCatSetup`。
+ * 把 setup.ts / process.ts 的纯函数组装成 API 层要的 `NapCatSetup`。
  *
- * 分开的原因：setup.ts 只做文件系统读写、可脱离 HTTP 单测；
- * 这里负责把「配置状态」与「当前连接状态」「用户手工指定的路径」串起来。
+ * 分开的原因：setup.ts 与 process.ts 只做文件系统与进程操作、可脱离 HTTP 单测；
+ * 这里负责把「配置状态」「进程状态」「连接状态」三份信息串成一个对外视图。
  */
 export interface CreateNapCatSetupOptions {
   /** 本程序等待 NapCat 连接的地址，如 ws://127.0.0.1:16700 */
@@ -16,11 +17,28 @@ export interface CreateNapCatSetupOptions {
   userProvidedDir: string | null;
   /** 当前 OneBot 服务端是否已有连接；由 main 从状态收集器读 */
   isConnected: () => boolean;
+  /** 快登 QQ 号，可选 */
+  quickLoginQq?: string | null;
 }
 
 export function createNapCatSetup(options: CreateNapCatSetupOptions): NapCatSetup {
   function currentPaths(): ReturnType<typeof detectNapCat> {
     return detectNapCat({ userProvided: options.userProvidedDir });
+  }
+
+  // 进程对象延迟创建：只有真正要启动时才需要 installDir
+  let process: NapCatProcess | null = null;
+
+  function ensureProcess(): NapCatProcess | null {
+    const paths = currentPaths();
+    if (paths.installDir === null) return null;
+    if (process === null) {
+      process = createNapCatProcess({
+        installDir: paths.installDir,
+        quickLoginQq: options.quickLoginQq ?? null,
+      });
+    }
+    return process;
   }
 
   return {
@@ -77,6 +95,40 @@ export function createNapCatSetup(options: CreateNapCatSetupOptions): NapCatSetu
       }
 
       return results;
+    },
+
+    processStatus(): NapCatProcessStatus {
+      const proc = ensureProcess();
+      if (proc === null) {
+        return {
+          state: 'stopped',
+          pid: null,
+          startedAt: null,
+          exitCode: null,
+          loginPhase: 'unknown',
+          logTail: [],
+          hasQrcode: false,
+        };
+      }
+      return proc.status();
+    },
+
+    async controlProcess(action: 'start' | 'stop'): Promise<NapCatProcessStatus> {
+      const proc = ensureProcess();
+      if (proc === null) {
+        throw new Error('还没找到 NapCat 安装目录，无法控制进程');
+      }
+      if (action === 'stop') {
+        await proc.stop();
+        return proc.status();
+      }
+      return proc.start();
+    },
+
+    qrcode(): string | null {
+      const paths = currentPaths();
+      if (paths.installDir === null) return null;
+      return readQrcodeDataUrl(paths.installDir);
     },
   };
 }

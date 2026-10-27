@@ -646,3 +646,50 @@ button.primary:hover {
 @media (max-width: 640px) {
   .napcat-actions button { min-height: 44px; flex: 1; }
 }
+
+/* ── NapCat 登录二维码 ───────────────────────────────── */
+
+.napcat-qrcode {
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  text-align: center;
+}
+
+.napcat-qrcode img {
+  width: 168px;
+  height: 168px;
+  display: block;
+  margin: 0 auto;
+  /* 二维码必须保持黑白高对比，缩放时用 nearest 避免模糊 */
+  image-rendering: pixelated;
+  border-radius: 4px;
+  background: #fff;
+  padding: 6px;
+}
+
+.napcat-qrcode-tip {
+  margin: 9px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-dim);
+}
+
+/* ── NapCat 日志 ─────────────────────────────────────── */
+
+.napcat-log {
+  margin: 6px 0 0;
+  padding: 9px 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font: 400 10.5px/1.6 var(--mono);
+  color: var(--text-dim);
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}

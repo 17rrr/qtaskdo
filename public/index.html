@@ -57,7 +57,7 @@
 
       <!-- 右侧栏：状态 / 新增 / 关注群 -->
       <div class="col-side">
-        <!-- NapCat 接入引导：四态（未安装 / 未登录 / 未配置 / 已连接）+ 一键写配置 -->
+        <!-- NapCat 接入引导：四态（未安装 / 未登录 / 未配置 / 已连接）+ 一键写配置 + 进程控制 -->
         <section class="panel" id="napcatPanel">
           <div class="panel-head">
             <h2>接入 QQ</h2>
@@ -66,11 +66,26 @@
           <p class="napcat-hint" id="napcatHint">正在检测本机 NapCat…</p>
           <div class="napcat-actions">
             <button id="napcatConfigure" type="button" hidden>一键写入配置</button>
+            <button id="napcatStart" type="button" hidden>启动 NapCat</button>
+            <button id="napcatStop" type="button" hidden>停止</button>
             <button id="napcatRefresh" type="button">重新检测</button>
           </div>
+
+          <!-- 登录二维码：NapCat 启动后由它写到 cache/qrcode.png，这里直接显示 -->
+          <div class="napcat-qrcode" id="napcatQrcode" hidden>
+            <img id="napcatQrcodeImg" alt="QQ 登录二维码" />
+            <p class="napcat-qrcode-tip" id="napcatQrcodeTip">用手机 QQ 扫描上面的二维码</p>
+          </div>
+
           <details id="napcatDetail" class="napcat-detail" hidden>
             <summary>给 NapCat 连的地址</summary>
             <p class="mono" id="napcatTarget">—</p>
+          </details>
+
+          <!-- 进程日志：排查「为什么没连上」时最有用 -->
+          <details id="napcatLogBox" class="napcat-detail" hidden>
+            <summary>NapCat 日志</summary>
+            <pre class="napcat-log" id="napcatLog">—</pre>
           </details>
         </section>
 
