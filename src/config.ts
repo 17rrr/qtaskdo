@@ -58,6 +58,11 @@ export interface Config {
    * null 表示未配置，面板退化为手工输入群号。
    */
   napcatHttpUrl: string | null;
+  /**
+   * NapCat 安装目录（内含 config 子目录）。
+   * null 表示自动探测常见位置；探测不到时面板会提示用户手工填写。
+   */
+  napcatDir: string | null;
 }
 
 export interface LoadResult {
@@ -239,6 +244,7 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
       dueLeadMs,
       schedulerIntervalMs,
       napcatHttpUrl: optional('NAPCAT_HTTP_URL') ?? null,
+      napcatDir: optional('NAPCAT_DIR') ?? null,
     },
     errors,
   };

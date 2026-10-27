@@ -40,6 +40,17 @@ async function start(options: { password?: string | null; staticDir?: string } =
       store,
       timeZone: TZ,
       napcat: null,
+      napcatSetup: {
+        status: () => ({
+          stage: 'not_installed',
+          installDir: null,
+          configDir: null,
+          accounts: [],
+          hint: '没找到 NapCat',
+          targetUrl: 'ws://127.0.0.1:16700',
+        }),
+        configure: () => [],
+      },
       status: () => tracker.snapshot({ aiEnabled: false, pushEnabled: false, timeZone: TZ }),
     },
   });

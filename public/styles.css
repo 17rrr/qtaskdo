@@ -590,3 +590,59 @@ button.primary:hover {
 }
 
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+/* ── NapCat 接入引导 ─────────────────────────────────── */
+
+.stage-chip {
+  font: 500 10px/1 var(--mono);
+  letter-spacing: 0.03em;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-dim);
+  background: var(--surface-2);
+  white-space: nowrap;
+}
+
+.stage-chip.ok { color: var(--accent); border-color: var(--accent-dim); background: var(--accent-glow); }
+.stage-chip.warn { color: var(--warn); border-color: var(--warn); }
+.stage-chip.muted { color: var(--text-faint); }
+
+.napcat-hint {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-dim);
+  margin: 0 0 10px;
+  overflow-wrap: anywhere;
+}
+
+.napcat-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.napcat-actions button { font-size: 12px; padding: 7px 11px; }
+.napcat-actions button.primary { color: #08120f; }
+
+.napcat-detail { margin-top: 10px; }
+.napcat-detail summary {
+  cursor: pointer;
+  font: 400 11px/1 var(--mono);
+  color: var(--text-faint);
+  list-style: none;
+  padding: 3px 0;
+}
+.napcat-detail summary::-webkit-details-marker { display: none; }
+.napcat-detail summary::before { content: "+ "; }
+.napcat-detail[open] summary::before { content: "- "; }
+.napcat-detail .mono {
+  font: 400 11px/1.5 var(--mono);
+  color: var(--accent);
+  margin: 6px 0 0;
+  padding: 7px 9px;
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+@media (max-width: 640px) {
+  .napcat-actions button { min-height: 44px; flex: 1; }
+}

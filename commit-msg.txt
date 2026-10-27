@@ -1,0 +1,40 @@
+feat: guide the NapCat connection instead of leaving it to the user
+
+Setting up NapCat by hand is the step most likely to lose someone: create a
+reverse-WebSocket client in its WebUI, get the URL right, match the token
+exactly, remember to tick "enable on save". This adds a panel section that
+detects where NapCat is and writes that config for you.
+
+What it does NOT do, deliberately: it does not download, bundle, or modify
+NapCat. NapCat is source-available under its own Limited Redistribution
+License (GitHub reports SPDX NOASSERTION; no commercial use, modified code may
+not be published), while this project is heading for MIT. Keeping NapCat as an
+external program is the only arrangement where both stay true. The maintainer
+also chose not to auto-download, so this repo never becomes a distribution
+path for a protocol client.
+
+- src/napcat/setup.ts: detection and config writing, pure filesystem, no HTTP.
+  Detects common install locations or takes an explicit NAPCAT_DIR; finds
+  onebot11_<QQ>.json accounts; merges our reverse-WS client into
+  network.websocketClients while leaving every other field and client intact;
+  backs the file up first; recognises an existing entry by name OR url so a
+  user who renamed ours does not get a duplicate.
+- src/napcat/adapter.ts: joins detection with live connection state into the
+  five stages the panel renders (not installed / no account / not configured /
+  configured offline / connected).
+- web/api: GET /api/napcat, POST /api/napcat/configure (optional qq to target
+  one account). Returns the post-write stage so the panel does not refetch.
+- Panel: "接入 QQ" section showing the current stage with a one-click write
+  button that only appears when there is actually something to write.
+
+One ordering fix along the way: the web server was built before the OneBot
+server started, so the port could be 0 (OS-assigned) when we needed to tell
+the user which URL to configure. The OneBot server now starts first.
+
+Verified against a fake NapCat tree: detection found the account, the write
+produced a config with our client appended and the user own httpServers,
+websocketClients and musicSignUrl untouched, token matched, and a .bak was
+left behind. Panel checked in a real browser: correct stage, button hidden
+once configured, no console errors.
+
+Tests: 234 -> 264 pass, typecheck clean.

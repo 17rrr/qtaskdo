@@ -55,6 +55,37 @@ export interface RuntimeStatus {
   now: string;
 }
 
+/**
+ * NapCat 引导：检测与配置写入。
+ *
+ * 由 main 提供实现，把「文件系统探测」与「HTTP 层」隔开：
+ * 这样 API 层只做参数校验与响应，探测逻辑可以单测。
+ */
+export interface NapCatSetup {
+  /** 当前阶段、已发现的账号、下一步指引 */
+  status(): NapCatStatusView;
+  /** 把一个账号的配置写成指向本程序；不指定 qq 时作用于全部账号 */
+  configure(qq: string | null): ConfigureResult[];
+}
+
+export interface NapCatStatusView {
+  stage: string;
+  installDir: string | null;
+  configDir: string | null;
+  accounts: Array<{ qq: string; configPath: string }>;
+  hint: string;
+  /** 本程序期望 NapCat 连的地址，面板要显示给用户看 */
+  targetUrl: string;
+}
+
+export interface ConfigureResult {
+  qq: string;
+  configPath: string;
+  changed: boolean;
+  backupPath: string | null;
+  error: string | null;
+}
+
 export interface ApiDeps {
   store: Store;
   timeZone: string;
@@ -65,6 +96,8 @@ export interface ApiDeps {
    * null 表示未配置 NapCat HTTP API，面板退化为手工输入群号。
    */
   napcat: NapCatApi | null;
+  /** NapCat 安装引导 */
+  napcatSetup: NapCatSetup;
 }
 
 const MAX_LIMIT = 500;
@@ -133,6 +166,19 @@ export function handleApiRequest(
     return json(200, deps.status());
   }
 
+  // /api/napcat：NapCat 引导（检测 / 写入配置）。只操作配置文件，不下载不打包。
+  if (resource === 'napcat') {
+    if (idPart === undefined || idPart === 'status') {
+      if (method === 'GET') return json(200, deps.napcatSetup.status());
+      return json(405, { error: 'method_not_allowed' });
+    }
+    if (idPart === 'configure') {
+      if (method !== 'POST') return json(405, { error: 'method_not_allowed' });
+      return configureNapCat(request, deps);
+    }
+    return json(404, { error: 'not_found' });
+  }
+
   if (resource === 'groups') {
     // 关注群集合：列表 / 拉取 NapCat 群列表 / 增删关注（spec「API 契约」）
     if (idPart === undefined) {
@@ -183,6 +229,55 @@ export function handleApiRequest(
   }
 
   return json(404, { error: 'not_found' });
+}
+
+/** 把 NapCat 的 WS 配置写成指向本程序。 */
+function configureNapCat(request: ApiRequest, deps: ApiDeps): ApiResponse {
+  // qq 可选：不传则作用于所有已发现账号（多数人只有一个号）
+  let qq: string | null = null;
+  if (typeof request.body === 'object' && request.body !== null) {
+    const body = request.body as Record<string, unknown>;
+    if (body.qq !== undefined && body.qq !== null) {
+      const parsed = asString(body.qq)?.trim() ?? '';
+      if (parsed === '') return json(400, { error: 'invalid_qq' });
+      if (!/^\d+$/.test(parsed)) return json(400, { error: 'invalid_qq' });
+      qq = parsed;
+    }
+  }
+
+  const view = deps.napcatSetup.status();
+  if (view.stage === 'not_installed') {
+    return json(409, {
+      error: 'napcat_not_installed',
+      message: view.hint,
+    });
+  }
+  if (view.stage === 'no_account') {
+    return json(409, {
+      error: 'no_account',
+      message: view.hint,
+    });
+  }
+
+  let results: ConfigureResult[];
+  try {
+    results = deps.napcatSetup.configure(qq);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return json(500, { error: 'configure_failed', message });
+  }
+
+  if (results.length === 0) {
+    return json(404, { error: 'account_not_found', message: '没有找到匹配的账号配置' });
+  }
+
+  const failed = results.filter((r) => r.error !== null);
+  if (failed.length === results.length) {
+    return json(500, { error: 'configure_failed', results });
+  }
+
+  // 返回写后的最新阶段，前端不必再请求一次
+  return json(200, { results, status: deps.napcatSetup.status() });
 }
 
 /** 新增关注群（用户故事 10）。群号必须是纯数字，与配置校验口径一致。 */
@@ -381,6 +476,8 @@ function updateTodo(id: number, request: ApiRequest, deps: ApiDeps): ApiResponse
  */
 export interface StatusTracker {
   setConnection(connection: RuntimeStatus['connection']): void;
+  /** 当前是否已连接（供 NapCat 引导判断「配置好了但没连上」） */
+  isConnected(): boolean;
   recordMessage(at: string): void;
   setBufferCounts(counts: Record<string, number>): void;
   recordError(source: string, message: string): void;
@@ -396,6 +493,9 @@ export function createStatusTracker(now: () => Date = () => new Date()): StatusT
   return {
     setConnection(next): void {
       connection = next;
+    },
+    isConnected(): boolean {
+      return connection === 'connected';
     },
     recordMessage(at: string): void {
       lastMessageAt = at;

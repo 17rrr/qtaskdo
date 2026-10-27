@@ -57,6 +57,23 @@
 
       <!-- 右侧栏：状态 / 新增 / 关注群 -->
       <div class="col-side">
+        <!-- NapCat 接入引导：四态（未安装 / 未登录 / 未配置 / 已连接）+ 一键写配置 -->
+        <section class="panel" id="napcatPanel">
+          <div class="panel-head">
+            <h2>接入 QQ</h2>
+            <span class="stage-chip" id="napcatStage">检测中</span>
+          </div>
+          <p class="napcat-hint" id="napcatHint">正在检测本机 NapCat…</p>
+          <div class="napcat-actions">
+            <button id="napcatConfigure" type="button" hidden>一键写入配置</button>
+            <button id="napcatRefresh" type="button">重新检测</button>
+          </div>
+          <details id="napcatDetail" class="napcat-detail" hidden>
+            <summary>给 NapCat 连的地址</summary>
+            <p class="mono" id="napcatTarget">—</p>
+          </details>
+        </section>
+
         <section class="panel">
           <div class="panel-head">
             <h2>运行状态</h2>

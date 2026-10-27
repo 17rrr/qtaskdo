@@ -11,6 +11,7 @@ import { createScheduler } from './notify/scheduler.ts';
 import { createStatusTracker } from './web/api.ts';
 import { createWebServer } from './web/server.ts';
 import { createNapCatApi } from './onebot/api.ts';
+import { createNapCatSetup } from './napcat/adapter.ts';
 import { resolve } from 'node:path';
 
 /**
@@ -180,6 +181,11 @@ async function main(): Promise<void> {
     },
   });
 
+  // 先把 OneBot 服务起来：面板要显示「NapCat 应该连哪个地址」，
+  // 而端口可能是 0（系统分配），必须拿到真实端口再告诉用户。
+  const port = await server.start();
+  const onebotUrl = `ws://127.0.0.1:${String(port)}`;
+
   // 面板：与 OneBot 同进程、独立端口（spec §5「单进程单端口」指面板自身同源）。
   const webServer = createWebServer({
     port: config.httpPort,
@@ -200,6 +206,13 @@ async function main(): Promise<void> {
           pushEnabled: config.qqbot !== null,
           timeZone: config.timeZone,
         }),
+      // NapCat 引导：只探测 + 写配置文件，不下载不打包。
+      napcatSetup: createNapCatSetup({
+        targetUrl: onebotUrl,
+        token: config.onebotToken,
+        userProvidedDir: config.napcatDir,
+        isConnected: () => statusTracker.isConnected(),
+      }),
     },
     onError: (message) => {
       logger.error(message);
@@ -208,7 +221,6 @@ async function main(): Promise<void> {
   });
   const webPort = await webServer.start();
 
-  const port = await server.start();
   logger.info(`OneBot WebSocket 已监听 127.0.0.1:${port}`);
   logger.info(`面板已就绪：http://${config.httpHost}:${webPort}`);
   logger.info(`关注群：${[...config.watchedGroupIds].join(', ')}`);

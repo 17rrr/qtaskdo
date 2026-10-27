@@ -9,6 +9,7 @@ import {
 } from './api.ts';
 import { openStore, type Store } from '../store/index.ts';
 import type { NapCatApi } from '../onebot/api.ts';
+import type { NapCatSetup } from './api.ts';
 
 const TZ = 'Asia/Shanghai';
 
@@ -17,7 +18,23 @@ function fakeNapCat(result: Awaited<ReturnType<NapCatApi['listGroups']>>): NapCa
   return { listGroups: () => Promise.resolve(result) };
 }
 
-function deps(store?: Store, napcat: NapCatApi | null = null): ApiDeps {
+/** NapCat 引导的桩：默认「未安装」，需要时由各用例覆盖 */
+function stubSetup(overrides: Partial<NapCatSetup> = {}): NapCatSetup {
+  return {
+    status: () => ({
+      stage: 'not_installed',
+      installDir: null,
+      configDir: null,
+      accounts: [],
+      hint: '没找到 NapCat',
+      targetUrl: 'ws://127.0.0.1:16700',
+    }),
+    configure: () => [],
+    ...overrides,
+  };
+}
+
+function deps(store?: Store, napcat: NapCatApi | null = null, setup?: NapCatSetup): ApiDeps {
   const s = store ?? openStore({ dataDir: ':memory:' });
   s.migrate();
   const tracker = createStatusTracker(() => new Date('2025-10-27T10:00:00Z'));
@@ -26,6 +43,7 @@ function deps(store?: Store, napcat: NapCatApi | null = null): ApiDeps {
     timeZone: TZ,
     status: () => tracker.snapshot({ aiEnabled: false, pushEnabled: false, timeZone: TZ }),
     napcat,
+    napcatSetup: setup ?? stubSetup(),
   };
 }
 
@@ -482,4 +500,177 @@ test('AI 错误能通过状态收集器进入面板（用户故事 64）', () =>
   const snapshot = tracker.snapshot({ aiEnabled: false, pushEnabled: true, timeZone: TZ });
   const sources = snapshot.recentErrors.map((e) => e.source).sort();
   assert.deepEqual(sources, ['ai', 'push', 'ws'], '三类错误都要能被面板看到');
+});
+
+// ── NapCat 安装引导 ─────────────────────────────────────────
+
+test('GET /api/napcat 返回当前阶段与指引', () => {
+  const d = deps();
+  const response = call(req('GET', '/api/napcat'), d);
+  assert.equal(response.status, 200);
+  const view = response.json as { stage: string; hint: string; targetUrl: string };
+  assert.equal(view.stage, 'not_installed');
+  assert.match(view.hint, /NapCat/);
+  assert.equal(view.targetUrl, 'ws://127.0.0.1:16700');
+  d.store.close();
+});
+
+test('GET /api/napcat/status 与 /api/napcat 等价', () => {
+  const d = deps();
+  assert.equal(call(req('GET', '/api/napcat/status'), d).status, 200);
+  d.store.close();
+});
+
+test('未安装时写入配置返回 409 并说明原因，而不是 500', () => {
+  const d = deps();
+  const response = call(req('POST', '/api/napcat/configure', { body: {} }), d);
+  assert.equal(response.status, 409);
+  assert.equal((response.json as { error: string }).error, 'napcat_not_installed');
+  d.store.close();
+});
+
+test('没有账号配置时写入返回 409 no_account', () => {
+  const setup = stubSetup({
+    status: () => ({
+      stage: 'no_account',
+      installDir: '/napcat',
+      configDir: '/napcat/config',
+      accounts: [],
+      hint: '请先登录 QQ',
+      targetUrl: 'ws://127.0.0.1:16700',
+    }),
+  });
+  const d = deps(undefined, null, setup);
+  const response = call(req('POST', '/api/napcat/configure', { body: {} }), d);
+  assert.equal(response.status, 409);
+  assert.equal((response.json as { error: string }).error, 'no_account');
+  d.store.close();
+});
+
+test('写入成功时返回结果与新阶段，前端不必再请求一次', () => {
+  let configured = false;
+  const setup = stubSetup({
+    status: () => ({
+      stage: configured ? 'configured_offline' : 'not_configured',
+      installDir: '/napcat',
+      configDir: '/napcat/config',
+      accounts: [{ qq: '123456', configPath: '/napcat/config/onebot11_123456.json' }],
+      hint: 'ok',
+      targetUrl: 'ws://127.0.0.1:16700',
+    }),
+    configure: (qq) => {
+      configured = true;
+      return [
+        {
+          qq: qq ?? '123456',
+          configPath: '/napcat/config/onebot11_123456.json',
+          changed: true,
+          backupPath: '/napcat/config/onebot11_123456.json.bak',
+          error: null,
+        },
+      ];
+    },
+  });
+  const d = deps(undefined, null, setup);
+
+  const response = call(req('POST', '/api/napcat/configure', { body: {} }), d);
+  assert.equal(response.status, 200);
+  const body = response.json as {
+    results: Array<{ changed: boolean; error: string | null }>;
+    status: { stage: string };
+  };
+  assert.equal(body.results.length, 1);
+  assert.equal(body.results[0]?.changed, true);
+  assert.equal(body.results[0]?.error, null);
+  assert.equal(body.status.stage, 'configured_offline', '应直接带回写后的阶段');
+  d.store.close();
+});
+
+test('指定 qq 时只作用于该账号', () => {
+  const seen: Array<string | null> = [];
+  const setup = stubSetup({
+    status: () => ({
+      stage: 'not_configured',
+      installDir: '/napcat',
+      configDir: '/napcat/config',
+      accounts: [
+        { qq: '111', configPath: '/c/onebot11_111.json' },
+        { qq: '222', configPath: '/c/onebot11_222.json' },
+      ],
+      hint: 'ok',
+      targetUrl: 'ws://127.0.0.1:16700',
+    }),
+    configure: (qq) => {
+      seen.push(qq);
+      return [{ qq: qq ?? '', configPath: '/c/x.json', changed: true, backupPath: null, error: null }];
+    },
+  });
+  const d = deps(undefined, null, setup);
+
+  call(req('POST', '/api/napcat/configure', { body: { qq: '222' } }), d);
+  assert.deepEqual(seen, ['222']);
+  d.store.close();
+});
+
+test('qq 非法时返回 400，不去碰文件', () => {
+  const setup = stubSetup({
+    configure: () => {
+      throw new Error('不该被调用');
+    },
+  });
+  const d = deps(undefined, null, setup);
+  for (const bad of [{ qq: 'abc' }, { qq: 123 }, { qq: '  ' }]) {
+    assert.equal(call(req('POST', '/api/napcat/configure', { body: bad }), d).status, 400);
+  }
+  d.store.close();
+});
+
+test('全部账号写入失败时返回 500 并逐条给出原因', () => {
+  const setup = stubSetup({
+    status: () => ({
+      stage: 'not_configured',
+      installDir: '/napcat',
+      configDir: '/napcat/config',
+      accounts: [{ qq: '111', configPath: '/c/onebot11_111.json' }],
+      hint: 'ok',
+      targetUrl: 'ws://127.0.0.1:16700',
+    }),
+    configure: () => [
+      { qq: '111', configPath: '/c/onebot11_111.json', changed: false, backupPath: null, error: '磁盘只读' },
+    ],
+  });
+  const d = deps(undefined, null, setup);
+
+  const response = call(req('POST', '/api/napcat/configure', { body: {} }), d);
+  assert.equal(response.status, 500);
+  const results = (response.json as { results: Array<{ error: string | null }> }).results;
+  assert.equal(results[0]?.error, '磁盘只读');
+  d.store.close();
+});
+
+test('配置抛异常时返回 500 而不是让进程崩掉', () => {
+  const setup = stubSetup({
+    status: () => ({
+      stage: 'not_configured',
+      installDir: '/napcat',
+      configDir: '/napcat/config',
+      accounts: [{ qq: '111', configPath: '/c/onebot11_111.json' }],
+      hint: 'ok',
+      targetUrl: 'ws://127.0.0.1:16700',
+    }),
+    configure: () => {
+      throw new Error('EACCES');
+    },
+  });
+  const d = deps(undefined, null, setup);
+  const response = call(req('POST', '/api/napcat/configure', { body: {} }), d);
+  assert.equal(response.status, 500);
+  assert.match((response.json as { message: string }).message, /EACCES/);
+  d.store.close();
+});
+
+test('写入接口不接受 GET', () => {
+  const d = deps();
+  assert.equal(call(req('GET', '/api/napcat/configure'), d).status, 405);
+  d.store.close();
 });

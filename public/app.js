@@ -28,6 +28,12 @@ const els = {
   groupForm: document.getElementById('groupForm'),
   groupHint: document.getElementById('groupHint'),
   loadAvailable: document.getElementById('loadAvailable'),
+  napcatStage: document.getElementById('napcatStage'),
+  napcatHint: document.getElementById('napcatHint'),
+  napcatConfigure: document.getElementById('napcatConfigure'),
+  napcatRefresh: document.getElementById('napcatRefresh'),
+  napcatDetail: document.getElementById('napcatDetail'),
+  napcatTarget: document.getElementById('napcatTarget'),
 };
 
 /** 内存里的上次数据，用于渲染与避免不必要的重绘 */
@@ -529,12 +535,89 @@ void (async () => {
   try {
     await loadGroups();
     await refreshAll();
+    await loadNapCat();
   } catch (error) {
     els.list.setAttribute('aria-busy', 'false');
     setStatus(error.message, true);
   }
-  // 每 15 秒刷新状态与列表，随时看到新进来的待办
+  // 每 15 秒刷新状态与列表，随时看到新进来的待办。
+  // NapCat 状态也一起刷新：用户可能在 NapCat 那边登录/改配置，这里要跟着变。
   setInterval(() => {
     void refreshAll();
+    void loadNapCat();
   }, 15_000);
 })();
+
+// ── NapCat 接入引导 ─────────────────────────────────────────
+//
+// 四种状态对应四组操作：未安装 → 给下载指引；未登录 → 提示扫码；
+// 未配置 → 给「一键写入配置」；已连接 → 收起操作，只显示地址。
+// 本程序不下载、不打包 NapCat，只操作它的配置文件。
+
+const NAPCAT_STAGE_LABELS = {
+  not_installed: '未检测到',
+  no_account: '待登录',
+  not_configured: '待配置',
+  configured_offline: '待连接',
+  connected: '已连接',
+};
+
+const NAPCAT_STAGE_CLASS = {
+  not_installed: 'muted',
+  no_account: 'warn',
+  not_configured: 'warn',
+  configured_offline: 'warn',
+  connected: 'ok',
+};
+
+async function loadNapCat() {
+  try {
+    const view = await api('/api/napcat');
+    renderNapCat(view);
+  } catch (error) {
+    els.napcatStage.textContent = '检测失败';
+    els.napcatStage.className = 'stage-chip muted';
+    els.napcatHint.textContent = error.message;
+    els.napcatConfigure.hidden = true;
+  }
+}
+
+function renderNapCat(view) {
+  els.napcatStage.textContent = NAPCAT_STAGE_LABELS[view.stage] ?? view.stage;
+  els.napcatStage.className = `stage-chip ${NAPCAT_STAGE_CLASS[view.stage] ?? 'muted'}`;
+  els.napcatHint.textContent = view.hint;
+
+  // 只有「已安装 + 有账号 + 还没配」时才给一键按钮：其它状态下点了也没意义
+  els.napcatConfigure.hidden = view.stage !== 'not_configured';
+  els.napcatConfigure.className = 'primary';
+  els.napcatConfigure.textContent =
+    view.accounts.length > 1 ? `写入配置（${String(view.accounts.length)} 个账号）` : '一键写入配置';
+
+  // 已连接后把地址收起来，减少噪音；未连接时展开，方便用户复制到 NapCat 里
+  els.napcatDetail.hidden = view.stage === 'not_installed';
+  els.napcatDetail.open = view.stage !== 'connected';
+  els.napcatTarget.textContent = view.targetUrl;
+}
+
+async function configureNapCat() {
+  els.napcatConfigure.disabled = true;
+  els.napcatConfigure.textContent = '写入中…';
+  try {
+    const result = await api('/api/napcat/configure', { method: 'POST', body: JSON.stringify({}) });
+    const changed = result.results.filter((r) => r.changed).length;
+    const failed = result.results.filter((r) => r.error !== null);
+    if (failed.length > 0) {
+      setStatus(`部分账号写入失败：${failed.map((r) => r.qq).join(', ')}`, true);
+    } else {
+      setStatus(changed > 0 ? `配置已写入（${String(changed)} 个账号）` : '配置已是最新，无需改动');
+    }
+    renderNapCat(result.status);
+  } catch (error) {
+    setStatus(error.message, true);
+  } finally {
+    els.napcatConfigure.disabled = false;
+  }
+}
+
+els.napcatRefresh.addEventListener('click', () => void loadNapCat());
+els.napcatConfigure.addEventListener('click', () => void configureNapCat());
