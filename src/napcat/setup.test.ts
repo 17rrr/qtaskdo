@@ -564,10 +564,14 @@ test('webui.json：缺失 / 损坏 / configDir 为空时返回 null', () => {
   });
 });
 
-test('webui.json：::1 也是回环地址', () => {
+test('webui.json：::1 保留 IPv6 形式，不能换成 127.0.0.1', () => {
   withTempDir((root) => {
     writeFileSync(join(root, 'webui.json'), JSON.stringify({ host: '::1', port: 6099, token: 't' }));
-    assert.equal(readWebuiInfo(root)?.url, 'http://127.0.0.1:6099/webui?token=t');
+    // IPv6 的 ::1 与 IPv4 的 127.0.0.1 是两个不同的 socket：
+    // NapCat 只监听 ::1 时，指向 127.0.0.1 的链接会 ECONNREFUSED。
+    const url = readWebuiInfo(root)?.url ?? '';
+    assert.equal(url, 'http://[::1]:6099/webui?token=t');
+    assert.doesNotThrow(() => new URL(url), '拼出来的地址必须是合法 URL');
   });
 });
 

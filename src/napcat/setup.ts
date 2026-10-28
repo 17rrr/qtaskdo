@@ -171,8 +171,14 @@ export interface WebuiInfo {
   enabled: boolean;
 }
 
-/** 这些 host 都表示「监听全部网卡」或本机回环，对用户来说等价于本机。 */
-const LOOPBACK_HOSTS = new Set(['', '0.0.0.0', '::', '::1', '[::]', '[::1]', '::0', 'localhost']);
+/**
+ * 这些 host 都表示「监听全部网卡」或在双栈下等价于本机，对用户来说可以用 127.0.0.1 访问。
+ *
+ * 注意 `::1` / `[::1]` 不在这里：IPv6 回环与 IPv4 回环是两个不同的 socket，
+ * NapCat 只监听 `::1` 时，指向 `127.0.0.1` 的链接只会 ECONNREFUSED。
+ * 它们走下面的方括号分支，保持 `http://[::1]:6099/webui` 不变。
+ */
+const LOOPBACK_HOSTS = new Set(['', '0.0.0.0', '::', '[::]', '::0', 'localhost']);
 
 /**
  * 读取 `<configDir>/webui.json`，拼出可点击的 WebUI 地址。
