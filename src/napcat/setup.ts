@@ -83,6 +83,8 @@ export interface NapCatPaths {
 /** 常见的 NapCat.Shell 安装位置（仅用于「猜」，全部不存在就交由用户手工指定） */
 export function candidateInstallDirs(home: string = homedir()): string[] {
   const list = [
+    // Linux 一键脚本的官方安装位置（~/Napcat 本身就是安装根目录，不是它的子目录）
+    join(home, 'Napcat'),
     join(home, 'NapCat.Shell'),
     join(home, 'Napcat', 'NapCat.Shell'),
     join(home, 'Desktop', 'NapCat.Shell'),
@@ -166,17 +168,42 @@ function compareShellDirNames(a: string, b: string): number {
  */
 function looksLikeNapCat(dir: string): boolean {
   if (!existsSync(dir)) return false;
-  const markers = ['config', 'launcher.bat', 'napcat.bat', 'launcher.sh', 'napcat.sh', 'qq'];
+  const markers = [
+    'config',
+    'launcher.bat',
+    'napcat.bat',
+    'launcher.sh',
+    'napcat.sh',
+    'qq',
+    // Linux 一键脚本：QQ 在 opt/QQ 下，根目录本身没有上面的任何标记。
+    // 认到 `app_launcher/napcat` 这一层而不是 `opt/QQ`：后者会把任意解压在
+    // ~/Napcat 下的 QQ 安装包目录当成「已装 NapCat」，面板于是误导用户去
+    // 扫码登录一个并不存在的程序。
+    join('opt', 'QQ', 'resources', 'app', 'app_launcher', 'napcat'),
+  ];
   return markers.some((m) => existsSync(join(dir, m)));
 }
 
-/** 从一个安装目录里定位 config 目录。 */
+/**
+ * 从一个安装目录里定位 config 目录。
+ *
+ * 官方三种布局：
+ * - Windows Shell / 一键包：`<installDir>/config`
+ * - Linux 一键脚本：`<installDir>/opt/QQ/resources/app/app_launcher/napcat/config`
+ * - Framework 注入：`<installDir>/resources/app/app_launcher/napcat/config`
+ *
+ * 用「前缀 × 相对路径」穷举，找到就返回。目录名固定，不猜。
+ */
 export function locateConfigDir(installDir: string): string | null {
-  const direct = join(installDir, 'config');
-  if (existsSync(direct)) return direct;
-  // Linux 安装脚本把配置放在 QQ 的 app_launcher/napcat/config
-  const nested = join(installDir, 'resources', 'app', 'app_launcher', 'napcat', 'config');
-  if (existsSync(nested)) return nested;
+  const prefixes = ['', join('opt', 'QQ')];
+  const suffixes = ['config', join('resources', 'app', 'app_launcher', 'napcat', 'config')];
+
+  for (const prefix of prefixes) {
+    for (const suffix of suffixes) {
+      const candidate = prefix === '' ? join(installDir, suffix) : join(installDir, prefix, suffix);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
   return null;
 }
 

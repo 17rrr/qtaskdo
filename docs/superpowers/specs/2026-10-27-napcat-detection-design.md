@@ -54,6 +54,10 @@
 
 这样既覆盖 Windows 一键包（`<installDir>/config`），也覆盖 Linux 一键脚本（`<installDir>/opt/QQ/resources/app/app_launcher/napcat/config`）。`~/Napcat` 本身成为候选根目录后，Linux 路径自然对上。
 
+相应地，`looksLikeNapCat` 要多认一个标记：`opt/QQ/resources/app/app_launcher/napcat`。**认到 `napcat` 这一层而不是停在 `opt/QQ`** —— 如果只看 `opt/QQ`，把任意 QQ 安装包/rootfs 解压到 `~/Napcat` 下的人会看到「已找到 NapCat，但还没有登录记录」，被引去扫一个并不存在的程序。
+
+优先级：扫出来的 `NapCat.XXXX.Shell`（散装解压或一键包）排在 `~/Napcat` 之前，因为它意味着用户手工选定的那一份；`~/Napcat` 只是官方脚本的默认位置。两者并存时取前者，测试钉住了这个顺序。
+
 ### 4.3 读取 `webui.json`
 
 新增纯函数：

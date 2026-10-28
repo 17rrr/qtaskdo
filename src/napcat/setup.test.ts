@@ -670,3 +670,110 @@ test('无版本号的 NapCat.Shell 排在所有版本化目录之后', () => {
     assert.equal(paths.installDir, versioned, '留着旧的无版本副本时，面板不该去启停它');
   });
 });
+
+// ── Linux 一键脚本布局（~/Napcat/opt/QQ/...）───────────────
+
+test('config 目录可以位于 opt/QQ 层级（Linux 一键脚本布局）', () => {
+  withTempDir((root) => {
+    const installDir = join(root, 'Napcat');
+    const nested = join(
+      installDir,
+      'opt',
+      'QQ',
+      'resources',
+      'app',
+      'app_launcher',
+      'napcat',
+      'config',
+    );
+    mkdirSync(nested, { recursive: true });
+    assert.equal(locateConfigDir(installDir), nested);
+  });
+});
+
+test('Linux 布局下整条链路能走到「待配置」而不是「未安装」', () => {
+  withTempDir((root) => {
+    const installDir = join(root, 'Napcat');
+    const configDir = join(
+      installDir,
+      'opt',
+      'QQ',
+      'resources',
+      'app',
+      'app_launcher',
+      'napcat',
+      'config',
+    );
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'onebot11_123456.json'), '{}');
+
+    const paths = detectNapCat({ userProvided: installDir });
+    const described = describeStage({
+      paths,
+      accounts: listAccounts(paths.configDir),
+      connected: false,
+      targetUrl: TARGET,
+      expectedToken: TOKEN,
+    });
+
+    assert.equal(paths.installDir, installDir);
+    assert.equal(paths.configDir, configDir);
+    assert.equal(described.stage, 'not_configured');
+  });
+});
+
+test('自动探测能认出 ~/Napcat 这个根目录（不靠 NAPCAT_DIR）', () => {
+  withTempDir((root) => {
+    const installDir = join(root, 'Napcat');
+    const configDir = join(
+      installDir,
+      'opt',
+      'QQ',
+      'resources',
+      'app',
+      'app_launcher',
+      'napcat',
+      'config',
+    );
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'onebot11_123456.json'), '{}');
+
+    // parentDirs 注入：不让测试扫宿主机真实的 /opt 与 C:\
+    const paths = detectNapCat({ userProvided: null, home: root, parentDirs: [root] });
+    assert.equal(paths.installDir, installDir, '~/Napcat 本身就是安装根目录，不是它的子目录');
+    assert.equal(paths.configDir, configDir);
+  });
+});
+
+test('只有 opt/QQ、没有 app_launcher/napcat 的目录不算安装', () => {
+  withTempDir((root) => {
+    // 有人把 QQ 的安装包/rootfs 解压到 ~/Napcat 下，不应该让面板以为 NapCat 装好了
+    mkdirSync(join(root, 'Napcat', 'opt', 'QQ'), { recursive: true });
+
+    const paths = detectNapCat({ userProvided: null, home: root, parentDirs: [root] });
+    assert.equal(paths.installDir, null);
+  });
+});
+
+test('扫到的 NapCat.Shell 优先于 ~/Napcat', () => {
+  withTempDir((root) => {
+    const shell = join(root, 'NapCat.Shell');
+    mkdirSync(join(shell, 'config'), { recursive: true });
+
+    const linux = join(
+      root,
+      'Napcat',
+      'opt',
+      'QQ',
+      'resources',
+      'app',
+      'app_launcher',
+      'napcat',
+      'config',
+    );
+    mkdirSync(linux, { recursive: true });
+
+    const paths = detectNapCat({ userProvided: null, home: root, parentDirs: [root] });
+    assert.equal(paths.installDir, shell, '散装解压的 NapCat.Shell 比 Linux 安装根目录更具体');
+  });
+});
