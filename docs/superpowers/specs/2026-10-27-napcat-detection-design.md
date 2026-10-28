@@ -1,0 +1,131 @@
+# NapCat 检测与接入修复设计（官方文档可确定的部分）
+
+- 日期：2026-10-27
+- 状态：待评审
+- 依据：NapCat 官方文档 `guide/boot/Shell`、`config/basic`；交接文档 `20261027-160142-489-NapCat-一体化对接.md`
+- 前情：真实的 NapCat 从未在本机运行过。所有 `src/napcat/` 代码都是对着模拟目录验证的。
+
+## 1. 问题
+
+真机验证（P0）之前，官方文档已经能把其中三处判错。逐条给出证据：
+
+| # | 现象 | 证据 | 本次是否修 |
+|---|---|---|---|
+| 1 | 一键安装后检测不到 NapCat | 官方：`NapCatInstaller.exe` 完成后进入 `NapCat.XXXX.Shell` 目录。而 `setup.ts:83-94` 是精确目录名白名单（`~/NapCat.Shell` 等），没有通配 | ✅ 修 |
+| 2 | Linux 安装后检测不到 | 官方：一键脚本装到 `~/Napcat`，QQ 在 `~/Napcat/opt/QQ/...`。而候选目录只有 `~/Napcat/NapCat.Shell`（多一层），`locateConfigDir` 只认 `<installDir>/config` 与 `<installDir>/resources/app/...`（少一层 `opt/QQ`） | ✅ 修 |
+| 3 | 拿不到二维码时用户无从下手 | 官方：NapCat 自带 WebUI，默认 `6099`，token 在 `<configDir>/webui.json`，WebUI 内就有 QRCode 登录。而全仓库无 `6099`，从不读 `webui.json`；`findQrcodeFile`（`process.ts:130-158`）只猜三个候选路径 | ✅ 修 |
+| 4 | 快登可能静默失效 | 官方只写了 `launcher.bat 123456789`。而 `process.ts:85` 对所有启动脚本一视同仁追加裸 QQ 号 | ❌ 等真机 |
+| 5 | 登录阶段推断可能与真实日志不符 | 官方日志示例是 `[info] [NapCat] [WebUi] WebUi User Panel Url: http://127.0.0.1:6099/webui?token=xxxxx`，`inferLoginPhase` 的正则不认 | ❌ 等真机 |
+
+第 4、5 条以及 `qrcode.png` 的真实 cachePath，只有跑一次真 NapCat 才知道答案。本设计刻意不猜它们。
+
+## 2. 目标
+
+用户装完 NapCat（任一官方安装方式）后，**不需要手工翻目录**：面板能自己找到它、能写配置、能启动，二维码拿不到时有一条一定可用的兜底路径。
+
+## 3. 非目标
+
+- 不做全盘搜索（慢、不可接受）。
+- 不支持 Docker / AppImage / macOS / Termux 的进程控制。这些安装方式没有本地启动脚本，或者根本不在同一台机器上；README 里说明边界即可。
+- 不接管 NapCat 自己的 WebUI，也不代理它。我们只给出地址。
+- 不实现自动更新 NapCat。官方已有 NapCatQQ-Desktop 做这件事。
+
+## 4. 设计
+
+### 4.1 目录发现：固定父目录 + 通配展开
+
+把 `candidateInstallDirs()` 从「精确目录名列表」改成两段：
+
+1. **父目录列表**（`~`、`~/Desktop`、`~/Downloads`、`~/Documents`、`~/Napcat`、`C:\`、`/opt`）；
+2. 在每个父目录下 `readdirSync`，取名字匹配 `/^napcat.*\.shell$/i` 的子目录，再交给现有的 `looksLikeNapCat()` 过滤。
+
+匹配用正则而不是 `NapCat*` 字符串，是为了同时覆盖一键包的 `NapCat.4.8.113.Shell` 与小写变体。排序规则：把目录名里的连续数字段按数值逐段比较，大的排前面；没有数字段时按字符串降序（同一父目录下装了多个版本时，用最新的）。
+
+`readdirSync` 失败（父目录不存在、无权限）按空处理，绝不抛错——检测路径必须永远不致命。
+
+### 4.2 配置目录层级
+
+`locateConfigDir()` 改成在两个前缀下查找同一批相对路径：
+
+- 前缀 `''`：`config`、`resources/app/app_launcher/napcat/config`
+- 前缀 `opt/QQ/`：`resources/app/app_launcher/napcat/config`
+
+这样既覆盖 Windows 一键包（`<installDir>/config`），也覆盖 Linux 一键脚本（`<installDir>/opt/QQ/resources/app/app_launcher/napcat/config`）。`~/Napcat` 本身成为候选根目录后，Linux 路径自然对上。
+
+### 4.3 读取 `webui.json`
+
+新增纯函数：
+
+```ts
+export interface WebuiInfo {
+  /** 可直接打开的面板地址，host 已归一；含 token 查询参数 */
+  url: string;
+  /** WebUI 是否启用（port === 0 表示禁用） */
+  enabled: boolean;
+}
+
+export function readWebuiInfo(configDir: string | null): WebuiInfo | null
+```
+
+规则：
+
+- 读 `<configDir>/webui.json`，复用 `parseConfigText`（JSON5 宽容解析：注释、单引号、无引号键）。
+- `port` 缺失、不是有限数值、或不是 `0`–`65535` 的整数 → 返回 `null`。`port === 0` → `{ url: '', enabled: false }`，官方用它表示禁用。
+- `host` 为 `0.0.0.0`、`::`、空、缺失 → 归一到 `127.0.0.1`；其它值原样使用（用户明确绑了某个网卡地址）。
+- url 形如 `http://<host>:<port>/webui?token=<token>`；`token` 为空则省略查询参数。
+- 文件不存在或解析失败 → `null`。**不抛错**：这是增强路径，不是依赖。
+
+### 4.4 对外视图
+
+`NapCatStatusView`（`src/web/api.ts`）增加一个字段：
+
+```ts
+webui: WebuiInfo | null;
+```
+
+由 `adapter.ts` 的 `status()` 填充，数据源是 `paths.configDir`。`GET /api/napcat` 与 `/api/napcat/status` 自动带上，不需要新路由。
+
+面板拿到 `webui.url` 后：
+
+- `stage` 为 `not_configured` / `configured_offline` 时，接入区块显示「在 NapCat WebUI 里扫码登录」按钮，`target="_blank"` 打开该地址；
+- 进程阶段是 `waiting_qrcode` 且 `hasQrcode === false` 时，二维码位置改显示同一按钮 + 一句说明（面板读的是 `<installDir>/cache/qrcode.png`，路径可能因 NapCat 版本而异）；
+- `webui === null` 或 `enabled === false` 时不显示，退回现有文案。
+
+### 4.5 文案
+
+`describeStage()` 的 `not_installed` 提示补上官方的一键路径，并按平台给不同说法：
+
+- Windows：`NapCat.Shell.Windows.OneKey.zip` → `NapCatInstaller.exe` → 进入 `NapCat.XXXX.Shell` → `napcat.bat`；手动安装则解压 `NapCat.Shell.zip` 双击 `launcher.bat`（Win10 用 `launcher-win10.bat`）。
+- Linux：官方一键脚本（装到 `~/Napcat`）。
+- 两种情况都提示：装在非常规位置时用 `NAPCAT_DIR` 指定。
+
+### 4.6 文档
+
+- README「快速开始」补：一键安装后目录名带版本号、`NAPCAT_DIR` 的作用、以及拿不到二维码时用 NapCat WebUI 登录。
+- README「风险提示」补一句：NapCat 自己的 WebUI 默认绑 `0.0.0.0:6099`，本程序只绑 `127.0.0.1`，两者不同；公网部署必须先改 WebUI 的 host 与 token。
+
+## 5. 测试策略
+
+沿用现有分层，全部用文件系统 fixture，不起真进程：
+
+| 文件 | 新增断言 |
+|---|---|
+| `src/napcat/setup.test.ts` | `NapCat.4.8.1.Shell` 目录能被通配找到；多个版本并存时取版本号最大者；父目录不存在时不抛错；`~/Napcat` 根 + `opt/QQ/...` 层级能定位 config；`readWebuiInfo` 的 0.0.0.0 归一、`port: 0` 禁用、BOM/注释容忍、缺文件返回 null |
+| `src/web/api.test.ts` | `GET /api/napcat` 响应含 `webui`，无 `webui.json` 时为 `null` |
+| `src/napcat/process.test.ts` | 不改（本次不动 `process.ts`） |
+
+不新增依赖，不引入真实网络。
+
+## 6. 验收标准
+
+1. 在一个只有 `NapCat.4.8.113.Shell/{napcat.bat,config/onebot11_123.json}` 的临时目录里，`describeStage` 返回 `not_configured` 而不是 `not_installed`。
+2. 该目录下的 `webui.json` 若写 `host: "0.0.0.0", port: 6099, token: "t"`，`GET /api/napcat` 返回 `webui.url === "http://127.0.0.1:6099/webui?token=t"`。
+3. Linux fixture `~/Napcat/opt/QQ/resources/app/app_launcher/napcat/config/onebot11_1.json` 能被识别为账号。
+4. `npm test` 全绿，`npm run typecheck` 零错误。
+
+## 7. 风险
+
+- **通配扫描的耗时**：每个父目录一次 `readdirSync`，共 7 次。父目录不存在时立即返回。面板 `/api/napcat` 每次请求都会跑一遍，实测量级是微秒级，可接受；若将来目录巨大，再加缓存。
+- **多版本并存取最新**：版本号解析若遇到非数字段（如 `NapCat.Shell`），退化为按字符串排序。这是启发式，不是承诺。
+- **`webui.json` 的 token 会失效**：官方文档说明扫码登录后 WebUI token 会刷新。面板只给链接，不缓存 token，所以用户点开时若 401，刷新面板即可拿到新值。
+- 本设计不改变第 4、5 条缺口，真机跑起来后仍可能需要改 `resolveLaunchCommand` 与 `inferLoginPhase`。
