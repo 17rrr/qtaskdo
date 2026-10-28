@@ -28,6 +28,7 @@ function stubSetup(overrides: Partial<NapCatSetup> = {}): NapCatSetup {
       accounts: [],
       hint: '没找到 NapCat',
       targetUrl: 'ws://127.0.0.1:16700',
+      webui: null,
     }),
     configure: () => [],
     processStatus: () => ({
@@ -560,6 +561,7 @@ test('没有账号配置时写入返回 409 no_account', () => {
       accounts: [],
       hint: '请先登录 QQ',
       targetUrl: 'ws://127.0.0.1:16700',
+      webui: null,
     }),
   });
   const d = deps(undefined, null, setup);
@@ -579,6 +581,7 @@ test('写入成功时返回结果与新阶段，前端不必再请求一次', ()
       accounts: [{ qq: '123456', configPath: '/napcat/config/onebot11_123456.json' }],
       hint: 'ok',
       targetUrl: 'ws://127.0.0.1:16700',
+      webui: null,
     }),
     configure: (qq) => {
       configured = true;
@@ -621,6 +624,7 @@ test('指定 qq 时只作用于该账号', () => {
       ],
       hint: 'ok',
       targetUrl: 'ws://127.0.0.1:16700',
+      webui: null,
     }),
     configure: (qq) => {
       seen.push(qq);
@@ -656,6 +660,7 @@ test('全部账号写入失败时返回 500 并逐条给出原因', () => {
       accounts: [{ qq: '111', configPath: '/c/onebot11_111.json' }],
       hint: 'ok',
       targetUrl: 'ws://127.0.0.1:16700',
+      webui: null,
     }),
     configure: () => [
       { qq: '111', configPath: '/c/onebot11_111.json', changed: false, backupPath: null, error: '磁盘只读' },
@@ -679,6 +684,7 @@ test('配置抛异常时返回 500 而不是让进程崩掉', () => {
       accounts: [{ qq: '111', configPath: '/c/onebot11_111.json' }],
       hint: 'ok',
       targetUrl: 'ws://127.0.0.1:16700',
+      webui: null,
     }),
     configure: () => {
       throw new Error('EACCES');
@@ -706,6 +712,7 @@ test('写入配置后若 NapCat 正在运行，提示需要重启才生效', () 
       accounts: [{ qq: '111', configPath: '/c/onebot11_111.json' }],
       hint: 'ok',
       targetUrl: 'ws://127.0.0.1:16700',
+      webui: null,
     }),
     configure: () => [
       { qq: '111', configPath: '/c/onebot11_111.json', changed: true, backupPath: '/c/x.bak', error: null },
@@ -740,6 +747,7 @@ test('NapCat 没在运行时，写入配置后提示启动即可', () => {
       accounts: [{ qq: '111', configPath: '/c/onebot11_111.json' }],
       hint: 'ok',
       targetUrl: 'ws://127.0.0.1:16700',
+      webui: null,
     }),
     configure: () => [
       { qq: '111', configPath: '/c/onebot11_111.json', changed: true, backupPath: null, error: null },
@@ -776,6 +784,7 @@ test('安装目录消失后仍然能停止 NapCat（不能被 not_installed 拦�
       accounts: [],
       hint: '没找到 NapCat',
       targetUrl: 'ws://127.0.0.1:16700',
+      webui: null,
     }),
     controlProcess: (action) => {
       if (action === 'stop') stopped = true;
@@ -808,10 +817,41 @@ test('安装目录不存在时仍然拒绝启动', async () => {
       accounts: [],
       hint: '没找到 NapCat',
       targetUrl: 'ws://127.0.0.1:16700',
+      webui: null,
     }),
   });
   const d = deps(undefined, null, setup);
   const response = await handleApiRequest(req('POST', '/api/napcat/process', { body: { action: 'start' } }), d);
   assert.equal(response.status, 409);
+  d.store.close();
+});
+
+test('GET /api/napcat 带上 NapCat WebUI 地址', () => {
+  const setup = stubSetup({
+    status: () => ({
+      stage: 'not_configured',
+      installDir: '/napcat',
+      configDir: '/napcat/config',
+      accounts: [{ qq: '123456', configPath: '/napcat/config/onebot11_123456.json' }],
+      hint: '点下面写入配置',
+      targetUrl: 'ws://127.0.0.1:16700',
+      webui: { url: 'http://127.0.0.1:6099/webui?token=t', enabled: true },
+    }),
+  });
+  const d = deps(undefined, null, setup);
+
+  const response = call(req('GET', '/api/napcat'), d);
+  assert.equal(response.status, 200);
+  const view = response.json as { webui: { url: string; enabled: boolean } | null };
+  assert.deepEqual(view.webui, { url: 'http://127.0.0.1:6099/webui?token=t', enabled: true });
+
+  d.store.close();
+});
+
+test('GET /api/napcat 在没有 webui.json 时返回 webui: null', () => {
+  const d = deps();
+  const response = call(req('GET', '/api/napcat'), d);
+  const view = response.json as { webui: unknown };
+  assert.equal(view.webui, null);
   d.store.close();
 });

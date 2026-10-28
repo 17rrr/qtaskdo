@@ -1,4 +1,4 @@
-import { detectNapCat, describeStage, ensureOurClient, listAccounts } from './setup.ts';
+import { detectNapCat, describeStage, ensureOurClient, listAccounts, readWebuiInfo } from './setup.ts';
 import { createNapCatProcess, readQrcodeDataUrl, type NapCatProcess, type NapCatProcessStatus } from './process.ts';
 import type { ConfigureResult, NapCatSetup, NapCatStatusView } from '../web/api.ts';
 
@@ -74,6 +74,9 @@ export function createNapCatSetup(options: CreateNapCatSetupOptions): NapCatSetu
         accounts: described.accounts,
         hint: described.hint,
         targetUrl: options.targetUrl,
+        // qrcode.png 的路径依赖 NapCat 的 cachePath 配置，我们猜不准；
+        // WebUI 是官方保证存在的扫码入口，读不到二维码时用它兜底。
+        webui: readWebuiInfo(paths.configDir),
       };
     },
 

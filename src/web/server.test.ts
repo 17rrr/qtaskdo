@@ -48,6 +48,7 @@ async function start(options: { password?: string | null; staticDir?: string } =
           accounts: [],
           hint: '没找到 NapCat',
           targetUrl: 'ws://127.0.0.1:16700',
+          webui: null,
         }),
         configure: () => [],
         processStatus: () => ({

@@ -3,6 +3,7 @@ import { TODO_PRIORITIES, TODO_STATUSES, type TodoPriority, type TodoStatus } fr
 import { parseIso, toIsoWithOffset } from '../time.ts';
 import type { NapCatApi } from '../onebot/api.ts';
 import type { NapCatProcessStatus } from '../napcat/process.ts';
+import type { WebuiInfo } from '../napcat/setup.ts';
 
 /**
  * 面板 JSON API 的路由与处理。
@@ -83,6 +84,11 @@ export interface NapCatStatusView {
   hint: string;
   /** 本程序期望 NapCat 连的地址，面板要显示给用户看 */
   targetUrl: string;
+  /**
+   * NapCat 自带 WebUI 的访问地址。面板读不到 qrcode.png 时用它兜底扫码。
+   * 没有 webui.json（或 NapCat 禁用了 WebUI）时为 null。
+   */
+  webui: WebuiInfo | null;
 }
 
 export interface ConfigureResult {
