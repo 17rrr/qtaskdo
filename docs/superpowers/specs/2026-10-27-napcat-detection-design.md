@@ -71,7 +71,9 @@ export function readWebuiInfo(configDir: string | null): WebuiInfo | null
 
 - 读 `<configDir>/webui.json`，复用 `parseConfigText`（JSON5 宽容解析：注释、单引号、无引号键）。
 - `port` 缺失、不是有限数值、或不是 `0`–`65535` 的整数 → 返回 `null`。`port === 0` → `{ url: '', enabled: false }`，官方用它表示禁用。
-- `host` 为 `0.0.0.0`、`::`、空、缺失 → 归一到 `127.0.0.1`；其它值原样使用（用户明确绑了某个网卡地址）。
+- `host` 为 `0.0.0.0`、`::`、`::1`、`[::]`、`[::1]`、空、缺失、`localhost` → 归一到 `127.0.0.1`；其它值原样保留。
+- **IPv6 字面量要补方括号**：非回环的 IPv6（如 `fe80::1`）不加 `[]` 拼出来的是 `http://fe80::1:6099/webui`，`new URL()` 直接拒绝，面板上的兜底按钮点了只会报错。所以含 `:` 且未带方括号的 host 一律包成 `[host]`。
+- `token` 经 `encodeURIComponent` 编码后进查询串；空 token 则省略查询参数。**编码本身也在 `try` 里**：孤立代理项（如 `"\ud800"`）会让 `encodeURIComponent` 抛 `URIError`，而那会破掉「任何失败都返回 null」的契约。
 - url 形如 `http://<host>:<port>/webui?token=<token>`；`token` 为空则省略查询参数。
 - 文件不存在或解析失败 → `null`。**不抛错**：这是增强路径，不是依赖。
 
@@ -110,7 +112,7 @@ webui: WebuiInfo | null;
 
 | 文件 | 新增断言 |
 |---|---|
-| `src/napcat/setup.test.ts` | `NapCat.4.8.1.Shell` 目录能被通配找到；多个版本并存时取版本号最大者；父目录不存在时不抛错；`~/Napcat` 根 + `opt/QQ/...` 层级能定位 config；`readWebuiInfo` 的 0.0.0.0 归一、`port: 0` 禁用、BOM/注释容忍、缺文件返回 null |
+| `src/napcat/setup.test.ts` | `NapCat.4.8.1.Shell` 目录能被通配找到；多个版本并存时取版本号最大者；父目录不存在时不抛错；`~/Napcat` 根 + `opt/QQ/...` 层级能定位 config；`readWebuiInfo` 的 0.0.0.0/::/::1 归一、非回环 IPv6 补方括号、`port: 0` 禁用、BOM/注释容忍、孤立代理项 token 不抛错、缺文件返回 null |
 | `src/web/api.test.ts` | `GET /api/napcat` 响应含 `webui`，无 `webui.json` 时为 `null` |
 | `src/napcat/process.test.ts` | 不改（本次不动 `process.ts`） |
 
