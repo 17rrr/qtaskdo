@@ -31,7 +31,24 @@ NapCat（你的 QQ 大号）
 ## 环境要求
 
 - Node.js 24 或更高（开发环境用 v26.7.0 验证）
-- NapCat（尚未安装？见 [NapCat 文档](https://doc.napneko.icu/)）
+- NapCat（可选，安装方式见下一节）
+
+## 安装 NapCat（可选）
+
+不装 NapCat 也能用面板手动录待办；要让它自动读群消息才需要装。
+
+- **Windows 一键安装（官方首选）**：下载 [NapCat.Shell.Windows.OneKey.zip](https://github.com/NapNeko/NapCatQQ/releases/latest)，
+  解压后运行 `NapCatInstaller.exe`（它会顺带下载 QQ）。装完进入 `NapCat.XXXX.Shell` 目录
+  —— **目录名带版本号**，别去找 `NapCat.Shell` —— 双击 `napcat.bat` 启动。
+- **Windows 手动安装**：解压 `NapCat.Shell.zip`，双击 `launcher.bat`；Windows 10 用 `launcher-win10.bat`。
+- **Linux**：用官方一键脚本，默认装到 `~/Napcat`。
+
+装好后回到面板点「重新检测」。如果装在非常规位置，在 `.env` 里填 `NAPCAT_DIR=<安装目录>`，
+面板就不必靠猜。
+
+**拿不到登录二维码时**：面板只会去猜 `<安装目录>/cache/qrcode.png` 的位置，猜不中时会给出
+「打开 NapCat WebUI」链接。NapCat 自己的 WebUI（默认 <http://127.0.0.1:6099/webui>，token 在
+`webui.json` 里）一定有二维码登录入口，从那里扫码即可。
 
 ## 快速开始
 
@@ -217,7 +234,15 @@ npm run typecheck # 类型检查
   Linux / macOS 上该日志正常输出。
 - **群名为空**：里程碑 2 尚未拉取群名，待办里的群名依赖后续 NapCat API 调用补全。
 - **规则抽取是兜底不是主力**：它只做启发式判断，准确率明显低于 AI。看到 `待确认` 标记时请人工核一遍。
+- **Linux 装到 `~/Napcat` 时，面板的「启动 NapCat」会失败**：启动脚本实际在
+  `~/Napcat/opt/QQ/resources/app/app_launcher/napcat/` 下，而本程序只在安装目录顶层找
+  `napcat.sh` / `launcher.sh`。检测、写配置、显示二维码都正常，只有启停这一步需要你自己在
+  终端里跑官方脚本。这条要等真机验证后再修，不想现在猜一个路径。
 
 ## 风险提示
 
 NapCat 属第三方协议端，用它登录你的 QQ 大号存在**封号风险**。建议先用小号或低活跃群验证。
+
+**NapCat 自己的 WebUI 默认绑 `0.0.0.0:6099`**，本程序的面板只绑 `127.0.0.1` —— 两者不是一回事。
+也就是说装完 NapCat 后，同一局域网内的机器可能访问到它的管理界面。要收紧就在 `webui.json` 里
+把 `host` 改成 `127.0.0.1`，并把 `token` 换成强口令。
