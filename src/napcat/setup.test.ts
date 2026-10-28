@@ -777,3 +777,23 @@ test('扫到的 NapCat.Shell 优先于 ~/Napcat', () => {
     assert.equal(paths.installDir, shell, '散装解压的 NapCat.Shell 比 Linux 安装根目录更具体');
   });
 });
+
+test('未安装时的指引提到官方一键安装流程与 NAPCAT_DIR', () => {
+  const result = describeStage({
+    paths: { installDir: null, configDir: null },
+    accounts: [],
+    connected: false,
+    targetUrl: TARGET,
+    expectedToken: TOKEN,
+  });
+
+  assert.equal(result.stage, 'not_installed');
+  // 官方两种 Windows 安装方式都要提到：一键包的目录名带版本号、启动脚本是 napcat.bat，
+  // 而手动解压的是 launcher.bat。只说一种会让另一半用户照着做却找不到文件。
+  assert.match(result.hint, /OneKey/);
+  assert.match(result.hint, /napcat\.bat/);
+  assert.match(result.hint, /launcher\.bat/);
+  assert.match(result.hint, /NAPCAT_DIR/);
+  // 装在不常规位置时唯一的出路
+  assert.match(result.hint, /手动录待办/, '不装也能用这件事必须继续说明');
+});

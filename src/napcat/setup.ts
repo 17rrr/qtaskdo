@@ -797,9 +797,12 @@ export function describeStage(options: {
       configDir: null,
       accounts: [],
       hint:
-        '没找到 NapCat。请先安装（可选，不装也能手动录待办）：' +
-        '到 NapCat Releases 下载 NapCat.Shell.zip 解压，双击 launcher.bat 登录 QQ。' +
-        '装好后回到本页点「重新检测」，或手工填写安装路径。',
+        '没找到 NapCat（可选，不装也能手动录待办）。' +
+        'Windows 一键安装：到 NapCat Releases 下载 NapCat.Shell.Windows.OneKey.zip，' +
+        '解压后运行 NapCatInstaller.exe，完成后进入 NapCat.XXXX.Shell 目录（名字带版本号），双击 napcat.bat。' +
+        '手动安装则解压 NapCat.Shell.zip 并双击 launcher.bat（Win10 用 launcher-win10.bat）。' +
+        'Linux 用官方一键脚本，默认装到 ~/Napcat。' +
+        '装在别处时请在 .env 里用 NAPCAT_DIR 指定路径，然后回来点「重新检测」。',
     };
   }
 
