@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   OUR_CLIENT_NAME,
+  discoverShellDirs,
   describeStage,
   detectNapCat,
   ensureOurClient,
@@ -596,5 +597,56 @@ test('webui.json：token 含孤立代理项时不抛错，当作没有 WebUI', (
       result = readWebuiInfo(root);
     });
     assert.equal(result, null);
+  });
+});
+
+test('一键包的目录名带版本号也能被发现（NapCat.4.8.113.Shell）', () => {
+  withTempDir((root) => {
+    const installDir = join(root, 'NapCat.4.8.113.Shell');
+    mkdirSync(join(installDir, 'config'), { recursive: true });
+    writeFileSync(join(installDir, 'napcat.bat'), '@echo off\n');
+
+    const paths = detectNapCat({ userProvided: null, home: root });
+    assert.equal(paths.installDir, installDir);
+    assert.equal(paths.configDir, join(installDir, 'config'));
+  });
+});
+
+test('同一父目录装了多个版本时，版本号大的优先', () => {
+  withTempDir((root) => {
+    for (const name of ['NapCat.4.9.2.Shell', 'NapCat.4.10.0.Shell', 'NapCat.4.8.113.Shell']) {
+      const dir = join(root, name);
+      mkdirSync(join(dir, 'config'), { recursive: true });
+      writeFileSync(join(dir, 'napcat.bat'), '@echo off\n');
+    }
+
+    const paths = detectNapCat({ userProvided: null, home: root });
+    assert.equal(paths.installDir, join(root, 'NapCat.4.10.0.Shell'));
+  });
+});
+
+test('父目录不存在或没有匹配目录时不抛错', () => {
+  withTempDir((root) => {
+    assert.doesNotThrow(() => discoverShellDirs([join(root, '不存在'), root]));
+    assert.deepEqual(discoverShellDirs([join(root, '不存在')]), []);
+  });
+});
+
+test('跨父目录时也取版本号最大的那个', () => {
+  withTempDir((root) => {
+    const stale = join(root, 'NapCat.4.8.113.Shell');
+    mkdirSync(join(stale, 'config'), { recursive: true });
+    writeFileSync(join(stale, 'napcat.bat'), '@echo off\n');
+
+    const fresh = join(root, 'Desktop', 'NapCat.4.10.0.Shell');
+    mkdirSync(join(fresh, 'config'), { recursive: true });
+    writeFileSync(join(fresh, 'napcat.bat'), '@echo off\n');
+
+    const paths = detectNapCat({ userProvided: null, home: root });
+    assert.equal(
+      paths.installDir,
+      fresh,
+      '旧的解压副本留在 home 下，不能因此压过 Desktop 里的新版本',
+    );
   });
 });

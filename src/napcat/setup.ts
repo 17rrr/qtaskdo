@@ -96,6 +96,67 @@ export function candidateInstallDirs(home: string = homedir()): string[] {
 }
 
 /**
+ * 常见父目录。NapCat 官方安装方式解压出来的目录名是带版本号的
+ * （`NapCat.4.8.113.Shell`），所以只能从父目录去扫，不能写死名字。
+ */
+export function candidateParentDirs(home: string = homedir()): string[] {
+  return [
+    home,
+    join(home, 'Desktop'),
+    join(home, 'Downloads'),
+    join(home, 'Documents'),
+    // Linux 一键脚本装到 ~/Napcat
+    join(home, 'Napcat'),
+    'C:\\',
+    '/opt',
+  ];
+}
+
+/**
+ * 在一批父目录下扫出形如 `NapCat.<版本>.Shell` 的子目录。
+ *
+ * 只扫一层、只扫固定父目录：全盘搜索会慢到不可接受，而安装位置基本就那几处。
+ * 扫不动（不存在 / 无权限）就当没找到 —— 检测路径永远不能抛错。
+ */
+export function discoverShellDirs(parentDirs: string[]): string[] {
+  const found: Array<{ dir: string; name: string }> = [];
+  for (const parent of parentDirs) {
+    let names: string[];
+    try {
+      names = readdirSync(parent);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (/^napcat.*\.shell$/i.test(name)) found.push({ dir: join(parent, name), name });
+    }
+  }
+  // 全局按版本排序，而不是「先按父目录、再按版本」：
+  // 用户常常把新版本解压到别处、旧版本还留在 home 下，
+  // 逐父目录排的话那份旧的会优先，面板于是去启停一个过时的版本。
+  found.sort((a, b) => compareShellDirNames(a.name, b.name));
+  return found.map((entry) => entry.dir);
+}
+
+/**
+ * 按目录名里的数字段逐段比较，大的排前面。
+ * 没有数字段时退化为字符串降序 —— 只是启发式，不是版本承诺。
+ */
+function compareShellDirNames(a: string, b: string): number {
+  const na = a.match(/\d+/g) ?? [];
+  const nb = b.match(/\d+/g) ?? [];
+  if (na.length > 0 && nb.length > 0) {
+    for (let i = 0; i < Math.max(na.length, nb.length); i += 1) {
+      const va = Number(na[i] ?? '0');
+      const vb = Number(nb[i] ?? '0');
+      if (va !== vb) return vb - va;
+    }
+  }
+  if (a === b) return 0;
+  return a < b ? 1 : -1;
+}
+
+/**
  * 判断一个目录像不像 NapCat 安装目录。
  * 判据是「存在 config 子目录」或「有 launcher/napcat 启动脚本」，
  * 不依赖固定文件名，降低版本差异带来的误判。
@@ -135,7 +196,11 @@ export function detectNapCat(options: {
     return { installDir: null, configDir: null };
   }
 
-  const candidates = [...(options.extraCandidates ?? []), ...candidateInstallDirs(home)];
+  const candidates = [
+    ...(options.extraCandidates ?? []),
+    ...discoverShellDirs(candidateParentDirs(home)),
+    ...candidateInstallDirs(home),
+  ];
   for (const dir of candidates) {
     if (looksLikeNapCat(dir)) {
       return { installDir: dir, configDir: locateConfigDir(dir) };
