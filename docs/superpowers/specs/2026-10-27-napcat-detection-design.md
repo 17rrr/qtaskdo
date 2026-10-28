@@ -138,3 +138,4 @@ webui: WebuiInfo | null;
 - **多版本并存取最新**：版本号解析若遇到非数字段（如 `NapCat.Shell`），退化为按字符串排序。这是启发式，不是承诺。
 - **`webui.json` 的 token 会失效**：官方文档说明扫码登录后 WebUI token 会刷新。面板只给链接，不缓存 token，所以用户点开时若 401，刷新面板即可拿到新值。
 - 本设计不改变第 4、5 条缺口，真机跑起来后仍可能需要改 `resolveLaunchCommand` 与 `inferLoginPhase`。
+- **Linux 装到 `~/Napcat` 时，启动脚本在更深的层级**：`resolveLaunchCommand` 与 `findQrcodeFile` 都只看 `<installDir>` 顶层，而 Linux 实际布局是 `<installDir>/opt/QQ/resources/app/app_launcher/napcat/`。后果是面板会把「启动 NapCat」显示出来、点了报「找不到启动脚本」。本设计刻意不动 `process.ts`（真实脚本路径需要真机确认，猜了就是又一次「看起来做了」），留到真机验证后处理：要么把该子目录当作启动目录传给进程模块，要么在 API 里暴露一个「有启动脚本吗」的标记让面板隐藏按钮。

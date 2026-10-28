@@ -846,3 +846,4 @@ Expected: `true true`
 | `inferLoginPhase` 的正则 | 真实日志文案未知，官方只给了 WebUI 那行 |
 | `qrcode.png` 的 cachePath | 取决于 NapCat 的 `cachePath` 配置，可能不在安装目录下 |
 | Docker / AppImage / macOS / Termux | 没有本地启动脚本，或不在同一台机器上 |
+| Linux 的启动脚本路径（`<installDir>/opt/QQ/.../napcat/napcat.sh`） | 真实脚本在不在那一层需要真机确认。已知后果：`~/Napcat` 被识别为安装目录后，面板会显示「启动 NapCat」但点了报错。见设计文档 §7 |
