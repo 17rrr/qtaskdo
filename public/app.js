@@ -587,6 +587,11 @@ const NAPCAT_STAGE_CLASS = {
 // 两个渲染函数各自只拿到一半信息：二维码兜底需要「阶段」+「登录阶段」同时成立
 let napcatView = null;
 let napcatProcess = null;
+// qrcode.png 可能只有 0 字节或写了一半（就是它刚被创建的那一刻），
+// hasQrcode 只查存在性与 mtime，拦不住。解码出来是空图，<img> 会渲染成破图框。
+// 记住「哪一张坏过」而不是一个布尔：同一张坏图不该每轮轮询弹一下，
+// 但换了一张新图就必须重新给它机会。
+let napcatQrcodeBrokenSrc = null;
 
 async function loadNapCat() {
   try {
@@ -691,21 +696,18 @@ function renderNapCatProcess(status) {
     els.napcatLog.textContent = status.logTail.join('\n');
   }
 
-  // 二维码只在「等待扫码」阶段显示
-  const showQrcode = status.loginPhase === 'waiting_qrcode' || status.loginPhase === 'qrcode_scanned';
+  // 进程没在跑时二维码没有意义：NapCat 一停，那张图就是上一轮的残影。
+  // 单看 loginPhase 不够 —— 停止后它可能仍停在 waiting_qrcode。
+  const showQrcode =
+    running && (status.loginPhase === 'waiting_qrcode' || status.loginPhase === 'qrcode_scanned');
   // 图没落盘时只藏图、不藏整块：cache/qrcode.png 的真实路径可能因版本而异，
   // 而且有 5 分钟新鲜度门槛。但「已扫描，请在手机上确认登录」这句提示与图在不在无关，
   // 藏掉整块会把用户唯一的确认提示一起吞掉。
   els.napcatQrcode.hidden = !showQrcode;
-  els.napcatQrcodeImg.hidden = !status.hasQrcode;
-  if (status.loginPhase === 'qrcode_scanned') {
-    els.napcatQrcodeTip.textContent = '已扫描，请在手机上确认登录';
-  } else if (status.hasQrcode) {
-    els.napcatQrcodeTip.textContent = '用手机 QQ 扫描上面的二维码';
-  } else {
-    els.napcatQrcodeTip.textContent =
-      '没找到登录二维码（面板只会去猜 cache/qrcode.png 的位置），请用上方「在 NapCat WebUI 里扫码登录」';
-  }
+  const brokenQrcode =
+    napcatQrcodeBrokenSrc !== null && napcatQrcodeBrokenSrc === els.napcatQrcodeImg.getAttribute('src');
+  els.napcatQrcodeImg.hidden = !status.hasQrcode || brokenQrcode;
+  els.napcatQrcodeTip.textContent = napcatQrcodeTipText(status, brokenQrcode);
 
   // 提示停止会一并关掉 QQ —— NapCat 会把 QQ 拉成独立进程，
   // 不说清楚的话用户会以为「停止」只是关了面板上的按钮。
@@ -725,8 +727,31 @@ function renderNapCatProcess(status) {
  * qrcode.png 时，它是唯一一定能扫码的地方。
  */
 function refreshNapcatWebuiLink() {
+  const url = napcatWebuiUrl();
+  const available = url !== null;
+
+  els.napcatWebui.hidden = !available;
+  if (url === null) return;
+
+  const fallback =
+    napcatProcess !== null &&
+    napcatProcess.loginPhase === 'waiting_qrcode' &&
+    napcatProcess.hasQrcode === false;
+
+  els.napcatWebui.href = url;
+  els.napcatWebui.textContent = fallback ? '在 NapCat WebUI 里扫码登录' : '打开 NapCat WebUI';
+  els.napcatWebui.className = fallback ? 'napcat-webui primary' : 'napcat-webui';
+}
+
+/**
+ * 能打开的那条 WebUI 地址；没有就 null。
+ *
+ * 单独抽出来是因为文案也得用同一个判断：如果链接因为缺 webui.json 而隐藏，
+ * 提示里就绝不能叫用户去点「上方」那条不存在的链接。
+ */
+function napcatWebuiUrl() {
   const webui = napcatView === null ? null : napcatView.webui;
-  const available =
+  const usable =
     napcatView !== null &&
     napcatView.stage !== 'not_installed' &&
     webui !== null &&
@@ -734,28 +759,34 @@ function refreshNapcatWebuiLink() {
     webui.enabled === true &&
     typeof webui.url === 'string' &&
     webui.url !== '';
+  return usable ? webui.url : null;
+}
 
-  els.napcatWebui.hidden = !available;
-  if (!available) return;
+/** 二维码区域的提示语。四种情况分开写，避免嵌套三元表达式难读。 */
+function napcatQrcodeTipText(status, broken) {
+  if (status.loginPhase === 'qrcode_scanned') return '已扫描，请在手机上确认登录';
 
-  const fallback =
-    napcatProcess !== null &&
-    napcatProcess.loginPhase === 'waiting_qrcode' &&
-    napcatProcess.hasQrcode === false;
-
-  els.napcatWebui.href = webui.url;
-  els.napcatWebui.textContent = fallback ? '在 NapCat WebUI 里扫码登录' : '打开 NapCat WebUI';
-  els.napcatWebui.className = fallback ? 'napcat-webui primary' : 'napcat-webui';
+  const linked = napcatWebuiUrl() !== null;
+  if (status.hasQrcode && !broken) return '用手机 QQ 扫描上面的二维码';
+  if (broken) {
+    return linked
+      ? '登录二维码读不出来，请用上方「在 NapCat WebUI 里扫码登录」'
+      : '登录二维码读不出来，请在 NapCat 的 WebUI 或控制台里扫码登录';
+  }
+  return linked
+    ? '没找到登录二维码（面板只会去猜 cache/qrcode.png 的位置），请用上方「在 NapCat WebUI 里扫码登录」'
+    : '没找到登录二维码，请在 NapCat 的 WebUI 或控制台里扫码登录';
 }
 
 async function loadNapCatQrcode() {
   try {
     const result = await api('/api/napcat/qrcode');
+    // 只负责 src。整块与 <img> 的显隐一律由 renderNapCatProcess 按阶段决定：
+    // 这里写 hidden 会在「停止」之后把已结束进程的二维码重新挂出来。
     els.napcatQrcodeImg.src = result.qrcode;
-    els.napcatQrcode.hidden = false;
   } catch {
-    // 还没生成二维码：保持隐藏
-    els.napcatQrcode.hidden = true;
+    // 还没生成二维码：清掉旧图，免得上一次的图留着误导人
+    els.napcatQrcodeImg.removeAttribute('src');
   }
 }
 
@@ -802,3 +833,19 @@ els.napcatRefresh.addEventListener('click', () => void loadNapCat());
 els.napcatConfigure.addEventListener('click', () => void configureNapCat());
 els.napcatStart.addEventListener('click', () => void controlNapCat('start'));
 els.napcatStop.addEventListener('click', () => void controlNapCat('stop'));
+
+// 空 base64 的 data URL 不会报错，只会渲染成一个破图框。
+els.napcatQrcodeImg.addEventListener('error', () => {
+  napcatQrcodeBrokenSrc = els.napcatQrcodeImg.getAttribute('src');
+  els.napcatQrcodeImg.hidden = true;
+  els.napcatQrcodeTip.textContent = napcatQrcodeTipText(
+    napcatProcess === null ? { loginPhase: 'unknown', hasQrcode: false } : napcatProcess,
+    true,
+  );
+  refreshNapcatWebuiLink();
+});
+
+// 换成一张能用的图了：把「坏过」的记录清掉，下一轮轮询就该正常显示。
+els.napcatQrcodeImg.addEventListener('load', () => {
+  napcatQrcodeBrokenSrc = null;
+});
