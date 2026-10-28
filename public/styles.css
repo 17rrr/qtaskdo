@@ -675,8 +675,18 @@ a.napcat-webui:hover {
   border-color: var(--accent-dim);
 }
 
+a.napcat-webui.primary {
+  color: var(--accent);
+  border-color: var(--accent-dim);
+  background: var(--accent-glow);
+}
+
 /* `hidden` 的 display:none 只来自 UA 样式表，压不住上面那条 display:inline-flex：
    不显式补一条，「未检测到 NapCat」时这条链接照样露出来，href 还是占位的 "#"。 */
+/* 同理：.napcat-qrcode img 设了 display:block，会盖掉 UA 的 [hidden]{display:none}。
+   不补这条，「还没拿到图」时 <img> 依旧占位显示一个破图框。 */
+.napcat-qrcode img[hidden] { display: none; }
+
 @media (max-width: 640px) {
   /* 底部有手指，30px 高的链接点不准；跟同区块的按钮对齐成 44px */
   a.napcat-webui { min-height: 44px; }

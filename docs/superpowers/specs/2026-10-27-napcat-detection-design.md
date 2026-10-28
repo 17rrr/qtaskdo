@@ -96,10 +96,10 @@ webui: WebuiInfo | null;
 
 面板拿到 `webui.url` 后：
 
-- `stage` **不是 `not_installed`** 时显示一个「打开 NapCat WebUI」链接（`target="_blank"`，`rel="noopener noreferrer"`）；`webui` 为 `null`、`enabled === false`、或 `url` 为空串时不显示。原文只列了 `not_configured` / `configured_offline`，实现时放宽到「除未安装以外」：`no_account` 恰恰最需要这个入口——还没登录过 NapCat 时，扫码正是在它的 WebUI 里做；`connected` 下多一条链接是噪音但无害。
+- `stage` 不是 `not_installed` 时显示一个链接（`target="_blank"`，`rel="noopener noreferrer"`）。它放在接入按钮下方、二维码区域上方的**固定位置**，不在两者之间跳来跳去；`webui` 为 `null`、`enabled === false`、或 `url` 为空串时不显示。原文只列了 `not_configured` / `configured_offline`，实现时放宽到「除未安装以外」：`no_account` 恰恰最需要这个入口——还没登录过 NapCat 时，扫码正是在它的 WebUI 里做；`connected` 下多一条链接是噪音但无害。等扫码却没拿到图时文案切成「在 NapCat WebUI 里扫码登录」并套用 `.primary` 高亮。
 
   **CSS 陷阱**：给这个 `<a>` 写 `display: inline-flex` 会压住 UA 样式表的 `[hidden] { display: none }`（作者样式优先），于是未安装时链接会带着占位 `#` 冒出来。必须显式补 `a.napcat-webui[hidden] { display: none; }`。这是浏览器实测发现的，静态审查看不出来。
-- 进程阶段是 `waiting_qrcode` 且 `hasQrcode === false` 时，二维码位置改显示同一按钮 + 一句说明（面板读的是 `<installDir>/cache/qrcode.png`，路径可能因 NapCat 版本而异）；
+- 二维码区域留在固定位置：`loginPhase` 为 `waiting_qrcode` / `qrcode_scanned` 时整块显示，但**只藏 `<img>`、不藏整块**。取图的时机与「已扫描，请在手机上确认登录」这句提示无关，把整块藏掉会连用户唯一的确认提示一起吞掉（且 `qrcode.png` 还有 5 分钟新鲜度门槛，图像随时可能“消失”）。没图时提示文案改成「没找到登录二维码（面板只会去猜 cache/qrcode.png 的位置），请用上方「在 NapCat WebUI 里扫码登录」」。
 - `webui === null` 或 `enabled === false` 时不显示，退回现有文案。
 
 ### 4.5 文案

@@ -693,11 +693,19 @@ function renderNapCatProcess(status) {
 
   // 二维码只在「等待扫码」阶段显示
   const showQrcode = status.loginPhase === 'waiting_qrcode' || status.loginPhase === 'qrcode_scanned';
-  // 有阶段但还没拿到图（cache/qrcode.png 的真实路径可能因 NapCat 版本而异）时，
-  // 不要显示一个空框 —— 交给下面那条 WebUI 兜底链接
-  els.napcatQrcode.hidden = !showQrcode || !status.hasQrcode;
-  els.napcatQrcodeTip.textContent =
-    status.loginPhase === 'qrcode_scanned' ? '已扫描，请在手机上确认登录' : '用手机 QQ 扫描上面的二维码';
+  // 图没落盘时只藏图、不藏整块：cache/qrcode.png 的真实路径可能因版本而异，
+  // 而且有 5 分钟新鲜度门槛。但「已扫描，请在手机上确认登录」这句提示与图在不在无关，
+  // 藏掉整块会把用户唯一的确认提示一起吞掉。
+  els.napcatQrcode.hidden = !showQrcode;
+  els.napcatQrcodeImg.hidden = !status.hasQrcode;
+  if (status.loginPhase === 'qrcode_scanned') {
+    els.napcatQrcodeTip.textContent = '已扫描，请在手机上确认登录';
+  } else if (status.hasQrcode) {
+    els.napcatQrcodeTip.textContent = '用手机 QQ 扫描上面的二维码';
+  } else {
+    els.napcatQrcodeTip.textContent =
+      '没找到登录二维码（面板只会去猜 cache/qrcode.png 的位置），请用上方「在 NapCat WebUI 里扫码登录」';
+  }
 
   // 提示停止会一并关掉 QQ —— NapCat 会把 QQ 拉成独立进程，
   // 不说清楚的话用户会以为「停止」只是关了面板上的按钮。
