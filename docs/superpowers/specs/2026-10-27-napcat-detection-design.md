@@ -99,7 +99,10 @@ webui: WebuiInfo | null;
 - `stage` 不是 `not_installed` 时显示一个链接（`target="_blank"`，`rel="noopener noreferrer"`）。它放在接入按钮下方、二维码区域上方的**固定位置**，不在两者之间跳来跳去；`webui` 为 `null`、`enabled === false`、或 `url` 为空串时不显示。原文只列了 `not_configured` / `configured_offline`，实现时放宽到「除未安装以外」：`no_account` 恰恰最需要这个入口——还没登录过 NapCat 时，扫码正是在它的 WebUI 里做；`connected` 下多一条链接是噪音但无害。等扫码却没拿到图时文案切成「在 NapCat WebUI 里扫码登录」并套用 `.primary` 高亮。
 
   **CSS 陷阱**：给这个 `<a>` 写 `display: inline-flex` 会压住 UA 样式表的 `[hidden] { display: none }`（作者样式优先），于是未安装时链接会带着占位 `#` 冒出来。必须显式补 `a.napcat-webui[hidden] { display: none; }`。这是浏览器实测发现的，静态审查看不出来。
-- 二维码区域留在固定位置：`loginPhase` 为 `waiting_qrcode` / `qrcode_scanned` 时整块显示，但**只藏 `<img>`、不藏整块**。取图的时机与「已扫描，请在手机上确认登录」这句提示无关，把整块藏掉会连用户唯一的确认提示一起吞掉（且 `qrcode.png` 还有 5 分钟新鲜度门槛，图像随时可能“消失”）。没图时提示文案改成「没找到登录二维码（面板只会去猜 cache/qrcode.png 的位置），请用上方「在 NapCat WebUI 里扫码登录」」。
+- 二维码区域留在固定位置：**进程处于 `running` / `starting` 且** `loginPhase` 为 `waiting_qrcode` / `qrcode_scanned` 时整块显示。单看 `loginPhase` 不够——NapCat 停止后它可能仍停在 `waiting_qrcode`，那张图就成了残影。
+- **只藏 `<img>`、不藏整块**：`loginPhase` 与图是否就位无关，而且 `qrcode.png` 有 5 分钟新鲜度门槛、图像随时可能“消失”；藏掉整块会连用户唯一的确认提示「已扫描，请在手机上确认登录」一起吞掉。
+- **坏图与没图要分开**：0 字节或写了一半的 `qrcode.png` 能通过存在性检查，解出来是空 base64，`<img>` 只渲染出一个破图框。靠 `<img>` 的 `error` / `load` 事件记下「哪一张 src 坏过」（记 src 而不是布尔：同一张坏图不该每轮轮询闪一下，换新图要立即重新给机会），坏图时藏图并把提示改成「读不出来」。
+- 没图时提示文案按「有没有可用的 WebUI 链接」二选一：有链接才说「请用上方…」，没有就给中性文案（NapCat 的 WebUI 或控制台）。链接的文案与高亮用同一个判断，「坏图」也算「没拿到图」。
 - `webui === null` 或 `enabled === false` 时不显示，退回现有文案。
 
 ### 4.5 文案
