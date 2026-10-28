@@ -109,8 +109,12 @@ async function api(path, options = {}, retried = false) {
   const text = await response.text();
   const data = text === '' ? null : JSON.parse(text);
   if (!response.ok) {
-    const reason = data !== null && typeof data === 'object' && 'error' in data ? data.error : 'unknown';
-    throw new Error(`请求失败（${response.status}）：${reason}`);
+    // 后端会在 message 里写人话（例如「无法解析配置，为避免覆盖你已有的配置，本次未做任何修改」）。
+    // 只用 error 的话用户看到的是 configure_failed / EPERM 这种裸标识，等于没说。
+    const obj = data !== null && typeof data === 'object' ? data : {};
+    const code = typeof obj.error === 'string' ? obj.error : 'unknown';
+    const message = typeof obj.message === 'string' && obj.message !== '' ? obj.message : null;
+    throw new Error(message === null ? `请求失败（${response.status}）：${code}` : message);
   }
   return data;
 }
@@ -616,12 +620,14 @@ async function configureNapCat() {
   els.napcatConfigure.textContent = '写入中…';
   try {
     const result = await api('/api/napcat/configure', { method: 'POST', body: JSON.stringify({}) });
-    const changed = result.results.filter((r) => r.changed).length;
     const failed = result.results.filter((r) => r.error !== null);
     if (failed.length > 0) {
-      setStatus(`部分账号写入失败：${failed.map((r) => r.qq).join(', ')}`, true);
+      // 部分账号失败：把原因也说出来，别只报是哪几个号
+      const detail = failed.map((r) => `${r.qq}（${r.error}）`).join('、');
+      setStatus(`部分账号写入失败：${detail}`, true);
     } else {
-      setStatus(changed > 0 ? `配置已写入（${String(changed)} 个账号）` : '配置已是最新，无需改动');
+      // 后端已经算好了提示（含「需要重启 NapCat」这句）
+      setStatus(result.message);
     }
     renderNapCat(result.status);
   } catch (error) {
@@ -679,6 +685,14 @@ function renderNapCatProcess(status) {
   els.napcatQrcode.hidden = !showQrcode;
   els.napcatQrcodeTip.textContent =
     status.loginPhase === 'qrcode_scanned' ? '已扫描，请在手机上确认登录' : '用手机 QQ 扫描上面的二维码';
+
+  // 提示停止会一并关掉 QQ —— NapCat 会把 QQ 拉成独立进程，
+  // 不说清楚的话用户会以为「停止」只是关了面板上的按钮。
+  if (running && status.spawnedAuxCount > 0) {
+    els.napcatStop.title = `停止会一并关闭 NapCat 拉起的 ${String(status.spawnedAuxCount)} 个进程（含 QQ）`;
+  } else {
+    els.napcatStop.title = '';
+  }
 }
 
 async function loadNapCatQrcode() {
@@ -704,6 +718,25 @@ async function controlNapCat(action) {
     });
     renderNapCatProcess(status);
     setStatus(action === 'start' ? 'NapCat 已启动' : 'NapCat 已停止');
+
+    // 启动后要再拉几次状态。
+    //
+    // 原因：start() 返回时 launcher 可能还在起（state=starting），
+    // 而它拉起的 QQ 也要过一会儿才被追踪到。真实 NapCat 的 launcher
+    // 是「拉起 QQ 后自己退出」，那一刻 state 会短暂变成 exited，
+    // 若只渲染一次，面板就会把「停止」按钮藏起来。
+    // 后续的轮询是 15 秒，等它太慢，所以这里自己补几次。
+    if (action === 'start') {
+      for (const delay of [800, 1500, 2500]) {
+        await new Promise((r) => setTimeout(r, delay));
+        try {
+          const fresh = await api('/api/napcat/process');
+          renderNapCatProcess(fresh);
+        } catch {
+          // 补拉失败不重要，轮询还会再来
+        }
+      }
+    }
   } catch (error) {
     setStatus(error.message, true);
   } finally {

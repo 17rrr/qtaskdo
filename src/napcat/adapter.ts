@@ -29,15 +29,27 @@ export function createNapCatSetup(options: CreateNapCatSetupOptions): NapCatSetu
   // 进程对象延迟创建：只有真正要启动时才需要 installDir
   let process: NapCatProcess | null = null;
 
+  /**
+   * 拿到进程对象。
+   *
+   * 注意：**只要创建过就一直保留**，不因为「现在检测不到安装目录」就丢弃。
+   *
+   * 早期实现在 installDir 消失时返回 null，于是：
+   * - processStatus() 返回硬编码的假「已停止」，而真实进程还在跑；
+   * - controlProcess('stop') 抛「找不到安装目录」，用户再也停不掉它。
+   * 触发面虽窄（需要运行中移动/重命名 NapCat 目录），但一旦发生就是
+   * **不可回收的进程**。所以这里必须优先保住「能停掉它」的能力。
+   */
   function ensureProcess(): NapCatProcess | null {
+    if (process !== null) return process;
+
     const paths = currentPaths();
     if (paths.installDir === null) return null;
-    if (process === null) {
-      process = createNapCatProcess({
-        installDir: paths.installDir,
-        quickLoginQq: options.quickLoginQq ?? null,
-      });
-    }
+
+    process = createNapCatProcess({
+      installDir: paths.installDir,
+      quickLoginQq: options.quickLoginQq ?? null,
+    });
     return process;
   }
 
@@ -50,6 +62,9 @@ export function createNapCatSetup(options: CreateNapCatSetupOptions): NapCatSetu
         accounts,
         connected: options.isConnected(),
         targetUrl: options.targetUrl,
+        // 传 token 才能判定「已配置」是否为真：
+        // 用户自己的客户端可能指向同一地址但 token 不同，那样连不上我们。
+        expectedToken: options.token,
       });
 
       return {
@@ -108,6 +123,7 @@ export function createNapCatSetup(options: CreateNapCatSetupOptions): NapCatSetu
           loginPhase: 'unknown',
           logTail: [],
           hasQrcode: false,
+          spawnedAuxCount: 0,
         };
       }
       return proc.status();

@@ -1,4 +1,12 @@
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
+import {
+  existsSync,
+  readFileSync,
+  writeFileSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -155,11 +163,22 @@ export function listAccounts(configDir: string | null): NapCatAccount[] {
   return accounts;
 }
 
-/** 读取 onebot11 配置。解析失败返回 null（HTTP 5xx 或 400 由调用方决定）。 */
+/**
+ * 读取 onebot11 配置。解析失败返回 null。
+ *
+ * NapCat 的配置是 **json5**：官方模板自带注释，用户也常手工加注释。
+ * 所以这里不能只用 JSON.parse —— 它遇到行注释或块注释就抛错。
+ *
+ * 处理办法：先尝试严格 JSON；失败则剥掉注释再试一次（保守处理：
+ * 只删注释，不动字符串字面量里的内容）。两者都失败才返回 null。
+ *
+ * 另：剥掉 UTF-8 BOM。记事本、PowerShell 的 `Out-File`、部分编辑器都会写 BOM，
+ * 而 `JSON.parse` 遇到 BOM 直接抛错 —— 早期实现因此把用户的配置当成空文件覆盖了。
+ */
 export function readOneBotConfig(path: string): OneBotConfig | null {
   try {
     const text = readFileSync(path, 'utf8');
-    const parsed: unknown = JSON.parse(text);
+    const parsed = parseConfigText(text);
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
     return parsed as OneBotConfig;
   } catch {
@@ -167,20 +186,303 @@ export function readOneBotConfig(path: string): OneBotConfig | null {
   }
 }
 
+/**
+ * 解析配置文本：严格 JSON 优先，失败则去掉注释再试。
+ *
+ * 去注释时必须保护字符串字面量 —— 用户的 url 或备注里可能含 `//`
+ * （例如 `https://...`），粗暴的正则会把它们截断。
+ */
+export function parseConfigText(text: string): unknown {
+  const withoutBom = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+
+  try {
+    return JSON.parse(withoutBom);
+  } catch {
+    // 继续尝试宽松解析
+  }
+
+  // NapCat 的配置其实是 JSON5：注释、单引号字符串、尾随逗号、无引号键都合法。
+  // 只剥注释是不够的 —— 实测这几种写法会让解析失败，而解析失败会触发
+  // 「拒绝写入」的保护，于是这类用户永远没法用面板写配置（可用性缺口，不是数据损坏）。
+  // 所以这里做一套宽容解析：剥注释 → 归一双引号与键名 → 删尾逗号。
+  const relaxed = stripTrailingCommas(normalizeJson5(withoutBom));
+  if (relaxed === withoutBom) {
+    // 完全没改动，说明不是 JSON5 写法；原样再试一次（让原始错误抛出）
+    return JSON.parse(withoutBom);
+  }
+  try {
+    return JSON.parse(relaxed);
+  } catch (error) {
+    // 归一之后仍解析不了：把原始文本的错误抛出去，信息更贴近用户看到的文件
+    void error;
+    return JSON.parse(withoutBom);
+  }
+}
+
+/**
+ * 把 JSON5 的写法归一成严格 JSON 能接受的文本。
+ *
+ * 处理三件事（都在字符串外才动手）：
+ * - 剥注释；
+ * - 单引号字符串 → 双引号（内部的 `"` 转义、内部的 `\'` 还原）；
+ * - 无引号的对象键 → 加双引号。
+ *
+ * 尾随逗号在最后统一删（stripTrailingCommas）。
+ */
+export function normalizeJson5(text: string): string {
+  const stripped = stripJsonComments(text);
+  let out = '';
+  let i = 0;
+  let changed = stripped !== text;
+
+  while (i < stripped.length) {
+    const ch = stripped[i] ?? '';
+
+    // 单引号字符串 → 双引号字符串
+    if (ch === "'") {
+      changed = true;
+      i += 1;
+      let buf = '';
+      while (i < stripped.length) {
+        const c = stripped[i] ?? '';
+        if (c === '\\') {
+          const esc = stripped[i + 1] ?? '';
+          // \' 在 JSON5 里表示单引号，转成 JSON 的双引号字符串里要写 '
+          if (esc === "'") {
+            buf += "'";
+          } else if (esc === '"') {
+            buf += '\\"';
+          } else {
+            buf += c + esc;
+          }
+          i += 2;
+          continue;
+        }
+        if (c === "'") {
+          i += 1;
+          break;
+        }
+        // 双引号在双引号字符串里要转义
+        if (c === '"') {
+          buf += '\\"';
+          i += 1;
+          continue;
+        }
+        buf += c;
+        i += 1;
+      }
+      out += `"${buf}"`;
+      continue;
+    }
+
+    // 双引号字符串原样搬运
+    if (ch === '"') {
+      out += ch;
+      i += 1;
+      while (i < stripped.length) {
+        const c = stripped[i] ?? '';
+        out += c;
+        i += 1;
+        if (c === '\\') {
+          out += stripped[i] ?? '';
+          i += 1;
+          continue;
+        }
+        if (c === '"') break;
+      }
+      continue;
+    }
+
+    // 无引号键：出现在 { 或 , 之后、非引号的标识符
+    if (ch === '{' || ch === ',') {
+      out += ch;
+      i += 1;
+      // 跳过空白
+      let ws = '';
+      while (i < stripped.length && /\s/.test(stripped[i] ?? '')) {
+        ws += stripped[i];
+        i += 1;
+      }
+      const identMatch = /^([A-Za-z_$][\w$]*)\s*:/.exec(stripped.slice(i));
+      if (identMatch !== null && identMatch[1] !== undefined) {
+        changed = true;
+        out += `${ws}"${identMatch[1]}":`;
+        i += identMatch[0].length;
+        continue;
+      }
+      out += ws;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return changed ? out : text;
+}
+
+/** 删掉对象/数组里多余的尾逗号（`[1,2,]` → `[1,2]`），字符串内不动。 */
+export function stripTrailingCommas(text: string): string {
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i] ?? '';
+    if (inString) {
+      out += ch;
+      if (ch === '\\') {
+        out += text[i + 1] ?? '';
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      // 往后看：若下一个非空白字符是 } 或 ]，就丢掉这个逗号
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j] ?? '')) j += 1;
+      const nextCh = text[j] ?? '';
+      if (nextCh === '}' || nextCh === ']') continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * 去掉 JSON5 风格的注释，同时保护字符串字面量。
+ *
+ * 逐字符扫描，记录是否在字符串内，只在字符串外处理行注释与块注释。
+ *
+ * 字符串要同时认 `"` 和 `'`：JSON5 允许单引号字符串，而单引号串里常出现
+ * `https://...` 这种双斜杠 —— 不认单引号就会把 `//` 当注释，把串截断。
+ * 实测过：`{ 'musicSignUrl': 'https://a//b' }` 会被截成 `'https:`。
+ */
+export function stripJsonComments(text: string): string {
+  let out = '';
+  /** 当前所处字符串的引号；null 表示不在字符串里 */
+  let quote: '"' | "'" | null = null;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i] ?? '';
+    const next = text[i + 1] ?? '';
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false;
+        out += ch;
+      }
+      continue;
+    }
+
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      } else if (ch === '\n') {
+        // 保留换行，避免行号信息丢失
+        out += ch;
+      }
+      continue;
+    }
+
+    if (quote !== null) {
+      out += ch;
+      if (ch === '\\') {
+        // 转义字符，连同下一个一起原样输出
+        const escaped = text[i + 1];
+        if (escaped !== undefined) {
+          out += escaped;
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+  }
+
+  return out;
+}
+
 /** 本程序写入的 WS 客户端名字，用它来识别「这条是我们配的」。 */
 export const OUR_CLIENT_NAME = 'qtaskdo';
 
 /**
- * 判断配置里是否已有指向本程序的客户端。
- * 按 name 与 url 双重判断：用户可能手工改过名字，但 url 指过来就算已配置。
+ * 判断配置里是否已有**指向本程序当前地址**的客户端。
+ *
+ * 只按 name 判定是不够的：name 是固定的 'qtaskdo'，但 url 里带着端口。
+ * `ONEBOT_WS_PORT=0` 时端口由系统随机分配，**每次重启都会变**，
+ * 于是配置里的 url 早就失效了。若只看 name 就报「已配置」，
+ * 面板会一直显示「请确认 NapCat 正在运行」—— 把「端口写错了」
+ * 误导成「你没开 NapCat」，用户根本不会有理由去点「写入配置」。
+ *
+ * 判定标准（必须同时满足）：
+ * - 指向当前地址 targetUrl；
+ * - token 与本程序一致（用户自己的客户端可能指向同一地址但 token 不同，
+ *   那种情况 NapCat 连不上我们，若判定成「已配置」面板就会隐藏「写入配置」，
+ *   用户被卡在「已配置但连不上」的死路上，且没有任何按钮可点）。
+ *
+ * 只按 url 判定是不够的：用户的某个自定义客户端恰好指向同一地址、
+ * 但 token 是别人的，就会出现上面那条死路。
  */
-export function findOurClient(config: OneBotConfig, targetUrl: string): NapCatClientEntry | null {
+export function findOurClient(
+  config: OneBotConfig,
+  targetUrl: string,
+  expectedToken: string | null = null,
+): NapCatClientEntry | null {
   const clients = config.network?.websocketClients;
   if (!Array.isArray(clients)) return null;
   for (const entry of clients) {
     if (typeof entry !== 'object' || entry === null) continue;
-    if (entry.name === OUR_CLIENT_NAME) return entry;
-    if (entry.url === targetUrl) return entry;
+    if (entry.url !== targetUrl) continue;
+    // token 必须一致。历史配置里可能没有 token 字段，按空串处理。
+    if ((entry.token ?? '') === (expectedToken ?? '')) return entry;
+  }
+  return null;
+}
+
+/**
+ * 配置里是否存在名为 qtaskdo 的客户端，但**指向的地址已经变了**。
+ *
+ * 用于给用户一个明确的提示：「你配过一个，但它指向旧端口」。
+ */
+export function findStaleOurClient(
+  config: OneBotConfig,
+  targetUrl: string,
+): NapCatClientEntry | null {
+  const clients = config.network?.websocketClients;
+  if (!Array.isArray(clients)) return null;
+  for (const entry of clients) {
+    if (typeof entry !== 'object' || entry === null) continue;
+    if (entry.name === OUR_CLIENT_NAME && entry.url !== targetUrl) return entry;
   }
   return null;
 }
@@ -201,13 +503,31 @@ export interface WriteResult {
  * - 写前备份为 `.bak`，用户可随时手工回滚。
  * - 已存在且内容一致时不动文件，避免无谓改写。
  * - 不写注释：NapCat 文档提示低版本会因注释解析失败（v4.4.7 以下）。
+ * - **解析失败时拒绝写入**（见下方说明），绝不把用户配置当成空文件覆盖。
  */
 export function ensureOurClient(
   configPath: string,
   options: { targetUrl: string; token: string },
 ): WriteResult {
-  const existing = readOneBotConfig(configPath) ?? {};
-  const config: OneBotConfig = existing;
+  const exists = existsSync(configPath);
+  const existing = exists ? readOneBotConfig(configPath) : {};
+
+  // 关键防线：文件存在但读不懂时，**不能**当成空配置继续写。
+  //
+  // 早期实现走 `?? {}` 分支，实测后果是把用户已有的 httpServers 与
+  // musicSignUrl **整个抹掉**，只留下我们写的客户端——虽然留了 .bak，
+  // 但用户不会知道要去那里恢复。
+  //
+  // 现在：能读懂（含 json5 注释）就保留原样改；实在读不懂就报错，
+  // 宁可让用户手工配，也不能毁掉他的配置。
+  if (exists && existing === null) {
+    throw new Error(
+      `无法解析 ${configPath}。为避免覆盖你已有的配置，本次未做任何修改。` +
+        '请在 NapCat WebUI 里手工新建 WebSocket 客户端，或先修正该文件的 JSON 格式。',
+    );
+  }
+
+  const config: OneBotConfig = existing ?? {};
 
   const network = config.network ?? {};
   const clients = Array.isArray(network.websocketClients) ? network.websocketClients : [];
@@ -253,12 +573,35 @@ export function ensureOurClient(
   mkdirSync(join(configPath, '..'), { recursive: true });
   const backupPath = `${configPath}.bak`;
   if (existsSync(configPath)) {
-    writeFileSync(backupPath, readFileSync(configPath));
+    // 备份只写一次：如果 .bak 已经是「用户原始版本」，就别用我们改过的版本盖掉它。
+    //
+    // 早期实现每次写入都覆盖 .bak，于是第二次写入时备份里已经是「被我们改过」的
+    // 文件 —— 若第一次写入就破坏了数据，用户按提示从 .bak 恢复会拿到一份坏的。
+    if (!existsSync(backupPath)) {
+      writeFileSync(backupPath, readFileSync(configPath));
+    }
   }
-  // 2 空格缩进 + 换行结尾，和 NapCat 自己的写法保持一致
-  writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
 
-  return { changed: true, configPath, backupPath };
+  // 原子写：先写临时文件再 rename。
+  // 直接 writeFileSync 若在写到一半时进程被杀，文件会截断成半个 JSON；
+  // 下次启动读它得到 null，若那时又走了「当成空配置」的老路，就是一次数据丢失。
+  // rename 在同一文件系统内是原子的。
+  const content = `${JSON.stringify(config, null, 2)}\n`;
+  const tempPath = `${configPath}.tmp-${String(process.pid)}`;
+  try {
+    writeFileSync(tempPath, content);
+    renameSync(tempPath, configPath);
+  } catch (error) {
+    // 清理临时文件，别留垃圾
+    try {
+      if (existsSync(tempPath)) rmSync(tempPath, { force: true });
+    } catch {
+      // 忽略
+    }
+    throw error;
+  }
+
+  return { changed: true, configPath, backupPath: existsSync(backupPath) ? backupPath : null };
 }
 
 /** 判定当前处于哪个阶段，并给出对应的下一步。 */
@@ -269,8 +612,14 @@ export function describeStage(options: {
   connected: boolean;
   /** 目标 URL，例如 ws://127.0.0.1:16700 */
   targetUrl: string;
+  /**
+   * 本程序要求的 token。传了才能判定「已配置」是否为真：
+   * 用户自己的客户端可能指向同一地址但 token 不同，那样 NapCat 连不上我们。
+   */
+  expectedToken?: string | null;
 }): DetectionResult {
   const { paths, accounts, connected, targetUrl } = options;
+  const expectedToken = options.expectedToken ?? null;
 
   if (paths.installDir === null) {
     return {
@@ -299,11 +648,18 @@ export function describeStage(options: {
 
   // 至少有一个账号的配置里已经指向本程序
   let configured = false;
+  // 但存在「配过、却指向旧地址」的客户端 —— 端口变了就会这样
+  let stale: { qq: string; url: string } | null = null;
   for (const account of accounts) {
     const config = readOneBotConfig(account.configPath);
-    if (config !== null && findOurClient(config, targetUrl) !== null) {
+    if (config === null) continue;
+    if (findOurClient(config, targetUrl, expectedToken) !== null) {
       configured = true;
       break;
+    }
+    const old = findStaleOurClient(config, targetUrl);
+    if (old !== null && stale === null) {
+      stale = { qq: account.qq, url: old.url ?? '(未知)' };
     }
   }
 
@@ -314,9 +670,13 @@ export function describeStage(options: {
       configDir: paths.configDir,
       accounts,
       hint:
-        'NapCat 已登录，但还没把消息转发给本程序。点下面「写入配置」自动完成，' +
-        '或手工在 NapCat WebUI 的「网络配置」里新建一个 WebSocket 客户端，' +
-        `URL 填 ${targetUrl}，Token 填与本程序一致。`,
+        stale === null
+          ? 'NapCat 已登录，但还没把消息转发给本程序。点下面「写入配置」自动完成，' +
+            '或手工在 NapCat WebUI 的「网络配置」里新建一个 WebSocket 客户端，' +
+            `URL 填 ${targetUrl}，Token 填与本程序一致。`
+          : `NapCat 里已有一条 qtaskdo 客户端，但它指向的是旧地址 ${stale.url}，` +
+            `而本程序现在监听 ${targetUrl}（端口每次重启可能变化）。` +
+            '点下面「写入配置」更新地址即可。',
     };
   }
 

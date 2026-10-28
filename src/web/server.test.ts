@@ -58,6 +58,7 @@ async function start(options: { password?: string | null; staticDir?: string } =
           loginPhase: 'unknown',
           logTail: [],
           hasQrcode: false,
+          spawnedAuxCount: 0,
         }),
         controlProcess: () =>
           Promise.resolve({
@@ -68,6 +69,7 @@ async function start(options: { password?: string | null; staticDir?: string } =
             loginPhase: 'unknown',
             logTail: [],
             hasQrcode: false,
+            spawnedAuxCount: 0,
           }),
         qrcode: () => null,
       },

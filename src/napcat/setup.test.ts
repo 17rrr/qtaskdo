@@ -9,6 +9,7 @@ import {
   detectNapCat,
   ensureOurClient,
   findOurClient,
+  parseConfigText,
   listAccounts,
   locateConfigDir,
   readOneBotConfig,
@@ -120,7 +121,7 @@ test('写入配置会加上指向本程序的 WS 客户端', () => {
 
     const written = readOneBotConfig(configPath);
     assert.ok(written);
-    const client = findOurClient(written, TARGET);
+    const client = findOurClient(written, TARGET, TOKEN);
     assert.ok(client, '应能找回来我们写的客户端');
     assert.equal(client.name, OUR_CLIENT_NAME);
     assert.equal(client.url, TARGET);
@@ -222,19 +223,96 @@ test('用户手工改过客户端名字，按 url 仍能识别为已配置', () 
   });
 });
 
-test('配置是非法 JSON 时不会崩溃，也不会毁掉原文件', () => {
+test('配置是非法 JSON 时拒绝写入，不毁掉原文件', () => {
   withTempDir((root) => {
     const { configDir } = fakeInstall(root);
     const configPath = join(configDir, 'onebot11_123456.json');
-    writeFileSync(configPath, '{ this is not json');
+    const original = '{ this is not json';
+    writeFileSync(configPath, original);
 
     assert.equal(readOneBotConfig(configPath), null, '解析失败应返回 null');
 
-    // 写入会把它当成空配置重写，但原内容已备份
+    // 关键：读不懂就**不能**写。
+    // 早期实现把它当成空配置重写，实测把用户的 httpServers / musicSignUrl
+    // 整个抹掉，只留下我们写的客户端 —— 那是静默的数据丢失。
+    assert.throws(
+      () => ensureOurClient(configPath, { targetUrl: TARGET, token: TOKEN }),
+      /无法解析/,
+      '解析失败时应当报错而不是覆盖',
+    );
+    assert.equal(readFileSync(configPath, 'utf8'), original, '原文件必须一字未改');
+  });
+});
+
+test('配置带 json5 注释时仍能安全写入，并保留用户原有字段', () => {
+  withTempDir((root) => {
+    const { configDir } = fakeInstall(root);
+    const configPath = join(configDir, 'onebot11_123456.json');
+    // NapCat 官方配置模板就带注释，用户的配置常常如此
+    writeFileSync(
+      configPath,
+      [
+        '{',
+        '  // 我的 HTTP 服务',
+        '  "network": {',
+        '    "httpServers": [{ "name": "myHttp", "port": 3000 }],',
+        '    "websocketClients": []',
+        '  },',
+        '  "musicSignUrl": "https://example.com/music"',
+        '}',
+      ].join('\n'),
+    );
+
+    assert.notEqual(readOneBotConfig(configPath), null, '带注释的配置应该能读懂');
+
     const result = ensureOurClient(configPath, { targetUrl: TARGET, token: TOKEN });
     assert.equal(result.changed, true);
-    assert.ok(result.backupPath && existsSync(result.backupPath));
-    assert.equal(readFileSync(result.backupPath, 'utf8'), '{ this is not json');
+
+    const after = readOneBotConfig(configPath);
+    assert.notEqual(after, null);
+    // 用户的字段必须还在
+    assert.equal(after?.musicSignUrl, 'https://example.com/music');
+    const httpServers = after?.network?.httpServers as { name?: string }[] | undefined;
+    assert.equal(httpServers?.[0]?.name, 'myHttp');
+    // 我们的客户端也写进去了
+    assert.equal(after?.network?.websocketClients?.length, 1);
+  });
+});
+
+test('配置带 UTF-8 BOM 时也能安全写入', () => {
+  withTempDir((root) => {
+    const { configDir } = fakeInstall(root);
+    const configPath = join(configDir, 'onebot11_123456.json');
+    // 记事本、PowerShell 的 Out-File 都会写 BOM
+    writeFileSync(configPath, '\uFEFF{ "musicSignUrl": "keep-me", "network": {} }');
+
+    assert.notEqual(readOneBotConfig(configPath), null, 'BOM 不应导致解析失败');
+    const result = ensureOurClient(configPath, { targetUrl: TARGET, token: TOKEN });
+    assert.equal(result.changed, true);
+    assert.equal(readOneBotConfig(configPath)?.musicSignUrl, 'keep-me');
+  });
+});
+
+test('备份只写一次，不被后续写入覆盖', () => {
+  withTempDir((root) => {
+    const { configDir } = fakeInstall(root);
+    const configPath = join(configDir, 'onebot11_123456.json');
+    const original = '{ "musicSignUrl": "original" }';
+    writeFileSync(configPath, original);
+
+    const first = ensureOurClient(configPath, { targetUrl: TARGET, token: TOKEN });
+    assert.equal(first.changed, true);
+    assert.ok(first.backupPath);
+    assert.equal(readFileSync(first.backupPath, 'utf8'), original, '备份应是用户原始内容');
+
+    // 第二次写入：改 token，触发再次写文件
+    const second = ensureOurClient(configPath, { targetUrl: TARGET, token: 'other-token' });
+    assert.equal(second.changed, true);
+    assert.equal(
+      readFileSync(first.backupPath, 'utf8'),
+      original,
+      '备份不应被「我们改过的版本」覆盖 —— 否则用户按提示恢复会拿到坏副本',
+    );
   });
 });
 
@@ -246,6 +324,7 @@ test('未安装时提示去下载，并说明不装也能用', () => {
     accounts: [],
     connected: false,
     targetUrl: TARGET,
+    expectedToken: TOKEN,
   });
   assert.equal(result.stage, 'not_installed');
   assert.match(result.hint, /NapCat/);
@@ -258,6 +337,7 @@ test('已安装但没账号时提示先登录', () => {
     accounts: [],
     connected: false,
     targetUrl: TARGET,
+    expectedToken: TOKEN,
   });
   assert.equal(result.stage, 'no_account');
   assert.match(result.hint, /登录/);
@@ -274,6 +354,7 @@ test('有账号但未配置时提示写入配置', () => {
       accounts: [{ qq: '123456', configPath }],
       connected: false,
       targetUrl: TARGET,
+      expectedToken: TOKEN,
     });
     assert.equal(result.stage, 'not_configured');
     assert.match(result.hint, new RegExp(TARGET.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -291,6 +372,7 @@ test('已配置但未连接时提示检查 NapCat 是否在运行', () => {
       accounts: [{ qq: '123456', configPath }],
       connected: false,
       targetUrl: TARGET,
+      expectedToken: TOKEN,
     });
     assert.equal(result.stage, 'configured_offline');
     assert.match(result.hint, /运行|启用/);
@@ -308,6 +390,7 @@ test('配置齐全且已连接时为 connected', () => {
       accounts: [{ qq: '123456', configPath }],
       connected: true,
       targetUrl: TARGET,
+      expectedToken: TOKEN,
     });
     assert.equal(result.stage, 'connected');
   });
@@ -329,7 +412,96 @@ test('多账号时任一账号配好即视为已配置', () => {
       ],
       connected: false,
       targetUrl: TARGET,
+      expectedToken: TOKEN,
     });
     assert.equal(result.stage, 'configured_offline');
   });
+});
+
+test('用户自己的客户端指向同一地址但 token 不同，不算已配置', () => {
+  withTempDir((root) => {
+    const { configDir } = fakeInstall(root);
+    const configPath = join(configDir, 'onebot11_123456.json');
+    // 用户手工建了一个客户端，url 恰好跟我们要用的一样，但 token 是别人的
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        network: {
+          websocketClients: [
+            { name: 'my-own-tool', enable: true, url: TARGET, token: 'someone-elses-token' },
+          ],
+        },
+      }),
+    );
+
+    const paths = { installDir: root, configDir };
+    const result = describeStage({
+      paths,
+      accounts: [{ qq: '123456', configPath }],
+      connected: false,
+      targetUrl: TARGET,
+      expectedToken: TOKEN,
+    });
+
+    // 若判成已配置，面板会隐藏「写入配置」按钮，
+    // 但 NapCat 用错 token 连不上我们 —— 用户被卡在死路上，没有任何按钮可点。
+    assert.equal(result.stage, 'not_configured', 'token 不对就不算已配置，必须让用户能点「写入配置」');
+  });
+});
+
+test('token 正确才算已配置', () => {
+  withTempDir((root) => {
+    const { configDir } = fakeInstall(root);
+    const configPath = join(configDir, 'onebot11_123456.json');
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        network: {
+          websocketClients: [{ name: 'whatever', enable: true, url: TARGET, token: TOKEN }],
+        },
+      }),
+    );
+
+    const result = describeStage({
+      paths: { installDir: root, configDir },
+      accounts: [{ qq: '123456', configPath }],
+      connected: false,
+      targetUrl: TARGET,
+      expectedToken: TOKEN,
+    });
+    assert.equal(result.stage, 'configured_offline');
+  });
+});
+
+// ── JSON5 兼容（NapCat 的配置实际是 JSON5）─────────────────
+//
+// NapCat 官方配置模板自带注释，用户也常用单引号、尾逗号、无引号键。
+// 解析失败会触发「拒绝写入」保护 —— 数据安全，但这类用户永远无法用面板写配置。
+// 所以这些写法都要能读。
+
+test('能解析 JSON5 的各种写法', () => {
+  const cases: Array<[string, string, unknown]> = [
+    ['行注释', '{\n  // 注释\n  "a": 1\n}', { a: 1 }],
+    ['块注释', '{ /* 注释 */ "a": 1 }', { a: 1 }],
+    ['单引号字符串', "{ 'musicSignUrl': 'https://a//b' }", { musicSignUrl: 'https://a//b' }],
+    ['尾随逗号', '{ "a": 1, "b": [1,2,], }', { a: 1, b: [1, 2] }],
+    ['无引号键', '{ network: { websocketClients: [] } }', { network: { websocketClients: [] } }],
+    ['单引号内转义', "{ 'a': 'it\\'s fine' }", { a: "it's fine" }],
+    ['双引号转义', '{"a": "he said \\"hi\\" // not comment"}', { a: 'he said "hi" // not comment' }],
+  ];
+
+  for (const [name, input, expected] of cases) {
+    assert.deepEqual(parseConfigText(input), expected, `${name} 应能解析`);
+  }
+});
+
+test('单引号字符串里的 // 不被当成注释', () => {
+  // 这是个真 bug：stripJsonComments 原来只认双引号，
+  // 于是 { 'url': 'https://x' } 会被截成 { 'url': 'https:
+  const parsed = parseConfigText("{ 'u': 'https://a//b' }") as { u?: string };
+  assert.equal(parsed.u, 'https://a//b');
+});
+
+test('真正的坏配置仍然解析失败（不掩盖错误）', () => {
+  assert.throws(() => parseConfigText('{ this is not json'), '坏配置不该被静默接受');
 });

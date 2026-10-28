@@ -38,6 +38,7 @@ function stubSetup(overrides: Partial<NapCatSetup> = {}): NapCatSetup {
       loginPhase: 'unknown',
       logTail: [],
       hasQrcode: false,
+      spawnedAuxCount: 0,
     }),
     controlProcess: () =>
       Promise.resolve({
@@ -48,6 +49,7 @@ function stubSetup(overrides: Partial<NapCatSetup> = {}): NapCatSetup {
         loginPhase: 'unknown',
         logTail: [],
         hasQrcode: false,
+        spawnedAuxCount: 0,
       }),
     qrcode: () => null,
     ...overrides,
@@ -692,5 +694,124 @@ test('配置抛异常时返回 500 而不是让进程崩掉', () => {
 test('写入接口不接受 GET', () => {
   const d = deps();
   assert.equal(call(req('GET', '/api/napcat/configure'), d).status, 405);
+  d.store.close();
+});
+
+test('写入配置后若 NapCat 正在运行，提示需要重启才生效', () => {
+  const setup = stubSetup({
+    status: () => ({
+      stage: 'not_configured',
+      installDir: '/napcat',
+      configDir: '/napcat/config',
+      accounts: [{ qq: '111', configPath: '/c/onebot11_111.json' }],
+      hint: 'ok',
+      targetUrl: 'ws://127.0.0.1:16700',
+    }),
+    configure: () => [
+      { qq: '111', configPath: '/c/onebot11_111.json', changed: true, backupPath: '/c/x.bak', error: null },
+    ],
+    processStatus: () => ({
+      state: 'running',
+      pid: 1234,
+      startedAt: '2026-10-27T00:00:00.000Z',
+      exitCode: null,
+      loginPhase: 'waiting_qrcode',
+      logTail: [],
+      hasQrcode: false,
+      spawnedAuxCount: 1,
+    }),
+  });
+  const d = deps(undefined, null, setup);
+  const response = call(req('POST', '/api/napcat/configure', { body: {} }), d);
+  assert.equal(response.status, 200);
+  const json = response.json as { message: string; napcatRunning: boolean; changed: boolean };
+  assert.equal(json.napcatRunning, true);
+  assert.equal(json.changed, true);
+  assert.match(json.message, /重启/, '应提示 NapCat 需要重启才生效');
+  d.store.close();
+});
+
+test('NapCat 没在运行时，写入配置后提示启动即可', () => {
+  const setup = stubSetup({
+    status: () => ({
+      stage: 'not_configured',
+      installDir: '/napcat',
+      configDir: '/napcat/config',
+      accounts: [{ qq: '111', configPath: '/c/onebot11_111.json' }],
+      hint: 'ok',
+      targetUrl: 'ws://127.0.0.1:16700',
+    }),
+    configure: () => [
+      { qq: '111', configPath: '/c/onebot11_111.json', changed: true, backupPath: null, error: null },
+    ],
+    processStatus: () => ({
+      state: 'stopped',
+      pid: null,
+      startedAt: null,
+      exitCode: null,
+      loginPhase: 'unknown',
+      logTail: [],
+      hasQrcode: false,
+      spawnedAuxCount: 0,
+    }),
+  });
+  const d = deps(undefined, null, setup);
+  const response = call(req('POST', '/api/napcat/configure', { body: {} }), d);
+  const json = response.json as { message: string };
+  assert.match(json.message, /启动/, '应提示启动 NapCat');
+  assert.doesNotMatch(json.message, /重启/);
+  d.store.close();
+});
+
+test('安装目录消失后仍然能停止 NapCat（不能被 not_installed 拦住）', async () => {
+  // 场景：NapCat 在跑，但它的目录被移动/重命名了。
+  // 此时 status() 报 not_installed，可进程还在。
+  // 若停止也被拦成 409，用户就永远停不掉它 —— 面板报错，任务管理器里进程还在。
+  let stopped = false;
+  const setup = stubSetup({
+    status: () => ({
+      stage: 'not_installed',
+      installDir: null,
+      configDir: null,
+      accounts: [],
+      hint: '没找到 NapCat',
+      targetUrl: 'ws://127.0.0.1:16700',
+    }),
+    controlProcess: (action) => {
+      if (action === 'stop') stopped = true;
+      return Promise.resolve({
+        state: 'stopped',
+        pid: null,
+        startedAt: null,
+        exitCode: null,
+        loginPhase: 'unknown',
+        logTail: [],
+        hasQrcode: false,
+        spawnedAuxCount: 0,
+      });
+    },
+  });
+  const d = deps(undefined, null, setup);
+  const response = await handleApiRequest(req('POST', '/api/napcat/process', { body: { action: 'stop' } }), d);
+
+  assert.equal(response.status, 200, '停止不该被 not_installed 拦成 409');
+  assert.equal(stopped, true, '停止指令应该真的传下去');
+  d.store.close();
+});
+
+test('安装目录不存在时仍然拒绝启动', async () => {
+  const setup = stubSetup({
+    status: () => ({
+      stage: 'not_installed',
+      installDir: null,
+      configDir: null,
+      accounts: [],
+      hint: '没找到 NapCat',
+      targetUrl: 'ws://127.0.0.1:16700',
+    }),
+  });
+  const d = deps(undefined, null, setup);
+  const response = await handleApiRequest(req('POST', '/api/napcat/process', { body: { action: 'start' } }), d);
+  assert.equal(response.status, 409);
   d.store.close();
 });

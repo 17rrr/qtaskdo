@@ -297,8 +297,26 @@ function configureNapCat(request: ApiRequest, deps: ApiDeps): ApiResponse {
     return json(500, { error: 'configure_failed', results });
   }
 
-  // 返回写后的最新阶段，前端不必再请求一次
-  return json(200, { results, status: deps.napcatSetup.status() });
+  // NapCat 不会热加载配置文件。写完配置如果它正在跑，用户看到的状态仍然是
+  // 「未连接」，会以为没写成功。明确告诉他要重启。
+  const processState = deps.napcatSetup.processStatus().state;
+  const running = processState === 'running' || processState === 'starting';
+  const changedCount = results.filter((r) => r.changed).length;
+
+  return json(200, {
+    results,
+    status: deps.napcatSetup.status(),
+    // changed 表示配置确实变了，需要 NapCat 重启才生效
+    changed: changedCount > 0,
+    // napcatRunning 表示它此刻正在运行
+    napcatRunning: running,
+    // 给前端一句现成的提示，省得各写各的
+    message: running
+      ? '配置已写入。NapCat 正在运行，需要重启它才会生效（先点「停止」，再点「启动」）。'
+      : changedCount > 0
+        ? '配置已写入。启动 NapCat 后即可连上。'
+        : '配置已是最新，无需改动。',
+  });
 }
 
 /** 启动 / 停止 NapCat 进程。 */
@@ -311,9 +329,17 @@ async function controlProcess(request: ApiRequest, deps: ApiDeps): Promise<ApiRe
   }
 
   // 启动前先确认装好了：没装就给出可执行的提示，而不是抛一个 spawn 错误
-  const view = deps.napcatSetup.status();
-  if (view.stage === 'not_installed') {
-    return json(409, { error: 'napcat_not_installed', message: view.hint });
+  // 守卫只拦「启动」：没装 NapCat 时当然启动不了。
+  //
+  // 但**停止不能拦**。安装目录可能在 NapCat 运行期间被移动/重命名（升级、手工整理），
+  // 此时 status() 报 not_installed，可进程还在跑。若这里也拦，
+  // 用户就再也停不掉它了 —— 面板显示 409，任务管理器里进程还在。
+  // 实测过这条死路：GET /api/napcat/process 报 running，POST 停止却 409。
+  if (action === 'start') {
+    const view = deps.napcatSetup.status();
+    if (view.stage === 'not_installed') {
+      return json(409, { error: 'napcat_not_installed', message: view.hint });
+    }
   }
 
   try {
