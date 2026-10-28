@@ -734,8 +734,14 @@ function refreshNapcatWebuiLink() {
 
   // 没有二维码可扫的两种情况：图没找到，或者找到了但读不出来。
   // 坏图时 hasQrcode 依然是 true，所以不能只看它。
-  const fallback =
+  // 还必须要求进程在跑：loginPhase 在崩溃后会保留日志里推断出来的值，
+  // 此时 NapCat 的 WebUI 端口已经死了，高亮一个必然 ECONNREFUSED 的链接只会误导。
+  // 二维码区域用的是同一个判断（running &&），两处必须一致。
+  const processRunning =
     napcatProcess !== null &&
+    (napcatProcess.state === 'running' || napcatProcess.state === 'starting');
+  const fallback =
+    processRunning &&
     napcatProcess.loginPhase === 'waiting_qrcode' &&
     (napcatProcess.hasQrcode === false || isQrcodeBroken());
 
@@ -858,7 +864,10 @@ els.napcatQrcodeImg.addEventListener('error', () => {
   refreshNapcatWebuiLink();
 });
 
-// 换成一张能用的图了：把「坏过」的记录清掉，下一轮轮询就该正常显示。
+// 换成一张能用的图了：清掉「坏过」的记录并立即重画。
+// 不重画的话，半张图刚被写完的那一刻，面板会顶着「读不出来」和高亮的 WebUI
+// 按钮一直等到下一轮 15 秒轮询 —— 而 loadNapCatProcess 是先渲染、后取图的。
 els.napcatQrcodeImg.addEventListener('load', () => {
   napcatQrcodeBrokenSrc = null;
+  if (napcatProcess !== null) renderNapCatProcess(napcatProcess);
 });
