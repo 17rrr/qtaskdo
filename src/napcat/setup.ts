@@ -145,7 +145,10 @@ export function discoverShellDirs(parentDirs: string[]): string[] {
 function compareShellDirNames(a: string, b: string): number {
   const na = a.match(/\d+/g) ?? [];
   const nb = b.match(/\d+/g) ?? [];
-  if (na.length > 0 && nb.length > 0) {
+  // 只要有一边带数字就走数值比较。`NapCat.Shell`（没有版本号）必须排在所有
+  // 版本化目录之后：否则用户把旧的无版本副本人为留在 ~ 下，面板会优先用它，
+  // 正是这个提交要消灭的那个场景。缺的段按 0 算。
+  if (na.length > 0 || nb.length > 0) {
     for (let i = 0; i < Math.max(na.length, nb.length); i += 1) {
       const va = Number(na[i] ?? '0');
       const vb = Number(nb[i] ?? '0');
@@ -185,6 +188,11 @@ export function detectNapCat(options: {
   userProvided?: string | null;
   home?: string;
   extraCandidates?: string[];
+  /**
+   * 要扫的父目录。默认用 `candidateParentDirs(home)`。
+   * 提供它主要是为了测试：测试不该依赖宿主机真实存在哪些目录。
+   */
+  parentDirs?: string[];
 }): NapCatPaths {
   const home = options.home ?? homedir();
 
@@ -198,7 +206,7 @@ export function detectNapCat(options: {
 
   const candidates = [
     ...(options.extraCandidates ?? []),
-    ...discoverShellDirs(candidateParentDirs(home)),
+    ...discoverShellDirs(options.parentDirs ?? candidateParentDirs(home)),
     ...candidateInstallDirs(home),
   ];
   for (const dir of candidates) {

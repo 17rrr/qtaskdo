@@ -39,7 +39,9 @@
 1. **父目录列表**（`~`、`~/Desktop`、`~/Downloads`、`~/Documents`、`~/Napcat`、`C:\`、`/opt`）；
 2. 在每个父目录下 `readdirSync`，取名字匹配 `/^napcat.*\.shell$/i` 的子目录，再交给现有的 `looksLikeNapCat()` 过滤。
 
-匹配用正则而不是 `NapCat*` 字符串，是为了同时覆盖一键包的 `NapCat.4.8.113.Shell` 与小写变体。排序规则：把目录名里的连续数字段按数值逐段比较，大的排前面；没有数字段时按字符串降序。**排序是全局的，不按父目录分组** —— 用户常把新版本解压到别处而旧版本还留在 `~` 下，逐父目录排会让那份旧的优先，面板于是去启停一个过时的版本。
+匹配用正则而不是 `NapCat*` 字符串，是为了同时覆盖一键包的 `NapCat.4.8.113.Shell` 与小写变体。排序规则：把目录名里的连续数字段按数值逐段比较，大的排前面；**只要有一边带数字就走数值比较**，所以无版本号的 `NapCat.Shell`（手动解压的旧副本）永远排在所有版本化目录之后；两边都没有数字时按字符串降序。排序是全局的，不按父目录分组 —— 用户常把新版本解压到别处而旧版本还留在 `~` 下，逐父目录排会让那份旧的优先，面板于是去启停一个过时的版本。
+
+`detectNapCat` 额外接受 `parentDirs` 注入（默认 `candidateParentDirs(home)`）。这只是为了让测试不依赖宿主机真实的 `/opt`、`C:\` 里有什么——否则一个按本文档把 NapCat 装在 `/opt` 的贡献者会看到与自己改动无关的红测试。
 
 `readdirSync` 失败（父目录不存在、无权限）按空处理，绝不抛错——检测路径必须永远不致命。
 
@@ -113,7 +115,7 @@ webui: WebuiInfo | null;
 
 | 文件 | 新增断言 |
 |---|---|
-| `src/napcat/setup.test.ts` | `NapCat.4.8.1.Shell` 目录能被通配找到；多个版本并存时取版本号最大者（同一父目录内与跨父目录两种情况）；父目录不存在时不抛错；`~/Napcat` 根 + `opt/QQ/...` 层级能定位 config；`readWebuiInfo` 的 0.0.0.0/:: 归一、`::1` 保留 IPv6 形式、非回环 IPv6 补方括号、`port: 0` 禁用、BOM/注释容忍、孤立代理项 token 不抛错、缺文件返回 null |
+| `src/napcat/setup.test.ts` | `NapCat.4.8.1.Shell` 目录能被通配找到；多个版本并存时取版本号最大者（同一父目录内与跨父目录两种情况）；无版本号的 `NapCat.Shell` 排在版本化目录之后；父目录不存在时不抛错；`~/Napcat` 根 + `opt/QQ/...` 层级能定位 config；`readWebuiInfo` 的 0.0.0.0/:: 归一、`::1` 保留 IPv6 形式、非回环 IPv6 补方括号、`port: 0` 禁用、BOM/注释容忍、孤立代理项 token 不抛错、缺文件返回 null |
 | `src/web/api.test.ts` | `GET /api/napcat` 响应含 `webui`，无 `webui.json` 时为 `null` |
 | `src/napcat/process.test.ts` | 不改（本次不动 `process.ts`） |
 

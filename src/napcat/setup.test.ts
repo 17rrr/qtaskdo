@@ -64,14 +64,15 @@ test('用户指定了不存在的路径时返回 null，不去猜别的', () => 
 test('自动探测能找到 home 下的 NapCat.Shell', () => {
   withTempDir((root) => {
     const { installDir } = fakeInstall(root);
-    const paths = detectNapCat({ home: root });
+    // 注入 parentDirs：测试不能受宿主机真实的 /opt、C:\ 影响
+    const paths = detectNapCat({ home: root, parentDirs: [root] });
     assert.equal(paths.installDir, installDir);
   });
 });
 
 test('没有任何安装时返回 null 而不是抛错', () => {
   withTempDir((root) => {
-    const paths = detectNapCat({ home: join(root, 'empty') });
+    const paths = detectNapCat({ home: join(root, 'empty'), parentDirs: [join(root, 'empty')] });
     assert.equal(paths.installDir, null);
     assert.equal(paths.configDir, null);
   });
@@ -606,7 +607,7 @@ test('一键包的目录名带版本号也能被发现（NapCat.4.8.113.Shell）
     mkdirSync(join(installDir, 'config'), { recursive: true });
     writeFileSync(join(installDir, 'napcat.bat'), '@echo off\n');
 
-    const paths = detectNapCat({ userProvided: null, home: root });
+    const paths = detectNapCat({ userProvided: null, home: root, parentDirs: [root] });
     assert.equal(paths.installDir, installDir);
     assert.equal(paths.configDir, join(installDir, 'config'));
   });
@@ -620,7 +621,7 @@ test('同一父目录装了多个版本时，版本号大的优先', () => {
       writeFileSync(join(dir, 'napcat.bat'), '@echo off\n');
     }
 
-    const paths = detectNapCat({ userProvided: null, home: root });
+    const paths = detectNapCat({ userProvided: null, home: root, parentDirs: [root] });
     assert.equal(paths.installDir, join(root, 'NapCat.4.10.0.Shell'));
   });
 });
@@ -642,11 +643,30 @@ test('跨父目录时也取版本号最大的那个', () => {
     mkdirSync(join(fresh, 'config'), { recursive: true });
     writeFileSync(join(fresh, 'napcat.bat'), '@echo off\n');
 
-    const paths = detectNapCat({ userProvided: null, home: root });
+    const paths = detectNapCat({
+      userProvided: null,
+      home: root,
+      parentDirs: [root, join(root, 'Desktop')],
+    });
     assert.equal(
       paths.installDir,
       fresh,
       '旧的解压副本留在 home 下，不能因此压过 Desktop 里的新版本',
     );
+  });
+});
+
+test('无版本号的 NapCat.Shell 排在所有版本化目录之后', () => {
+  withTempDir((root) => {
+    const legacy = join(root, 'NapCat.Shell');
+    mkdirSync(join(legacy, 'config'), { recursive: true });
+    writeFileSync(join(legacy, 'launcher.bat'), '@echo off\n');
+
+    const versioned = join(root, 'NapCat.4.10.0.Shell');
+    mkdirSync(join(versioned, 'config'), { recursive: true });
+    writeFileSync(join(versioned, 'napcat.bat'), '@echo off\n');
+
+    const paths = detectNapCat({ userProvided: null, home: root, parentDirs: [root] });
+    assert.equal(paths.installDir, versioned, '留着旧的无版本副本时，面板不该去启停它');
   });
 });
