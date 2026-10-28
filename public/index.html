@@ -71,6 +71,16 @@
             <button id="napcatRefresh" type="button">重新检测</button>
           </div>
 
+          <!-- 兜底：面板读不到 qrcode.png 时，NapCat 自己的 WebUI 一定带扫码入口 -->
+          <a
+            class="napcat-webui"
+            id="napcatWebuiLink"
+            href="#"
+            target="_blank"
+            rel="noopener noreferrer"
+            hidden
+          >打开 NapCat WebUI</a>
+
           <!-- 登录二维码：NapCat 启动后由它写到 cache/qrcode.png，这里直接显示 -->
           <div class="napcat-qrcode" id="napcatQrcode" hidden>
             <img id="napcatQrcodeImg" alt="QQ 登录二维码" />

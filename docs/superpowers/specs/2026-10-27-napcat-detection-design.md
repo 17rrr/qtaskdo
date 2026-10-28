@@ -96,7 +96,9 @@ webui: WebuiInfo | null;
 
 面板拿到 `webui.url` 后：
 
-- `stage` 为 `not_configured` / `configured_offline` 时，接入区块显示「在 NapCat WebUI 里扫码登录」按钮，`target="_blank"` 打开该地址；
+- `stage` **不是 `not_installed`** 时显示一个「打开 NapCat WebUI」链接（`target="_blank"`，`rel="noopener noreferrer"`）；`webui` 为 `null`、`enabled === false`、或 `url` 为空串时不显示。原文只列了 `not_configured` / `configured_offline`，实现时放宽到「除未安装以外」：`no_account` 恰恰最需要这个入口——还没登录过 NapCat 时，扫码正是在它的 WebUI 里做；`connected` 下多一条链接是噪音但无害。
+
+  **CSS 陷阱**：给这个 `<a>` 写 `display: inline-flex` 会压住 UA 样式表的 `[hidden] { display: none }`（作者样式优先），于是未安装时链接会带着占位 `#` 冒出来。必须显式补 `a.napcat-webui[hidden] { display: none; }`。这是浏览器实测发现的，静态审查看不出来。
 - 进程阶段是 `waiting_qrcode` 且 `hasQrcode === false` 时，二维码位置改显示同一按钮 + 一句说明（面板读的是 `<installDir>/cache/qrcode.png`，路径可能因 NapCat 版本而异）；
 - `webui === null` 或 `enabled === false` 时不显示，退回现有文案。
 

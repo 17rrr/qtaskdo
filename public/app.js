@@ -32,6 +32,7 @@ const els = {
   napcatHint: document.getElementById('napcatHint'),
   napcatConfigure: document.getElementById('napcatConfigure'),
   napcatRefresh: document.getElementById('napcatRefresh'),
+  napcatWebui: document.getElementById('napcatWebuiLink'),
   napcatDetail: document.getElementById('napcatDetail'),
   napcatTarget: document.getElementById('napcatTarget'),
   napcatStart: document.getElementById('napcatStart'),
@@ -583,6 +584,10 @@ const NAPCAT_STAGE_CLASS = {
   connected: 'ok',
 };
 
+// 两个渲染函数各自只拿到一半信息：二维码兜底需要「阶段」+「登录阶段」同时成立
+let napcatView = null;
+let napcatProcess = null;
+
 async function loadNapCat() {
   try {
     const view = await api('/api/napcat');
@@ -596,6 +601,8 @@ async function loadNapCat() {
 }
 
 function renderNapCat(view) {
+  napcatView = view;
+
   els.napcatStage.textContent = NAPCAT_STAGE_LABELS[view.stage] ?? view.stage;
   els.napcatStage.className = `stage-chip ${NAPCAT_STAGE_CLASS[view.stage] ?? 'muted'}`;
   els.napcatHint.textContent = view.hint;
@@ -613,6 +620,8 @@ function renderNapCat(view) {
   els.napcatDetail.hidden = view.stage === 'not_installed';
   els.napcatDetail.open = view.stage !== 'connected';
   els.napcatTarget.textContent = view.targetUrl;
+
+  refreshNapcatWebuiLink();
 }
 
 async function configureNapCat() {
@@ -667,6 +676,8 @@ async function loadNapCatProcess() {
 }
 
 function renderNapCatProcess(status) {
+  napcatProcess = status;
+
   const running = status.state === 'running' || status.state === 'starting';
 
   els.napcatStart.hidden = running;
@@ -682,7 +693,9 @@ function renderNapCatProcess(status) {
 
   // 二维码只在「等待扫码」阶段显示
   const showQrcode = status.loginPhase === 'waiting_qrcode' || status.loginPhase === 'qrcode_scanned';
-  els.napcatQrcode.hidden = !showQrcode;
+  // 有阶段但还没拿到图（cache/qrcode.png 的真实路径可能因 NapCat 版本而异）时，
+  // 不要显示一个空框 —— 交给下面那条 WebUI 兜底链接
+  els.napcatQrcode.hidden = !showQrcode || !status.hasQrcode;
   els.napcatQrcodeTip.textContent =
     status.loginPhase === 'qrcode_scanned' ? '已扫描，请在手机上确认登录' : '用手机 QQ 扫描上面的二维码';
 
@@ -693,6 +706,38 @@ function renderNapCatProcess(status) {
   } else {
     els.napcatStop.title = '';
   }
+
+  refreshNapcatWebuiLink();
+}
+
+/**
+ * 决定「打开 NapCat WebUI」这条兜底链接是否显示、说什么。
+ *
+ * 两处都要调：配好但没连上时它是用户改网络配置的入口；等扫码却读不到
+ * qrcode.png 时，它是唯一一定能扫码的地方。
+ */
+function refreshNapcatWebuiLink() {
+  const webui = napcatView === null ? null : napcatView.webui;
+  const available =
+    napcatView !== null &&
+    napcatView.stage !== 'not_installed' &&
+    webui !== null &&
+    webui !== undefined &&
+    webui.enabled === true &&
+    typeof webui.url === 'string' &&
+    webui.url !== '';
+
+  els.napcatWebui.hidden = !available;
+  if (!available) return;
+
+  const fallback =
+    napcatProcess !== null &&
+    napcatProcess.loginPhase === 'waiting_qrcode' &&
+    napcatProcess.hasQrcode === false;
+
+  els.napcatWebui.href = webui.url;
+  els.napcatWebui.textContent = fallback ? '在 NapCat WebUI 里扫码登录' : '打开 NapCat WebUI';
+  els.napcatWebui.className = fallback ? 'napcat-webui primary' : 'napcat-webui';
 }
 
 async function loadNapCatQrcode() {

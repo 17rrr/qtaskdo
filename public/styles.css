@@ -301,7 +301,7 @@ input, select, button {
 input::placeholder { color: var(--text-faint); }
 input:hover, select:hover { border-color: var(--accent-dim); }
 
-input:focus-visible, select:focus-visible, button:focus-visible {
+input:focus-visible, select:focus-visible, button:focus-visible, a.napcat-webui:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
   border-color: var(--accent);
@@ -645,6 +645,41 @@ button.primary:hover {
 
 @media (max-width: 640px) {
   .napcat-actions button { min-height: 44px; flex: 1; }
+}
+
+/* 兜底入口：NapCat 自带 WebUI（默认 127.0.0.1:6099）。
+   面板读不到 qrcode.png 时，这是唯一一定能扫码的地址。 */
+a.napcat-webui {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 10px;
+  padding: 7px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  font-family: inherit;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  text-decoration: none;
+}
+
+/* `hidden` 的 display:none 只来自 UA 样式表，压不住上面这条 display:inline-flex：
+   不显式补一条，「未检测到 NapCat」时这条链接照样露出来，href 还是占位的 "#"。 */
+a.napcat-webui[hidden] {
+  display: none;
+}
+
+a.napcat-webui:hover {
+  color: var(--accent);
+  border-color: var(--accent-dim);
+}
+
+/* `hidden` 的 display:none 只来自 UA 样式表，压不住上面那条 display:inline-flex：
+   不显式补一条，「未检测到 NapCat」时这条链接照样露出来，href 还是占位的 "#"。 */
+@media (max-width: 640px) {
+  /* 底部有手指，30px 高的链接点不准；跟同区块的按钮对齐成 44px */
+  a.napcat-webui { min-height: 44px; }
 }
 
 /* ── NapCat 登录二维码 ───────────────────────────────── */
