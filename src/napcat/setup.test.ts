@@ -13,6 +13,7 @@ import {
   listAccounts,
   locateConfigDir,
   readOneBotConfig,
+  readWebuiInfo,
 } from './setup.ts';
 
 const TARGET = 'ws://127.0.0.1:16700';
@@ -504,4 +505,92 @@ test('单引号字符串里的 // 不被当成注释', () => {
 
 test('真正的坏配置仍然解析失败（不掩盖错误）', () => {
   assert.throws(() => parseConfigText('{ this is not json'), '坏配置不该被静默接受');
+});
+
+test('webui.json：0.0.0.0 归一成回环地址，token 进查询串', () => {
+  withTempDir((root) => {
+    writeFileSync(
+      join(root, 'webui.json'),
+      JSON.stringify({ host: '0.0.0.0', port: 6099, token: 'abc 123' }),
+    );
+    // token 里的空格必须编码，否则面板拼出的链接打不开
+    const expected = `http://127.0.0.1:6099/webui?token=${encodeURIComponent('abc 123')}`;
+    assert.deepEqual(readWebuiInfo(root), { url: expected, enabled: true });
+  });
+});
+
+test('webui.json：:: 也归一成回环地址', () => {
+  withTempDir((root) => {
+    writeFileSync(join(root, 'webui.json'), JSON.stringify({ host: '::', port: 6099, token: 't' }));
+    assert.equal(readWebuiInfo(root)?.url, 'http://127.0.0.1:6099/webui?token=t');
+  });
+});
+
+test('webui.json：用户明确绑定的非回环地址原样保留', () => {
+  withTempDir((root) => {
+    writeFileSync(
+      join(root, 'webui.json'),
+      JSON.stringify({ host: '192.168.1.5', port: 6099, token: '' }),
+    );
+    assert.equal(readWebuiInfo(root)?.url, 'http://192.168.1.5:6099/webui');
+  });
+});
+
+test('webui.json：port 为 0 表示官方禁用，返回空 url', () => {
+  withTempDir((root) => {
+    writeFileSync(join(root, 'webui.json'), JSON.stringify({ host: '0.0.0.0', port: 0, token: 't' }));
+    assert.deepEqual(readWebuiInfo(root), { url: '', enabled: false });
+  });
+});
+
+test('webui.json：注释与 BOM 都能读（JSON5 容忍）', () => {
+  withTempDir((root) => {
+    writeFileSync(
+      join(root, 'webui.json'),
+      '\uFEFF{\n  // NapCat 的配置带注释\n  "host": "0.0.0.0",\n  "port": 6099,\n  "token": "t",\n}\n',
+    );
+    assert.equal(readWebuiInfo(root)?.url, 'http://127.0.0.1:6099/webui?token=t');
+  });
+});
+
+test('webui.json：缺失 / 损坏 / configDir 为空时返回 null', () => {
+  withTempDir((root) => {
+    assert.equal(readWebuiInfo(root), null, '文件不存在');
+    writeFileSync(join(root, 'webui.json'), '{ 这不是 json');
+    assert.equal(readWebuiInfo(root), null, '解析失败');
+    writeFileSync(join(root, 'webui.json'), JSON.stringify({ host: '0.0.0.0', port: 'abc' }));
+    assert.equal(readWebuiInfo(root), null, 'port 非法');
+    assert.equal(readWebuiInfo(null), null, 'configDir 为 null');
+  });
+});
+
+test('webui.json：::1 也是回环地址', () => {
+  withTempDir((root) => {
+    writeFileSync(join(root, 'webui.json'), JSON.stringify({ host: '::1', port: 6099, token: 't' }));
+    assert.equal(readWebuiInfo(root)?.url, 'http://127.0.0.1:6099/webui?token=t');
+  });
+});
+
+test('webui.json：非回环的 IPv6 地址补上方括号', () => {
+  withTempDir((root) => {
+    writeFileSync(join(root, 'webui.json'), JSON.stringify({ host: 'fe80::1', port: 6099, token: 't' }));
+    // 不补方括号的话 `http://fe80::1:6099/webui` 连 `new URL()` 都过不了，
+    // 面板上的兑底按钮点了只会报错。
+    const url = readWebuiInfo(root)?.url ?? '';
+    assert.equal(url, 'http://[fe80::1]:6099/webui?token=t');
+    assert.doesNotThrow(() => new URL(url), '拼出来的地址必须是合法 URL');
+  });
+});
+
+test('webui.json：token 含孤立代理项时不抛错，当作没有 WebUI', () => {
+  withTempDir((root) => {
+    // 孤立代理项会让 encodeURIComponent 抛 URIError。这个函数承诺
+    // 「任何失败都返回 null」，所以这里不能把异常泄漏给调用方。
+    writeFileSync(join(root, 'webui.json'), '{"host":"0.0.0.0","port":6099,"token":"\\ud800x"}');
+    let result: unknown;
+    assert.doesNotThrow(() => {
+      result = readWebuiInfo(root);
+    });
+    assert.equal(result, null);
+  });
 });

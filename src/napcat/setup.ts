@@ -163,6 +163,69 @@ export function listAccounts(configDir: string | null): NapCatAccount[] {
   return accounts;
 }
 
+/** NapCat 自带 WebUI 的访问信息。它默认绑 0.0.0.0:6099，token 在 webui.json 里。 */
+export interface WebuiInfo {
+  /** 可直接打开的面板地址；host 已归一到回环地址，含 token 查询参数 */
+  url: string;
+  /** port 为 0 时官方语义是「禁用」，此时 url 为空串 */
+  enabled: boolean;
+}
+
+/** 这些 host 都表示「监听全部网卡」或本机回环，对用户来说等价于本机。 */
+const LOOPBACK_HOSTS = new Set(['', '0.0.0.0', '::', '::1', '[::]', '[::1]', '::0', 'localhost']);
+
+/**
+ * 读取 `<configDir>/webui.json`，拼出可点击的 WebUI 地址。
+ *
+ * 这是「拿不到 qrcode.png」时的兜底：官方文档保证 WebUI 存在且带扫码入口，
+ * 而 qrcode.png 的路径依赖 NapCat 的 cachePath 配置，我们只能猜。
+ *
+ * 任何异常都返回 null —— 这是增强路径，绝不能因为它让检测整体失败。
+ */
+export function readWebuiInfo(configDir: string | null): WebuiInfo | null {
+  if (configDir === null) return null;
+
+  const path = join(configDir, 'webui.json');
+  if (!existsSync(path)) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = parseConfigText(readFileSync(path, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+
+  const raw = parsed as { host?: unknown; port?: unknown; token?: unknown };
+
+  // port 可以是数字或数字字符串；其余一律视为非法
+  const port =
+    typeof raw.port === 'number'
+      ? raw.port
+      : typeof raw.port === 'string' && raw.port.trim() !== ''
+        ? Number(raw.port)
+        : Number.NaN;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) return null;
+  if (port === 0) return { url: '', enabled: false };
+
+  const hostRaw = typeof raw.host === 'string' ? raw.host.trim() : '';
+  const normalized = LOOPBACK_HOSTS.has(hostRaw.toLowerCase()) ? '127.0.0.1' : hostRaw;
+  // IPv6 字面量必须带方括号，否则拼出来的 URL 连 `new URL()` 都过不了，
+  // 面板上的兑底按钮点了打不开。非回环的 IPv6 地址我们保留，只是补上方括号。
+  const host =
+    normalized.includes(':') && !normalized.startsWith('[') ? `[${normalized}]` : normalized;
+
+  try {
+    const token = typeof raw.token === 'string' ? raw.token.trim() : '';
+    const query = token === '' ? '' : `?token=${encodeURIComponent(token)}`;
+    return { url: `http://${host}:${String(port)}/webui${query}`, enabled: true };
+  } catch {
+    // 孤立代理项（如 `"\ud800"`）会让 encodeURIComponent 抛 URIError。
+    // 这是「增强路径」，不能因为一个坏 token 把整个检测搞挂，当作没有 WebUI。
+    return null;
+  }
+}
+
 /**
  * 读取 onebot11 配置。解析失败返回 null。
  *
