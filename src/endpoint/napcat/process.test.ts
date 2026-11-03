@@ -433,19 +433,25 @@ test('并发调用 start() 只会启动一个进程', { concurrency: false }, as
     );
 
     const proc = createNapCatProcess({ installDir: dir });
-    await Promise.all([proc.start(), proc.start(), proc.start()]);
-    // 必须保留固定 sleep：断言的是「只启动一次」这个否定事实，多余的启动只会在
-    // 之后才发生，观察窗口不能靠轮询缩短。
-    await new Promise((r) => setTimeout(r, 2000));
-
-    const launches = (() => {
+    const countLaunches = (): number => {
       try {
         return readFileSync(countFile, 'utf8').trim().split('\n').filter(Boolean).length;
       } catch {
         return 0;
       }
-    })();
+    };
 
+    await Promise.all([proc.start(), proc.start(), proc.start()]);
+
+    // `start()` 返回不代表 cmd.exe 已经把计数写下来了。先轮询到「至少一次」，
+    // 否则负载高时 2s 也没落盘，断言会拿到 0 而误红——这正是本文件要除掉的模式。
+    await waitFor('首次启动已写入计数文件', () => countLaunches() >= 1);
+
+    // 再保留一段真实时间窗断言「只有一次」：多余的启动只会在之后发生，
+    // 「没有发生」这种否定事实无法靠轮询缩短。
+    await new Promise((r) => setTimeout(r, 2000));
+
+    const launches = countLaunches();
     assert.equal(launches, 1, `并发 start() 应该只启动一次，实际启动了 ${String(launches)} 次`);
 
     await proc.stop();
