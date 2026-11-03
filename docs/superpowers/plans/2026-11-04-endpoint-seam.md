@@ -980,6 +980,11 @@ Expected: `tsc exit=0`；api 测试全绿；全量 `pass 33x / fail 0`（数量�
 
 ## Task 5: 面板改成按能力渲染
 
+> **顺序约束（评审 f1）**：Task 4 删掉 `/api/napcat*` 四条路由时，面板还在调用它们
+> （`public/app.js` 里 `loadNapCat` / `renderNapCatProcess` / `controlNapCat` 全走旧路径），
+> 中间态会白屏。所以 **Task 4 与 Task 5 必须放进同一个提交**；若拆开提交，Task 4 要保留
+> 旧路由转发（而不是删掉），Task 5 再删。不要留下一个「测试全绿但面板空白」的提交。
+
 **Files:**
 - Modify: `public/app.js`
 - Modify: `public/index.html`

@@ -855,3 +855,70 @@ test('GET /api/napcat 在没有 webui.json 时返回 webui: null', () => {
   assert.equal(view.webui, null);
   d.store.close();
 });
+
+// ── 临时兼容层的线上形状（Task 5 删掉兼容层时，这些用例也要一起删）──────────
+//
+// 面板此刻仍按旧形状渲染：stage 必须是字符串、账号键必须叫 qq、loginPhase 必须是
+// 字符串、startedAt 必须是 ISO。删掉 api.ts 里那三个翻译函数中的一个，面板会静默
+// 变成空白或永远不显示二维码，而其余 335 条测试照样全绿——所以这里按字面钉住。
+
+test('兼容层：GET /api/napcat 的线上形状仍是旧的', () => {
+  const d = deps();
+  const view = call(req('GET', '/api/napcat'), d).json as Record<string, unknown>;
+
+  assert.deepEqual(Object.keys(view).sort(), [
+    'accounts',
+    'configDir',
+    'hint',
+    'installDir',
+    'stage',
+    'targetUrl',
+    'webui',
+  ]);
+  assert.equal(typeof view.stage, 'string', 'stage 必须是字符串，对象会让面板显示空白');
+  assert.ok(Array.isArray(view.accounts));
+  d.store.close();
+});
+
+test('兼容层：GET /api/napcat/process 的 loginPhase 与 startedAt 仍是旧形状', () => {
+  const d = deps();
+  const view = call(req('GET', '/api/napcat/process'), d).json as Record<string, unknown>;
+
+  assert.equal(typeof view.loginPhase, 'string', 'loginPhase 必须是字符串');
+  assert.equal(view.loginPhase, 'unknown');
+  assert.equal(view.startedAt, null);
+  assert.equal(typeof view.hasQrcode, 'boolean');
+  d.store.close();
+});
+
+test('兼容层：configure 结果里账号键仍叫 qq', () => {
+  const setup = stubSetup({
+    detect: () => ({
+      stage: { key: 'not_configured', label: '待配置', severity: 'warn' },
+      hint: '点下面写入配置',
+      targetUrl: 'ws://127.0.0.1:16700',
+      installDir: '/napcat',
+      configDir: '/napcat/config',
+      accounts: [{ id: '123456', configPath: '/napcat/config/onebot11_123456.json' }],
+      webui: null,
+    }),
+    configure: () => [
+      {
+        account: '123456',
+        configPath: '/napcat/config/onebot11_123456.json',
+        changed: true,
+        backupPath: null,
+        error: null,
+      },
+    ],
+  });
+  const d = deps(undefined, null, setup);
+
+  const response = call(req('POST', '/api/napcat/configure', { body: {} }), d);
+  assert.equal(response.status, 200);
+  const body = response.json as { results: Array<Record<string, unknown>> };
+  assert.equal(body.results.length, 1);
+  assert.equal(body.results[0]?.qq, '123456', '内部字段 account 必须翻译成面板认识的 qq');
+  assert.ok(!('account' in (body.results[0] ?? {})), '不该把内部字段泄漏到线上');
+  d.store.close();
+});
