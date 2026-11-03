@@ -174,17 +174,58 @@ test('探测抛错的适配器不会因为「看起来已安装」而抢到 acti
   assert.equal(r.list().activeId, 'napcat');
 });
 
-test('降级项与健康项同时存在时，降级项仍可见且标 warn', () => {
-  const boom = fake('snowluma', 'connected', {
+test('两个降级项不共享同一个 process 对象', () => {
+  const boomA = fake('napcat', 'connected', {
     detect: () => {
-      throw new Error('配置读不懂');
+      throw new Error('A 坏了');
     },
   });
-  const r = registry([fake('napcat', 'connected'), boom], 'napcat');
-  const broken = r.list().endpoints.find((e) => e.id === 'snowluma');
+  const boomB = fake('snowluma', 'connected', {
+    detect: () => {
+      throw new Error('B 坏了');
+    },
+  });
 
-  assert.equal(broken?.status.stage.severity, 'warn');
-  assert.match(broken?.status.hint ?? '', /配置读不懂/);
-  // 降级项之间不共享同一个 process 对象，否则一个调用方改了 logTail 会影响其它项
-  assert.notEqual(broken?.process, r.list().endpoints[0]?.process);
+  // 两边都抛错，比较的必须是同一次 list() 里的两个降级项。
+  // 否则这条断言在「共享同一个 STOPPED 常量」的实现上也会通过，钉不住任何东西。
+  const items = registry([boomA, boomB], null).list().endpoints;
+  assert.equal(items.length, 2);
+  assert.notEqual(items[0]?.process, items[1]?.process, '每个降级项要有自己的 process');
+  assert.notEqual(items[0]?.process.logTail, items[1]?.process.logTail, 'logTail 也不能共享');
+});
+
+test('连 id 都读不到的适配器被跳过，而不是让列表挂掉', () => {
+  const broken = fake('snowluma', 'connected');
+  Object.defineProperty(broken, 'id', {
+    get() {
+      throw new Error('id 都读不出来');
+    },
+  });
+
+  const list = registry([fake('napcat', 'connected'), broken], null).list();
+  assert.deepEqual(
+    list.endpoints.map((e) => e.id),
+    ['napcat'],
+  );
+});
+
+test('capabilities 的 getter 抛错时降级，不让列表 500', () => {
+  const broken = fake('snowluma', 'connected');
+  Object.defineProperty(broken, 'capabilities', {
+    get() {
+      throw new Error('capabilities 坏了');
+    },
+  });
+
+  const list = registry([fake('napcat', 'connected'), broken], null).list();
+  assert.equal(list.endpoints.length, 2);
+  const humbled = list.endpoints.find((e) => e.id === 'snowluma');
+  // 读不到能力就当作「什么都不能做」：面板会因此藏起所有按钮，
+  // 比猜一个能力值安全。状态本身仍可信，所以不必整体降级成 error。
+  assert.deepEqual(humbled?.capabilities, {
+    configure: false,
+    control: false,
+    qrcode: false,
+    webui: false,
+  });
 });

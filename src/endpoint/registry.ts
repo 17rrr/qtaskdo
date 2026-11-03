@@ -96,16 +96,27 @@ function pickActive(items: EndpointListItem[], stored: string | null): EndpointI
   return 'napcat';
 }
 
-/** 适配器抛错时，把它变成一条能被面板显示的降级项，而不是让整个列表 500。 */
-function degrade(adapter: EndpointAdapter, targetUrl: string, error: unknown): EndpointListItem {
+/** 适配器抛错时，把它变成一条能被面板显示的降级项，而不是让整个列表 500。
+ *
+ * id / label / capabilities 由调用方在 try 里读好再传进来：
+ * 这里不能再去碰 adapter —— 任一个 getter 抛错都会让异常从 list() 逃出去，
+ * 而本函数存在的意义就是「一个坏适配器不能拖垮列表」。
+ */
+function degrade(
+  id: EndpointId,
+  label: string,
+  capabilities: Capabilities,
+  targetUrl: string,
+  error: unknown,
+): EndpointListItem {
   const message = error instanceof Error ? error.message : String(error);
   return {
-    id: adapter.id,
-    label: adapter.label,
-    capabilities: adapter.capabilities,
+    id,
+    label,
+    capabilities,
     status: {
       stage: { key: 'error', label: '检测出错', severity: 'warn' },
-      hint: `检测 ${adapter.label} 时出错：${message}`,
+      hint: `检测 ${label} 时出错：${message}`,
       targetUrl,
       installDir: null,
       configDir: null,
@@ -117,22 +128,52 @@ function degrade(adapter: EndpointAdapter, targetUrl: string, error: unknown): E
   };
 }
 
+const NO_CAPABILITIES: Capabilities = {
+  configure: false,
+  control: false,
+  qrcode: false,
+  webui: false,
+};
+
 export function createEndpointRegistry(options: EndpointRegistryOptions): EndpointRegistry {
   function items(): EndpointListItem[] {
     const out: EndpointListItem[] = [];
     for (const adapter of options.adapters) {
+      // 连 id 都读不到的适配器无法列入列表（没有 id 就没法寻址），只能跳过。
+      // 这是唯一会「静默消失一个协议端」的分支，所以它只对真正坏掉的实现生效。
+      let id: EndpointId;
+      try {
+        id = adapter.id;
+      } catch {
+        continue;
+      }
+
+      // label/capabilities 在 try 外但各自包安全读：它们也可能由抛错的 getter 提供
+      let label: string = id;
+      try {
+        label = adapter.label;
+      } catch {
+        // 用 id 当名字
+      }
+      let capabilities = NO_CAPABILITIES;
+      try {
+        capabilities = adapter.capabilities;
+      } catch {
+        // 宁可显示成不支持任何能力，也不要让列表挂掉
+      }
+
       try {
         out.push({
-          id: adapter.id,
-          label: adapter.label,
-          capabilities: adapter.capabilities,
+          id,
+          label,
+          capabilities,
           status: adapter.detect(),
           process: adapter.process(),
           active: false,
         });
       } catch (error) {
         // 一个适配器坏掉不能拖垮另一个，更不能让 /api/endpoints 500
-        out.push(degrade(adapter, options.targetUrl, error));
+        out.push(degrade(id, label, capabilities, options.targetUrl, error));
       }
     }
     return out;

@@ -630,7 +630,10 @@ const STOPPED: ProcessView = {
 const isConfigured = (status: EndpointStatusView): boolean =>
   status.stage.key === 'connected' || status.stage.key === 'configured_offline';
 
-const isInstalled = (status: EndpointStatusView): boolean => status.stage.key !== 'not_installed';
+const isInstalled = (status: EndpointStatusView): boolean =>
+  // 'error' 不是一种安装状态：排除它，否则一个探测抛错的适配器会压过
+  // 干净报告「未安装」的那个，抢到 active
+  status.stage.key !== 'not_installed' && status.stage.key !== 'error';
 
 /**
  * 挑「当前启用」。

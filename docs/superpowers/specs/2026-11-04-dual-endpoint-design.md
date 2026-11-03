@@ -143,6 +143,7 @@ export interface EndpointAdapter {
 
 - `activeId` 存 SQLite meta（键 `active_endpoint`），复用现有 `store.getMeta/setMeta`。**不新增环境变量。**
 - 默认选择优先级：**已连接** > **已配置** > **已安装** > NapCat。取第一个命中的；都不命中时仍返回 NapCat 的 `not_installed`（它是最常见的入口）。
+- **探测抛错的适配器（stage `error`）不参与这个推断。** 它既不是「已安装」也不是「未安装」，让它参与会让一个崩掉的实现压过干净报告未安装的那个，抢到 active。连 `id` 都读不到的适配器直接跳过、不列入列表——没有 id 就无法寻址。
 - "已配置"由 stage 直接判定（`configured_offline` / `connected`），不给接口加方法。
 - `registry.list()` 内对每个适配器单独 `try/catch`：一个适配器抛错只会变成一条 `severity: 'warn'` 的 stage，不能拖垮另一个，也不能让 `/api/endpoints` 500。
 
