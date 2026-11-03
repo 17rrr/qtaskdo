@@ -8,6 +8,7 @@ import {
   findQrcodeFile,
   inferLoginPhase,
   isNapCatRelatedProcess,
+  isPidAlive,
   readQrcodeDataUrl,
   resolveLaunchCommand,
 } from './process.ts';
@@ -22,6 +23,47 @@ function withTempDir(run: (dir: string) => void): void {
     } catch {
       // Windows 句柄延迟释放
     }
+  }
+}
+
+/**
+ * 轮询等待条件成立，超时就抛错。
+ *
+ * 这些用例等的是真实 Windows 子进程：固定 sleep 在负载高时必然等不到，
+ * 于是测试随机红——那会让整套测试失去「回归安全网」的作用。
+ * 轮询到超时既快（条件早成立就早返回）又稳。
+ */
+async function waitFor(
+  label: string,
+  predicate: () => boolean,
+  timeoutMs = 15000,
+  intervalMs = 50,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`等待超时（${String(timeoutMs)}ms）：${label}`);
+}
+
+/**
+ * 在一段真实时间里持续采样，条件一旦成立就立刻失败。
+ *
+ * 否定断言（「重启后不该再读到上一轮的日志」）的观察窗口是轮不掉的：
+ * 「睡两秒再看一眼」只能证明第二秒那一刻成立与否，期间抖过又回去了就漏掉。
+ * 持续采样把整个窗口都盖住：观察时长不变，比原来的单点检查更严。
+ */
+async function expectNever(
+  label: string,
+  predicate: () => boolean,
+  windowMs = 2000,
+  intervalMs = 50,
+): Promise<void> {
+  const deadline = Date.now() + windowMs;
+  while (Date.now() < deadline) {
+    if (predicate()) throw new Error(`不该出现的情况出现了：${label}`);
+    await new Promise((r) => setTimeout(r, intervalMs));
   }
 }
 
@@ -182,7 +224,8 @@ test('进程退出后 loginPhase 不应还显示 launching', { concurrency: fals
     writeFileSync(join(dir, 'launcher.bat'), '@echo off\r\necho NapCat Shell App Loading...\r\nexit /b 1\r\n');
     const proc = createNapCatProcess({ installDir: dir });
     await proc.start();
-    await new Promise((r) => setTimeout(r, 800));
+    // 等的是肯定条件「脚本真的退出了」：固定 sleep 在机器忙时会等不到。
+    await waitFor('脚本进程退出', () => proc.status().state === 'exited');
     const status = proc.status();
     assert.equal(status.state, 'exited');
     assert.notEqual(status.loginPhase, 'launching', '进程已退出，不该还显示「启动中」');
@@ -235,7 +278,13 @@ test('重新启动时清空上一轮日志，避免阶段推断被污染', { con
     writeFileSync(join(dir, 'launcher.bat'), '@echo off\r\necho QQ 登录成功\r\nexit /b 0\r\n');
     const proc = createNapCatProcess({ installDir: dir });
     await proc.start();
-    await new Promise((r) => setTimeout(r, 1200));
+    // 必须等到「已登录**且已退出**」：exit 事件里才做 flushLogBuffer()，
+    // 只等 logged_in 可能在上一轮还没收尾时就进入第二轮，前提就搭错了
+    // （那时 start() 会走「已在运行就直接回报」的分支，第二轮根本没启动）。
+    await waitFor('首轮报告登录成功并退出', () => {
+      const s = proc.status();
+      return s.state === 'exited' && s.loginPhase === 'logged_in';
+    });
     assert.equal(proc.status().loginPhase, 'logged_in');
 
     // 第二轮：换成一个完全静默的长命脚本
@@ -243,7 +292,17 @@ test('重新启动时清空上一轮日志，避免阶段推断被污染', { con
     // 导致面板不显示二维码，用户以为无需扫码。
     writeFileSync(join(dir, 'launcher.bat'), '@echo off\r\nping -n 600 127.0.0.1 > nul\r\n');
     await proc.start();
-    await new Promise((r) => setTimeout(r, 2000));
+    // 等进程真的跑起来（肯定条件），再用一个真实时间窗口盯住否定条件。
+    //
+    // 这里不用固定 sleep：旧日志在 doStart() 里 spawn 之前就被清空了，
+    // 所以「读不到上一轮的登录成功」就该立刻成立——等一个恒真条件没有意义。
+    // 但「迟到的旧日志 / 半行冲刷」属于异步路径，只在某一瞬间看一眼会漏，
+    // 所以改成在整个窗口里持续采样：时长与原来一致，覆盖比原来更全。
+    await waitFor('第二轮进程进入运行中', () => proc.status().state === 'running');
+    await expectNever(
+      '重启后仍读到上一轮的「登录成功」',
+      () => proc.status().loginPhase === 'logged_in',
+    );
 
     const status = proc.status();
     assert.equal(status.state, 'running');
@@ -251,6 +310,8 @@ test('重新启动时清空上一轮日志，避免阶段推断被污染', { con
     assert.equal(status.loginPhase, 'unknown');
 
     await proc.stop();
+    // 收尾等待：让 Windows 释放 .bat 的文件句柄，finally 里的 rmSync 才不至于失败。
+    // 不参与任何断言，保留固定 sleep。
     await new Promise((r) => setTimeout(r, 500));
   } finally {
     try {
@@ -318,7 +379,12 @@ test('能识别出 NapCat 拉起的 QQ 进程，并在停止时一并终止', { 
 
     const proc = createNapCatProcess({ installDir: dir });
     await proc.start();
-    await new Promise((r) => setTimeout(r, 3500));
+    // 两个条件一起等：心跳 300ms 写一次，而配套进程名单由后台每 700ms 采一轮，
+    // 只等心跳的话紧跟着的 spawnedAuxCount 断言会看到空名单。
+    await waitFor(
+      'QQ 已在写心跳并被识别为配套进程',
+      () => size() > 0 && proc.status().spawnedAuxCount >= 1,
+    );
 
     const before = size();
     assert.ok(before > 0, 'QQ 应该已经在写心跳');
@@ -331,6 +397,8 @@ test('能识别出 NapCat 拉起的 QQ 进程，并在停止时一并终止', { 
     );
 
     await proc.stop();
+    // 这两个 sleep 必须保留：断言的是「心跳**不再增长**」这种否定事实，
+    // 只有真的过一段时间才能观察到「没有变化」——轮询等不来「一直不成立」。
     await new Promise((r) => setTimeout(r, 3000));
     const mid = size();
     await new Promise((r) => setTimeout(r, 2500));
@@ -366,6 +434,8 @@ test('并发调用 start() 只会启动一个进程', { concurrency: false }, as
 
     const proc = createNapCatProcess({ installDir: dir });
     await Promise.all([proc.start(), proc.start(), proc.start()]);
+    // 必须保留固定 sleep：断言的是「只启动一次」这个否定事实，多余的启动只会在
+    // 之后才发生，观察窗口不能靠轮询缩短。
     await new Promise((r) => setTimeout(r, 2000));
 
     const launches = (() => {
@@ -379,6 +449,7 @@ test('并发调用 start() 只会启动一个进程', { concurrency: false }, as
     assert.equal(launches, 1, `并发 start() 应该只启动一次，实际启动了 ${String(launches)} 次`);
 
     await proc.stop();
+    // 收尾等待：让被 kill 的 cmd.exe 释放文件句柄，不参与断言。
     await new Promise((r) => setTimeout(r, 2000));
   } finally {
     try {
@@ -409,7 +480,11 @@ test('跨 chunk 的中文日志能被正确还原（不被切断）', { concurre
     );
     const proc = createNapCatProcess({ installDir: dir });
     await proc.start();
-    await new Promise((r) => setTimeout(r, 1500));
+    // 等关键句完整落到日志里（肯定条件）。日志一旦写进去就不会消失，
+    // 所以等到它之后，下面「不含 U+FFFD」的断言同样是确定的。
+    await waitFor('日志里出现扫码关键句', () =>
+      proc.status().logTail.join('\n').includes('请扫描下面的二维码'),
+    );
 
     const tail = proc.status().logTail.join('\n');
     assert.ok(
@@ -420,6 +495,7 @@ test('跨 chunk 的中文日志能被正确还原（不被切断）', { concurre
     assert.equal(proc.status().loginPhase, 'waiting_qrcode');
 
     await proc.stop();
+    // 收尾等待：让 Windows 释放 .bat 句柄，不参与断言。
     await new Promise((r) => setTimeout(r, 500));
   } finally {
     try {
@@ -502,7 +578,8 @@ test('cmd 按代码页输出导致 UTF-8 解码失败时，仍能认出中文关
 
     const proc = createNapCatProcess({ installDir: dir });
     await proc.start();
-    await new Promise((r) => setTimeout(r, 2000));
+    // 等阶段被推断出来（肯定条件）：固定 sleep 在机器忙时会太早。
+    await waitFor('识别到等待扫码阶段', () => proc.status().loginPhase === 'waiting_qrcode');
 
     assert.equal(
       proc.status().loginPhase,
@@ -511,6 +588,7 @@ test('cmd 按代码页输出导致 UTF-8 解码失败时，仍能认出中文关
     );
 
     await proc.stop();
+    // 收尾等待：让 Windows 释放 .bat 句柄，不参与断言。
     await new Promise((r) => setTimeout(r, 500));
   } finally {
     try {
@@ -530,22 +608,32 @@ test('stop() 不会让子进程变成孤儿（先杀进程树，再等退出）'
 
   if (process.platform !== 'win32') return;
 
-  const countNode = (): number => {
+  const dir = mkdtempSync(join(tmpdir(), 'qtaskdo-orphan-'));
+  const childJs = join(dir, 'child.js');
+  // 子进程把自己的 pid 写出来；断言只盯「这一个进程」。
+  //
+  // 原来这里数的是「全机器 node.exe 的个数」（tasklist 按 IMAGENAME 过滤），
+  // 那是必然漂的量：`node --test` 并行跑其它测试文件，进程随时增删，
+  // 实测出现过 actual 18 / expected 15 的误报 —— 断言因此随机变红。
+  // 盯本子进程的 pid 是确定量，也比数总数更贴近本用例的意图。
+  const pidFile = join(dir, 'child.pid');
+  const childPid = (): number | null => {
     try {
-      const out = execSync('tasklist /FI "IMAGENAME eq node.exe" /NH', { encoding: 'utf8' });
-      return (out.match(/node\.exe/g) || []).length;
+      const pid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+      return Number.isInteger(pid) && pid > 0 ? pid : null;
     } catch {
-      return -1;
+      return null;
     }
   };
 
-  const dir = mkdtempSync(join(tmpdir(), 'qtaskdo-orphan-'));
-  const childJs = join(dir, 'child.js');
   const proc = createNapCatProcess({ installDir: dir });
   try {
     // launcher 用 start 拉起一个独立的 node 子进程，然后自己也活着。
     // 若 stop() 先杀 cmd.exe 再 taskkill，这个子进程会变成孤儿继续跑。
-    writeFileSync(childJs, 'setTimeout(() => {}, 600000);\n');
+    writeFileSync(
+      childJs,
+      `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetTimeout(() => {}, 600000);\n`,
+    );
     writeFileSync(
       join(dir, 'launcher.bat'),
       [
@@ -556,17 +644,27 @@ test('stop() 不会让子进程变成孤儿（先杀进程树，再等退出）'
       ].join('\r\n'),
     );
 
-    const before = countNode();
     await proc.start();
-    await new Promise((r) => setTimeout(r, 2500));
-    assert.ok(countNode() > before, '子进程应该已经起来了');
+    // 等子进程真的起来（肯定条件）：它起来的第一件事就是写下自己的 pid。
+    await waitFor('子进程启动并写下 pid', () => {
+      const pid = childPid();
+      return pid !== null && isPidAlive(pid);
+    });
+    const childPidValue = childPid();
+    assert.ok(childPidValue !== null, '子进程应该把自己的 pid 写出来');
+    assert.ok(isPidAlive(childPidValue), '子进程应该已经起来了');
 
     await proc.stop();
-    await new Promise((r) => setTimeout(r, 2500));
+    // 等它真的消失（肯定条件）。原来是「睡 2500ms 再数 node.exe」，既慢又不准；
+    // 等「这个 pid 已死」既快又精确。
+    await waitFor(
+      '孤儿子进程被终止（stop() 应先杀进程树再等退出）',
+      () => !isPidAlive(childPidValue),
+    );
 
     assert.equal(
-      countNode(),
-      before,
+      isPidAlive(childPidValue),
+      false,
       'stop() 之后子进程仍在运行 —— 它成了孤儿（先杀 cmd.exe 再 taskkill 的顺序问题）',
     );
   } finally {
@@ -640,7 +738,12 @@ test('用系统 node 拉起的子进程也能通过父子链识别（不靠 exe 
 
     const proc = createNapCatProcess({ installDir: dir });
     await proc.start();
-    await new Promise((r) => setTimeout(r, 3500));
+    // 等父子链识别出子进程、且它已在写心跳（肯定条件）。
+    // 只等心跳不够：进程名单每 700ms 采一轮，下面的 spawnedAuxCount 断言会先看到空名单。
+    await waitFor(
+      '父子链识别出子进程且它在写心跳',
+      () => proc.status().spawnedAuxCount >= 1 && size() > 0,
+    );
 
     const st = proc.status();
     assert.ok(
@@ -655,6 +758,8 @@ test('用系统 node 拉起的子进程也能通过父子链识别（不靠 exe 
     assert.ok(before > 0, '子进程应已在写心跳');
 
     await proc.stop();
+    // 这两个 sleep 必须保留：断言的是「心跳**不再增长**」这种否定事实，
+    // 只有真的过一段时间才能观察到「没有变化」。
     await new Promise((r) => setTimeout(r, 3000));
     const mid = size();
     await new Promise((r) => setTimeout(r, 2500));
