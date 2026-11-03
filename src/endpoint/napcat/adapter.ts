@@ -1,6 +1,6 @@
 import { detectNapCat, describeStage, ensureOurClient, listAccounts, readWebuiInfo } from './setup.ts';
 import { createNapCatProcess, readQrcodeDataUrl, type NapCatProcess, type NapCatProcessStatus } from './process.ts';
-import type { ConfigureResult, NapCatSetup, NapCatStatusView } from '../web/api.ts';
+import type { ConfigureResult, NapCatSetup, NapCatStatusView } from '../../web/api.ts';
 
 /**
  * 把 setup.ts / process.ts 的纯函数组装成 API 层要的 `NapCatSetup`。

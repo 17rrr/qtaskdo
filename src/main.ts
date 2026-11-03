@@ -11,7 +11,7 @@ import { createScheduler } from './notify/scheduler.ts';
 import { createStatusTracker } from './web/api.ts';
 import { createWebServer } from './web/server.ts';
 import { createNapCatApi } from './onebot/api.ts';
-import { createNapCatSetup } from './napcat/adapter.ts';
+import { createNapCatSetup } from './endpoint/napcat/adapter.ts';
 import { resolve } from 'node:path';
 
 /**

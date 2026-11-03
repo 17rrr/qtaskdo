@@ -2,8 +2,8 @@ import type { Store, TodoFilter } from '../store/index.ts';
 import { TODO_PRIORITIES, TODO_STATUSES, type TodoPriority, type TodoStatus } from '../domain.ts';
 import { parseIso, toIsoWithOffset } from '../time.ts';
 import type { NapCatApi } from '../onebot/api.ts';
-import type { NapCatProcessStatus } from '../napcat/process.ts';
-import type { WebuiInfo } from '../napcat/setup.ts';
+import type { NapCatProcessStatus } from '../endpoint/napcat/process.ts';
+import type { WebuiInfo } from '../endpoint/types.ts';
 
 /**
  * 面板 JSON API 的路由与处理。

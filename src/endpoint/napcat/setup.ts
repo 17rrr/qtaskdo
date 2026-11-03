@@ -9,6 +9,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import type { WebuiInfo } from '../types.ts';
 
 /**
  * NapCat 检测与配置写入。
@@ -261,14 +262,6 @@ export function listAccounts(configDir: string | null): NapCatAccount[] {
     accounts.push({ qq: match[1], configPath: join(configDir, name) });
   }
   return accounts;
-}
-
-/** NapCat 自带 WebUI 的访问信息。它默认绑 0.0.0.0:6099，token 在 webui.json 里。 */
-export interface WebuiInfo {
-  /** 可直接打开的面板地址；host 已归一到回环地址，含 token 查询参数 */
-  url: string;
-  /** port 为 0 时官方语义是「禁用」，此时 url 为空串 */
-  enabled: boolean;
 }
 
 /**
