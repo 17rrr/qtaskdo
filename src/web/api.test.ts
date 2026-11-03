@@ -9,7 +9,7 @@ import {
 } from './api.ts';
 import { openStore, type Store } from '../store/index.ts';
 import type { NapCatApi } from '../onebot/api.ts';
-import type { NapCatSetup } from './api.ts';
+import type { EndpointAdapter, ProcessView } from '../endpoint/types.ts';
 
 const TZ = 'Asia/Shanghai';
 
@@ -18,11 +18,28 @@ function fakeNapCat(result: Awaited<ReturnType<NapCatApi['listGroups']>>): NapCa
   return { listGroups: () => Promise.resolve(result) };
 }
 
-/** NapCat 引导的桩：默认「未安装」，需要时由各用例覆盖 */
-function stubSetup(overrides: Partial<NapCatSetup> = {}): NapCatSetup {
+/** 没在跑的进程视图；用例只在需要「运行中」时覆盖 */
+function stoppedProcess(): ProcessView {
   return {
-    status: () => ({
-      stage: 'not_installed',
+    state: 'stopped',
+    pid: null,
+    startedAt: null,
+    exitCode: null,
+    loginPhase: { key: 'unknown', label: '未知' },
+    logTail: [],
+    hasQrcode: false,
+    spawnedAuxCount: 0,
+  };
+}
+
+/** NapCat 适配器的桩：默认「未安装」，需要时由各用例覆盖 */
+function stubSetup(overrides: Partial<EndpointAdapter> = {}): EndpointAdapter {
+  return {
+    id: 'napcat',
+    label: 'NapCat',
+    capabilities: { configure: true, control: true, qrcode: true, webui: true },
+    detect: () => ({
+      stage: { key: 'not_installed', label: '未检测到', severity: 'muted' },
       installDir: null,
       configDir: null,
       accounts: [],
@@ -31,33 +48,14 @@ function stubSetup(overrides: Partial<NapCatSetup> = {}): NapCatSetup {
       webui: null,
     }),
     configure: () => [],
-    processStatus: () => ({
-      state: 'stopped',
-      pid: null,
-      startedAt: null,
-      exitCode: null,
-      loginPhase: 'unknown',
-      logTail: [],
-      hasQrcode: false,
-      spawnedAuxCount: 0,
-    }),
-    controlProcess: () =>
-      Promise.resolve({
-        state: 'stopped',
-        pid: null,
-        startedAt: null,
-        exitCode: null,
-        loginPhase: 'unknown',
-        logTail: [],
-        hasQrcode: false,
-        spawnedAuxCount: 0,
-      }),
+    process: () => stoppedProcess(),
+    control: () => Promise.resolve(stoppedProcess()),
     qrcode: () => null,
     ...overrides,
   };
 }
 
-function deps(store?: Store, napcat: NapCatApi | null = null, setup?: NapCatSetup): ApiDeps {
+function deps(store?: Store, napcat: NapCatApi | null = null, setup?: EndpointAdapter): ApiDeps {
   const s = store ?? openStore({ dataDir: ':memory:' });
   s.migrate();
   const tracker = createStatusTracker(() => new Date('2025-10-27T10:00:00Z'));
@@ -554,8 +552,8 @@ test('未安装时写入配置返回 409 并说明原因，而不是 500', () =>
 
 test('没有账号配置时写入返回 409 no_account', () => {
   const setup = stubSetup({
-    status: () => ({
-      stage: 'no_account',
+    detect: () => ({
+      stage: { key: 'no_account', label: '待登录', severity: 'warn' },
       installDir: '/napcat',
       configDir: '/napcat/config',
       accounts: [],
@@ -574,20 +572,22 @@ test('没有账号配置时写入返回 409 no_account', () => {
 test('写入成功时返回结果与新阶段，前端不必再请求一次', () => {
   let configured = false;
   const setup = stubSetup({
-    status: () => ({
-      stage: configured ? 'configured_offline' : 'not_configured',
+    detect: () => ({
+      stage: configured
+        ? { key: 'configured_offline', label: '待连接', severity: 'warn' }
+        : { key: 'not_configured', label: '待配置', severity: 'warn' },
       installDir: '/napcat',
       configDir: '/napcat/config',
-      accounts: [{ qq: '123456', configPath: '/napcat/config/onebot11_123456.json' }],
+      accounts: [{ id: '123456', configPath: '/napcat/config/onebot11_123456.json' }],
       hint: 'ok',
       targetUrl: 'ws://127.0.0.1:16700',
       webui: null,
     }),
-    configure: (qq) => {
+    configure: (account) => {
       configured = true;
       return [
         {
-          qq: qq ?? '123456',
+          account: account ?? '123456',
           configPath: '/napcat/config/onebot11_123456.json',
           changed: true,
           backupPath: '/napcat/config/onebot11_123456.json.bak',
@@ -614,21 +614,21 @@ test('写入成功时返回结果与新阶段，前端不必再请求一次', ()
 test('指定 qq 时只作用于该账号', () => {
   const seen: Array<string | null> = [];
   const setup = stubSetup({
-    status: () => ({
-      stage: 'not_configured',
+    detect: () => ({
+      stage: { key: 'not_configured', label: '待配置', severity: 'warn' },
       installDir: '/napcat',
       configDir: '/napcat/config',
       accounts: [
-        { qq: '111', configPath: '/c/onebot11_111.json' },
-        { qq: '222', configPath: '/c/onebot11_222.json' },
+        { id: '111', configPath: '/c/onebot11_111.json' },
+        { id: '222', configPath: '/c/onebot11_222.json' },
       ],
       hint: 'ok',
       targetUrl: 'ws://127.0.0.1:16700',
       webui: null,
     }),
-    configure: (qq) => {
-      seen.push(qq);
-      return [{ qq: qq ?? '', configPath: '/c/x.json', changed: true, backupPath: null, error: null }];
+    configure: (account) => {
+      seen.push(account);
+      return [{ account: account ?? '', configPath: '/c/x.json', changed: true, backupPath: null, error: null }];
     },
   });
   const d = deps(undefined, null, setup);
@@ -653,17 +653,17 @@ test('qq 非法时返回 400，不去碰文件', () => {
 
 test('全部账号写入失败时返回 500 并逐条给出原因', () => {
   const setup = stubSetup({
-    status: () => ({
-      stage: 'not_configured',
+    detect: () => ({
+      stage: { key: 'not_configured', label: '待配置', severity: 'warn' },
       installDir: '/napcat',
       configDir: '/napcat/config',
-      accounts: [{ qq: '111', configPath: '/c/onebot11_111.json' }],
+      accounts: [{ id: '111', configPath: '/c/onebot11_111.json' }],
       hint: 'ok',
       targetUrl: 'ws://127.0.0.1:16700',
       webui: null,
     }),
     configure: () => [
-      { qq: '111', configPath: '/c/onebot11_111.json', changed: false, backupPath: null, error: '磁盘只读' },
+      { account: '111', configPath: '/c/onebot11_111.json', changed: false, backupPath: null, error: '磁盘只读' },
     ],
   });
   const d = deps(undefined, null, setup);
@@ -677,11 +677,11 @@ test('全部账号写入失败时返回 500 并逐条给出原因', () => {
 
 test('配置抛异常时返回 500 而不是让进程崩掉', () => {
   const setup = stubSetup({
-    status: () => ({
-      stage: 'not_configured',
+    detect: () => ({
+      stage: { key: 'not_configured', label: '待配置', severity: 'warn' },
       installDir: '/napcat',
       configDir: '/napcat/config',
-      accounts: [{ qq: '111', configPath: '/c/onebot11_111.json' }],
+      accounts: [{ id: '111', configPath: '/c/onebot11_111.json' }],
       hint: 'ok',
       targetUrl: 'ws://127.0.0.1:16700',
       webui: null,
@@ -705,24 +705,24 @@ test('写入接口不接受 GET', () => {
 
 test('写入配置后若 NapCat 正在运行，提示需要重启才生效', () => {
   const setup = stubSetup({
-    status: () => ({
-      stage: 'not_configured',
+    detect: () => ({
+      stage: { key: 'not_configured', label: '待配置', severity: 'warn' },
       installDir: '/napcat',
       configDir: '/napcat/config',
-      accounts: [{ qq: '111', configPath: '/c/onebot11_111.json' }],
+      accounts: [{ id: '111', configPath: '/c/onebot11_111.json' }],
       hint: 'ok',
       targetUrl: 'ws://127.0.0.1:16700',
       webui: null,
     }),
     configure: () => [
-      { qq: '111', configPath: '/c/onebot11_111.json', changed: true, backupPath: '/c/x.bak', error: null },
+      { account: '111', configPath: '/c/onebot11_111.json', changed: true, backupPath: '/c/x.bak', error: null },
     ],
-    processStatus: () => ({
+    process: () => ({
       state: 'running',
       pid: 1234,
-      startedAt: '2026-10-27T00:00:00.000Z',
+      startedAt: Date.parse('2026-10-27T00:00:00.000Z'),
       exitCode: null,
-      loginPhase: 'waiting_qrcode',
+      loginPhase: { key: 'waiting_qrcode', label: '等待扫码' },
       logTail: [],
       hasQrcode: false,
       spawnedAuxCount: 1,
@@ -740,24 +740,24 @@ test('写入配置后若 NapCat 正在运行，提示需要重启才生效', () 
 
 test('NapCat 没在运行时，写入配置后提示启动即可', () => {
   const setup = stubSetup({
-    status: () => ({
-      stage: 'not_configured',
+    detect: () => ({
+      stage: { key: 'not_configured', label: '待配置', severity: 'warn' },
       installDir: '/napcat',
       configDir: '/napcat/config',
-      accounts: [{ qq: '111', configPath: '/c/onebot11_111.json' }],
+      accounts: [{ id: '111', configPath: '/c/onebot11_111.json' }],
       hint: 'ok',
       targetUrl: 'ws://127.0.0.1:16700',
       webui: null,
     }),
     configure: () => [
-      { qq: '111', configPath: '/c/onebot11_111.json', changed: true, backupPath: null, error: null },
+      { account: '111', configPath: '/c/onebot11_111.json', changed: true, backupPath: null, error: null },
     ],
-    processStatus: () => ({
+    process: () => ({
       state: 'stopped',
       pid: null,
       startedAt: null,
       exitCode: null,
-      loginPhase: 'unknown',
+      loginPhase: { key: 'unknown', label: '未知' },
       logTail: [],
       hasQrcode: false,
       spawnedAuxCount: 0,
@@ -773,12 +773,12 @@ test('NapCat 没在运行时，写入配置后提示启动即可', () => {
 
 test('安装目录消失后仍然能停止 NapCat（不能被 not_installed 拦住）', async () => {
   // 场景：NapCat 在跑，但它的目录被移动/重命名了。
-  // 此时 status() 报 not_installed，可进程还在。
+  // 此时 detect() 报 not_installed，可进程还在。
   // 若停止也被拦成 409，用户就永远停不掉它 —— 面板报错，任务管理器里进程还在。
   let stopped = false;
   const setup = stubSetup({
-    status: () => ({
-      stage: 'not_installed',
+    detect: () => ({
+      stage: { key: 'not_installed', label: '未检测到', severity: 'muted' },
       installDir: null,
       configDir: null,
       accounts: [],
@@ -786,14 +786,14 @@ test('安装目录消失后仍然能停止 NapCat（不能被 not_installed 拦�
       targetUrl: 'ws://127.0.0.1:16700',
       webui: null,
     }),
-    controlProcess: (action) => {
+    control: (action) => {
       if (action === 'stop') stopped = true;
       return Promise.resolve({
         state: 'stopped',
         pid: null,
         startedAt: null,
         exitCode: null,
-        loginPhase: 'unknown',
+        loginPhase: { key: 'unknown', label: '未知' },
         logTail: [],
         hasQrcode: false,
         spawnedAuxCount: 0,
@@ -810,8 +810,8 @@ test('安装目录消失后仍然能停止 NapCat（不能被 not_installed 拦�
 
 test('安装目录不存在时仍然拒绝启动', async () => {
   const setup = stubSetup({
-    status: () => ({
-      stage: 'not_installed',
+    detect: () => ({
+      stage: { key: 'not_installed', label: '未检测到', severity: 'muted' },
       installDir: null,
       configDir: null,
       accounts: [],
@@ -828,11 +828,11 @@ test('安装目录不存在时仍然拒绝启动', async () => {
 
 test('GET /api/napcat 带上 NapCat WebUI 地址', () => {
   const setup = stubSetup({
-    status: () => ({
-      stage: 'not_configured',
+    detect: () => ({
+      stage: { key: 'not_configured', label: '待配置', severity: 'warn' },
       installDir: '/napcat',
       configDir: '/napcat/config',
-      accounts: [{ qq: '123456', configPath: '/napcat/config/onebot11_123456.json' }],
+      accounts: [{ id: '123456', configPath: '/napcat/config/onebot11_123456.json' }],
       hint: '点下面写入配置',
       targetUrl: 'ws://127.0.0.1:16700',
       webui: { url: 'http://127.0.0.1:6099/webui?token=t', enabled: true },

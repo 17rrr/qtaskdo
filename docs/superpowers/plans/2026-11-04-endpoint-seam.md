@@ -385,7 +385,9 @@ const NAPCAT_CAPABILITIES: Capabilities = {
       return {
         state: raw.state,
         pid: raw.pid,
-        startedAt: raw.startedAt,
+        startedAt: raw.startedAt === null ? null : Date.parse(raw.startedAt),
+        // 注意：NapCat 内部给的是 ISO8601 字符串，接缝用 epoch ms。不在这里转换
+        // 会出现类型错误，并且把一个厂商的序列化约定渗到接口里。
         exitCode: raw.exitCode,
         logTail: raw.logTail,
         loginPhase: { key: raw.loginPhase, label: LOGIN_PHASES[raw.loginPhase] },

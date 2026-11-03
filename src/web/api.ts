@@ -2,8 +2,12 @@ import type { Store, TodoFilter } from '../store/index.ts';
 import { TODO_PRIORITIES, TODO_STATUSES, type TodoPriority, type TodoStatus } from '../domain.ts';
 import { parseIso, toIsoWithOffset } from '../time.ts';
 import type { NapCatApi } from '../onebot/api.ts';
-import type { NapCatProcessStatus } from '../endpoint/napcat/process.ts';
-import type { WebuiInfo } from '../endpoint/types.ts';
+import type {
+  ConfigureResult,
+  EndpointAdapter,
+  EndpointStatusView,
+  ProcessView,
+} from '../endpoint/types.ts';
 
 /**
  * 面板 JSON API 的路由与处理。
@@ -57,48 +61,6 @@ export interface RuntimeStatus {
   now: string;
 }
 
-/**
- * NapCat 引导：检测与配置写入。
- *
- * 由 main 提供实现，把「文件系统探测」与「HTTP 层」隔开：
- * 这样 API 层只做参数校验与响应，探测逻辑可以单测。
- */
-export interface NapCatSetup {
-  /** 当前阶段、已发现的账号、下一步指引 */
-  status(): NapCatStatusView;
-  /** 把一个账号的配置写成指向本程序；不指定 qq 时作用于全部账号 */
-  configure(qq: string | null): ConfigureResult[];
-  /** NapCat 进程状态（含登录阶段与日志尾巴） */
-  processStatus(): NapCatProcessStatus;
-  /** 启动或停止 NapCat 进程 */
-  controlProcess(action: 'start' | 'stop'): Promise<NapCatProcessStatus>;
-  /** 读取登录二维码为 data URL；没有则 null */
-  qrcode(): string | null;
-}
-
-export interface NapCatStatusView {
-  stage: string;
-  installDir: string | null;
-  configDir: string | null;
-  accounts: Array<{ qq: string; configPath: string }>;
-  hint: string;
-  /** 本程序期望 NapCat 连的地址，面板要显示给用户看 */
-  targetUrl: string;
-  /**
-   * NapCat 自带 WebUI 的访问地址。面板读不到 qrcode.png 时用它兜底扫码。
-   * 没有 webui.json（或 NapCat 禁用了 WebUI）时为 null。
-   */
-  webui: WebuiInfo | null;
-}
-
-export interface ConfigureResult {
-  qq: string;
-  configPath: string;
-  changed: boolean;
-  backupPath: string | null;
-  error: string | null;
-}
-
 export interface ApiDeps {
   store: Store;
   timeZone: string;
@@ -109,8 +71,13 @@ export interface ApiDeps {
    * null 表示未配置 NapCat HTTP API，面板退化为手工输入群号。
    */
   napcat: NapCatApi | null;
-  /** NapCat 安装引导 */
-  napcatSetup: NapCatSetup;
+  /**
+   * NapCat 安装引导，由 main 提供实现（EndpointAdapter）。
+   *
+   * 拿的是接缝的通用形状，API 层不再认识 NapCat 的字段名；
+   * 面板改造完成前，下面的「临时兼容层」把它翻译成面板现在读的旧 JSON。
+   */
+  napcatSetup: EndpointAdapter;
 }
 
 const MAX_LIMIT = 500;
@@ -182,7 +149,7 @@ export function handleApiRequest(
   // /api/napcat：NapCat 引导（检测 / 写入配置 / 进程控制）。只操作配置与进程，不下载不打包。
   if (resource === 'napcat') {
     if (idPart === undefined || idPart === 'status') {
-      if (method === 'GET') return json(200, deps.napcatSetup.status());
+      if (method === 'GET') return json(200, legacyStatusView(deps.napcatSetup.detect()));
       return json(405, { error: 'method_not_allowed' });
     }
     if (idPart === 'configure') {
@@ -191,7 +158,7 @@ export function handleApiRequest(
     }
     // /api/napcat/process：GET 查进程状态，POST 启动/停止
     if (idPart === 'process') {
-      if (method === 'GET') return json(200, deps.napcatSetup.processStatus());
+      if (method === 'GET') return json(200, legacyProcessView(deps.napcatSetup.process()));
       if (method === 'POST') return controlProcess(request, deps);
       return json(405, { error: 'method_not_allowed' });
     }
@@ -258,6 +225,59 @@ export function handleApiRequest(
   return json(404, { error: 'not_found' });
 }
 
+// ── 临时兼容层（Task 5 删除）────────────────────────────────
+//
+// 接缝已经改成通用形状：stage 是 { key, label, severity }、账号键叫 id、
+// loginPhase 是 { key, label }。但面板（public/app.js）还按旧的 NapCat JSON
+// 渲染：stage 是字符串、账号键叫 qq、loginPhase 是字符串、startedAt 是 ISO 字符串。
+//
+// 本任务不动面板，于是在这里把新形状翻译回旧形状，保证应用每一步都能跑。
+// Task 5 把面板改成按 capabilities + stage 渲染后，这一段（三个函数）整体删掉，
+// 路由直接返回 adapter 的视图。
+
+/** 新状态视图 → 面板现在读的旧 JSON。 */
+function legacyStatusView(view: EndpointStatusView) {
+  return {
+    stage: view.stage.key,
+    installDir: view.installDir,
+    configDir: view.configDir,
+    accounts: view.accounts.map((a) => ({ qq: a.id, configPath: a.configPath })),
+    hint: view.hint,
+    targetUrl: view.targetUrl,
+    webui: view.webui,
+  };
+}
+
+/**
+ * 新进程视图 → 旧 JSON。
+ *
+ * loginPhase 回退成 'unknown'：NapCat 总给得出阶段，但接缝允许 null
+ * （SnowLuma 没有登录阶段这个概念），而面板只认识那六个字符串。
+ */
+function legacyProcessView(view: ProcessView) {
+  return {
+    state: view.state,
+    pid: view.pid,
+    startedAt: view.startedAt === null ? null : new Date(view.startedAt).toISOString(),
+    exitCode: view.exitCode,
+    loginPhase: view.loginPhase?.key ?? 'unknown',
+    logTail: view.logTail,
+    hasQrcode: view.hasQrcode,
+    spawnedAuxCount: view.spawnedAuxCount,
+  };
+}
+
+/** 写入结果里的 account → qq。面板用 qq 拼「哪个号失败」的提示。 */
+function legacyConfigureResults(results: ConfigureResult[]) {
+  return results.map((r) => ({
+    qq: r.account,
+    configPath: r.configPath,
+    changed: r.changed,
+    backupPath: r.backupPath,
+    error: r.error,
+  }));
+}
+
 /** 把 NapCat 的 WS 配置写成指向本程序。 */
 function configureNapCat(request: ApiRequest, deps: ApiDeps): ApiResponse {
   // qq 可选：不传则作用于所有已发现账号（多数人只有一个号）
@@ -272,46 +292,47 @@ function configureNapCat(request: ApiRequest, deps: ApiDeps): ApiResponse {
     }
   }
 
-  const view = deps.napcatSetup.status();
-  if (view.stage === 'not_installed') {
+  const view = deps.napcatSetup.detect();
+  if (view.stage.key === 'not_installed') {
     return json(409, {
       error: 'napcat_not_installed',
       message: view.hint,
     });
   }
-  if (view.stage === 'no_account') {
+  if (view.stage.key === 'no_account') {
     return json(409, {
       error: 'no_account',
       message: view.hint,
     });
   }
 
-  let results: ConfigureResult[];
+  let configured: ConfigureResult[];
   try {
-    results = deps.napcatSetup.configure(qq);
+    configured = deps.napcatSetup.configure(qq);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return json(500, { error: 'configure_failed', message });
   }
 
-  if (results.length === 0) {
+  if (configured.length === 0) {
     return json(404, { error: 'account_not_found', message: '没有找到匹配的账号配置' });
   }
 
-  const failed = results.filter((r) => r.error !== null);
-  if (failed.length === results.length) {
+  const failed = configured.filter((r) => r.error !== null);
+  const results = legacyConfigureResults(configured);
+  if (failed.length === configured.length) {
     return json(500, { error: 'configure_failed', results });
   }
 
   // NapCat 不会热加载配置文件。写完配置如果它正在跑，用户看到的状态仍然是
   // 「未连接」，会以为没写成功。明确告诉他要重启。
-  const processState = deps.napcatSetup.processStatus().state;
+  const processState = deps.napcatSetup.process().state;
   const running = processState === 'running' || processState === 'starting';
-  const changedCount = results.filter((r) => r.changed).length;
+  const changedCount = configured.filter((r) => r.changed).length;
 
   return json(200, {
     results,
-    status: deps.napcatSetup.status(),
+    status: legacyStatusView(deps.napcatSetup.detect()),
     // changed 表示配置确实变了，需要 NapCat 重启才生效
     changed: changedCount > 0,
     // napcatRunning 表示它此刻正在运行
@@ -338,19 +359,19 @@ async function controlProcess(request: ApiRequest, deps: ApiDeps): Promise<ApiRe
   // 守卫只拦「启动」：没装 NapCat 时当然启动不了。
   //
   // 但**停止不能拦**。安装目录可能在 NapCat 运行期间被移动/重命名（升级、手工整理），
-  // 此时 status() 报 not_installed，可进程还在跑。若这里也拦，
+  // 此时 detect() 报 not_installed，可进程还在跑。若这里也拦，
   // 用户就再也停不掉它了 —— 面板显示 409，任务管理器里进程还在。
   // 实测过这条死路：GET /api/napcat/process 报 running，POST 停止却 409。
   if (action === 'start') {
-    const view = deps.napcatSetup.status();
-    if (view.stage === 'not_installed') {
+    const view = deps.napcatSetup.detect();
+    if (view.stage.key === 'not_installed') {
       return json(409, { error: 'napcat_not_installed', message: view.hint });
     }
   }
 
   try {
-    const status = await deps.napcatSetup.controlProcess(action);
-    return json(200, status);
+    const view = await deps.napcatSetup.control(action);
+    return json(200, legacyProcessView(view));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return json(500, { error: 'process_control_failed', message });

@@ -41,8 +41,11 @@ async function start(options: { password?: string | null; staticDir?: string } =
       timeZone: TZ,
       napcat: null,
       napcatSetup: {
-        status: () => ({
-          stage: 'not_installed',
+        id: 'napcat',
+        label: 'NapCat',
+        capabilities: { configure: true, control: true, qrcode: true, webui: true },
+        detect: () => ({
+          stage: { key: 'not_installed', label: '未检测到', severity: 'muted' },
           installDir: null,
           configDir: null,
           accounts: [],
@@ -51,23 +54,23 @@ async function start(options: { password?: string | null; staticDir?: string } =
           webui: null,
         }),
         configure: () => [],
-        processStatus: () => ({
+        process: () => ({
           state: 'stopped',
           pid: null,
           startedAt: null,
           exitCode: null,
-          loginPhase: 'unknown',
+          loginPhase: { key: 'unknown', label: '未知' },
           logTail: [],
           hasQrcode: false,
           spawnedAuxCount: 0,
         }),
-        controlProcess: () =>
+        control: () =>
           Promise.resolve({
             state: 'stopped',
             pid: null,
             startedAt: null,
             exitCode: null,
-            loginPhase: 'unknown',
+            loginPhase: { key: 'unknown', label: '未知' },
             logTail: [],
             hasQrcode: false,
             spawnedAuxCount: 0,
