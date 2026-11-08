@@ -242,6 +242,16 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
         throw new Error('unsupported protocol');
       }
+      // Cookie 会随请求发出。非回环地址必须用 https，否则会话凭据会明文过网。
+      if (parsed.protocol === 'http:') {
+        const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+        const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+        if (!isLoopback) {
+          errors.push(
+            '配置 CHAOXING_BASE_URL 使用明文 http 时只允许回环地址（127.0.0.1 / localhost / ::1），其余必须用 https',
+          );
+        }
+      }
       if (
         parsed.username !== '' ||
         parsed.password !== '' ||

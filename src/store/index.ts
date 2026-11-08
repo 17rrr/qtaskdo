@@ -86,6 +86,10 @@ export interface TodoPatch {
   needsReview?: boolean;
   notifiedAt?: string | null;
   dueNotifiedAt?: string | null;
+  /** 来源元信息可由同步器在平台内容变化时更新；sourceKind / sourceMessageId 是身份，不可改。 */
+  sourceSenderName?: string | null;
+  sourceSnippet?: string | null;
+  sourceUrl?: string | null;
 }
 
 const SCHEMA_VERSION = 3;
@@ -574,6 +578,9 @@ function rowToTodo(row: TodoRow): Todo {
       if (patch.needsReview !== undefined) set('needs_review', patch.needsReview ? 1 : 0);
       if (patch.notifiedAt !== undefined) set('notified_at', patch.notifiedAt);
       if (patch.dueNotifiedAt !== undefined) set('due_notified_at', patch.dueNotifiedAt);
+      if (patch.sourceSenderName !== undefined) set('source_sender_name', patch.sourceSenderName);
+      if (patch.sourceSnippet !== undefined) set('source_snippet', patch.sourceSnippet);
+      if (patch.sourceUrl !== undefined) set('source_url', patch.sourceUrl);
 
       if (assignments.length === 0) return store.getTodo(id);
 

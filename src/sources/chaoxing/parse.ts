@@ -84,23 +84,28 @@ function readAttribute(tag: string, name: string): string | null {
   return value === '' ? null : value;
 }
 
-/** 取指定标签的文本；classHint 存在时要求 class 里包含它。 */
+/**
+ * 取指定标签的文本；classHint 存在时要求它是 class 里**独立的 token**。
+ *
+ * 不能用子串匹配：`class="from-tip"` 会错误命中 `fr`，`class="timeout"` 会错误
+ * 命中 `time`，进而把别的文本当成截止时间。
+ */
 function textOfElement(
   html: string,
   tagName: string,
   classHint: string | null = null,
 ): string | null {
-  const pattern =
-    classHint === null
-      ? new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'i')
-      : new RegExp(
-          `<${tagName}\\b[^>]*class\\s*=\\s*["'][^"']*${escapeRegExp(classHint)}[^"']*["'][^>]*>([\\s\\S]*?)<\\/${tagName}>`,
-          'i',
-        );
-  const match = pattern.exec(html);
-  if (match === null || match[1] === undefined) return null;
-  const text = cleanHtmlText(match[1]);
-  return text === '' ? null : text;
+  const pattern = new RegExp(`<${tagName}\\b([^>]*)>([\\s\\S]*?)<\\/${tagName}>`, 'gi');
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(html)) !== null) {
+    if (classHint !== null) {
+      const className = readAttribute(`<${tagName}${match[1] ?? ''}>`, 'class') ?? '';
+      if (!className.split(/\s+/).includes(classHint)) continue;
+    }
+    const text = cleanHtmlText(match[2] ?? '');
+    if (text !== '') return text;
+  }
+  return null;
 }
 
 /**
@@ -185,15 +190,22 @@ export function parseDeadlineLabel(
     const minute = Number(monthDay[4]);
     if (!isValidWallClock(2000, month, day, hour, minute)) return null;
 
-    const currentYear = wallClockAt(now, timeZone).year;
-    let instant = instantIfValid(currentYear, month, day, hour, minute, timeZone);
+    const current = wallClockAt(now, timeZone);
+    let instant = instantIfValid(current.year, month, day, hour, minute, timeZone);
     if (instant === null) return null;
 
-    // 学习通常把「1 月 5 日」写在没有年份的截止文案里。若按今年算出来
-    // 已经比现在早了一个月以上，几乎可以确定是明年的截止时间。
+    // 只在跨年边界做年份推断：现在是 11/12 月、文案是 1/2 月，且按今年算已经
+    // 过去一段时间 → 几乎可以确定是明年的截止时间。
+    //
+    // 不能对任意「一个月前的日期」都加一年：10 月 5 日的历史作业会被推成明年，
+    // 从「已过期、跳过」变成「11 个月后到期」，比不推断更糟。
     const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
-    if (instant.getTime() < now.getTime() - thirtyDaysMs) {
-      instant = instantIfValid(currentYear + 1, month, day, hour, minute, timeZone);
+    if (
+      instant.getTime() < now.getTime() - thirtyDaysMs &&
+      month <= 2 &&
+      current.month >= 11
+    ) {
+      instant = instantIfValid(current.year + 1, month, day, hour, minute, timeZone);
       if (instant === null) return null;
     }
     return toIsoWithOffset(instant, timeZone);
@@ -245,41 +257,72 @@ function toIsoIfValid(
   return instant === null ? null : toIsoWithOffset(instant, timeZone);
 }
 
-/** 只接受 chaoxing.com 的 https 链接，避免把 javascript:/外部域写进待办。 */
+/**
+ * 只接受 chaoxing.com 或配置基址所在主机的链接，避免把 javascript:/外部域写进待办。
+ *
+ * 允许配置基址是为了校园镜像/测试端点；基址是 https 时链接也必须是 https，
+ * 基址是 http（仅回环测试）时才允许 http，避免 Cookie 来源页面把链接降级。
+ */
 export function normalizeAssignmentUrl(
   raw: string,
   baseUrl: string = DEFAULT_BASE_URL,
 ): string | null {
+  let base: URL;
   let parsed: URL;
   try {
-    parsed = new URL(decodeHtmlEntities(raw), baseUrl);
+    base = new URL(baseUrl);
+    parsed = new URL(decodeHtmlEntities(raw), base);
   } catch {
     return null;
   }
-  if (parsed.protocol !== 'https:') return null;
+
+  const httpsAllowed = parsed.protocol === 'https:';
+  const httpAllowedForBase = base.protocol === 'http:' && parsed.protocol === 'http:';
+  if (!httpsAllowed && !httpAllowedForBase) return null;
+
   const host = parsed.hostname.toLowerCase();
-  if (host !== 'chaoxing.com' && !host.endsWith('.chaoxing.com')) return null;
+  const baseHost = base.hostname.toLowerCase();
+  if (host !== baseHost && host !== 'chaoxing.com' && !host.endsWith('.chaoxing.com')) {
+    return null;
+  }
   return parsed.toString();
 }
 
-/** 从详情页 URL 里取稳定的作业 ID；取不到时退回完整 URL。 */
+/** 从详情页 URL 里取稳定的作业 ID；空值不能当 ID，取不到时退回完整 URL。 */
 function externalIdOf(url: URL): string {
-  return (
-    url.searchParams.get('workId') ??
-    url.searchParams.get('workid') ??
-    url.searchParams.get('taskrefId') ??
-    url.searchParams.get('taskrefid') ??
-    url.toString()
+  const candidates = [
+    url.searchParams.get('workId'),
+    url.searchParams.get('workid'),
+    url.searchParams.get('taskrefId'),
+    url.searchParams.get('taskrefid'),
+  ];
+  const id = candidates.find(
+    (value): value is string => value !== null && value.trim() !== '',
   );
+  return id ?? url.toString();
 }
 
-function findStatusLabel(inner: string): string {
+/**
+ * 状态文案识别。
+ *
+ * 优先读带 class="status" 的元素。部分版本没有这个 class，只能在整段文本里找
+ * 状态词——此时必须先把标题、课程名、截止文案剔掉，否则标题里的「已提交材料
+ * 补充说明」会把一条未交作业错误地判成已提交。
+ */
+function findStatusLabel(
+  inner: string,
+  title: string,
+  courseName: string | null,
+  deadlineLabel: string | null,
+): string {
   const direct = textOfElement(inner, 'p', 'status') ?? textOfElement(inner, 'span', 'status');
   if (direct !== null) return direct;
 
-  // 部分版本不带 class="status"，状态只是 div 里的一行文本。
+  let text = cleanHtmlText(inner).split(title).join(' ');
+  if (courseName !== null) text = text.split(`《${courseName}》`).join(' ');
+  if (deadlineLabel !== null) text = text.split(deadlineLabel).join(' ');
+
   // 按「先具体、后宽泛」的顺序找，避免「已提交」被「提交」抢先。
-  const text = cleanHtmlText(inner);
   const candidates = [
     '未提交',
     '未交',
@@ -300,6 +343,25 @@ function findStatusLabel(inner: string): string {
     '未开始',
   ];
   return candidates.find((candidate) => text.includes(candidate)) ?? '';
+}
+
+/**
+ * 课程名优先从只包含《…》的 span 取；没有这样的 span 时，从去掉标题后的文本找。
+ * 标题本身可能带书名号（如「《水浒传》读后感」），直接取第一个《…》会认错课程。
+ */
+function courseNameOf(inner: string, title: string): string | null {
+  const spanPattern = /<span\b[^>]*>([\s\S]*?)<\/span>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = spanPattern.exec(inner)) !== null) {
+    const text = cleanHtmlText(match[1] ?? '');
+    const course = /^《([^》]+)》$/.exec(text);
+    const name = course?.[1]?.trim();
+    if (name !== undefined && name !== '') return name;
+  }
+
+  const withoutTitle = cleanHtmlText(inner).split(title).join(' ');
+  const course = /《([^》]+)》/.exec(withoutTitle);
+  return course?.[1]?.trim() || null;
 }
 
 interface ParseItemOptions {
@@ -333,21 +395,20 @@ function parseItem(
   }
 
   const url = new URL(normalizedUrl);
-  const statusLabel = findStatusLabel(inner);
-  let status = normalizeStatus(statusLabel);
-  // 已完成作业的图标是绿色 tag；状态文案缺失时用它兜底。
-  if (status === 'unknown' && /icon-zy-g/.test(inner)) status = 'completed';
-
-  const courseMatch = /《([^》]+)》/.exec(cleanHtmlText(inner));
+  const courseName = courseNameOf(inner, title);
   const deadlineLabel =
     textOfElement(inner, 'span', 'fr') ??
     textOfElement(inner, 'div', 'time') ??
     textOfElement(inner, 'p', 'time');
+  const statusLabel = findStatusLabel(inner, title, courseName, deadlineLabel);
+  let status = normalizeStatus(statusLabel);
+  // 已完成作业的图标是绿色 tag；状态文案缺失时用它兜底。
+  if (status === 'unknown' && /icon-zy-g/.test(inner)) status = 'completed';
 
   return {
     externalId: externalIdOf(url),
     title,
-    courseName: courseMatch?.[1]?.trim() || null,
+    courseName,
     courseId: url.searchParams.get('courseId') ?? url.searchParams.get('courseid'),
     classId:
       url.searchParams.get('classId') ??

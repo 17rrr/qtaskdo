@@ -218,6 +218,16 @@ test('学习通基址不能带查询串或账号信息', () => {
   }
 });
 
+test('学习通非回环地址不能用明文 http（Cookie 会明文过网）', () => {
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    CHAOXING_COOKIE: 'UID=1',
+    CHAOXING_BASE_URL: 'http://mooc1.chaoxing.com',
+  });
+  assert.equal(config, null);
+  assert.ok(errors.some((e) => e.includes('CHAOXING_BASE_URL')));
+});
+
 test('学习通 Cookie 出现控制字符时拒绝启动', () => {
   const { config, errors } = loadConfig({
     ...VALID_ENV,

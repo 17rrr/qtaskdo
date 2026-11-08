@@ -128,11 +128,13 @@ test('绝对截止时间：完整日期与缺年份日期', () => {
   );
 });
 
-test('缺年份日期跨年时加一年', () => {
+test('缺年份日期跨年时加一年，但久远的历史日期不加', () => {
   assert.equal(
     parseDeadlineLabel('01-05 09:00', new Date('2026-12-20T12:00:00+08:00'), TZ),
     '2027-01-05T09:00:00+08:00',
   );
+  // 11 月看 10 月的日期：这是历史作业，不能推成明年。
+  assert.equal(parseDeadlineLabel('10-05 09:00', NOW, TZ), '2026-10-05T09:00:00+08:00');
 });
 
 test('相对截止时间支持天、小时、分钟，以及「剩余时间/约」前缀', () => {
@@ -162,12 +164,80 @@ test('HTML 实体被解码，避免把 &amp; 写进标题', () => {
   assert.equal(decodeHtmlEntities('&#39;x&#x27;'), "'x'");
 });
 
-test('只接受 chaoxing.com 的 https 链接', () => {
+test('只接受 chaoxing.com 或配置基址的 https 链接', () => {
   assert.ok(normalizeAssignmentUrl('https://mooc1.chaoxing.com/a'));
   assert.ok(normalizeAssignmentUrl('https://mooc-ans.chaoxing.com/a'));
   assert.equal(normalizeAssignmentUrl('http://mooc1.chaoxing.com/a'), null);
   assert.equal(normalizeAssignmentUrl('https://evil.example.com/a'), null);
   assert.equal(normalizeAssignmentUrl('javascript:alert(1)'), null);
+
+  // 校园镜像：相对链接按基址解析，基址是 https 时不允许 http。
+  assert.equal(
+    normalizeAssignmentUrl('/work/task?workId=1', 'https://mirror.example'),
+    'https://mirror.example/work/task?workId=1',
+  );
+  assert.equal(normalizeAssignmentUrl('http://mirror.example/a', 'https://mirror.example'), null);
+
+  // 本地测试端点允许 http，但只限基址主机。
+  assert.equal(
+    normalizeAssignmentUrl('/work/task', 'http://127.0.0.1:9999'),
+    'http://127.0.0.1:9999/work/task',
+  );
+});
+
+test('空 workId 不作为外部 ID，回退到 taskrefId', () => {
+  const html = `<li onclick="goTask(this);" data="https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=1&amp;workId=&amp;taskrefId=42">
+    <div role="option"><p>作业</p><span class="status">未交</span><span>《课程》</span></div>
+  </li>`;
+  const result = parseHomeworkHtml(html, { now: NOW, timeZone: TZ });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.assignments[0]?.externalId, '42');
+});
+
+test('标题里的书名号不会被当成课程名', () => {
+  const html = `<li onclick="goTask(this);" data="https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=1&amp;workId=55">
+    <div role="option">
+      <p>《水浒传》读后感</p>
+      <span class="status">未交</span>
+      <span>《大学语文》</span>
+      <span class="fr">剩余2天</span>
+    </div>
+  </li>`;
+  const result = parseHomeworkHtml(html, { now: NOW, timeZone: TZ });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.assignments[0]?.courseName, '大学语文');
+});
+
+test('状态兜底不会把标题里的「已提交」当成状态', () => {
+  const html = `<li onclick="goTask(this);" data="https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=1&amp;workId=56">
+    <div role="option">
+      <p>已提交材料补充说明</p>
+      <span>未交</span>
+      <span>《公文写作》</span>
+    </div>
+  </li>`;
+  const result = parseHomeworkHtml(html, { now: NOW, timeZone: TZ });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.assignments[0]?.status, 'pending');
+});
+
+test('class 按 token 匹配，from-tip 不会被当成 fr', () => {
+  const html = `<li onclick="goTask(this);" data="https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=1&amp;workId=57">
+    <div role="option">
+      <p>作业</p>
+      <span class="status">未交</span>
+      <span>《课程》</span>
+      <span class="from-tip">剩余9天</span>
+      <span class="fr">剩余2天</span>
+    </div>
+  </li>`;
+  const result = parseHomeworkHtml(html, { now: NOW, timeZone: TZ });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.assignments[0]?.deadlineLabel, '剩余2天');
 });
 
 test('非法链接被跳过并给出 warning，合法条目仍然保留', () => {
