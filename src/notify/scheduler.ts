@@ -82,72 +82,101 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
   const now = options.now ?? ((): Date => new Date());
   const stamp = (): string => toIsoWithOffset(now(), options.timeZone);
 
+  async function doPushNewTodos(): Promise<TickResult> {
+    const pending = options.store.listPendingUnnotified();
+    let newPushed = 0;
+    let failed = 0;
+    const pushedIds: number[] = [];
+
+    for (const todo of pending) {
+      const ok = await pushOne(
+        options.store,
+        options.client,
+        todo,
+        'new',
+        options.timeZone,
+        stamp,
+        options.onInfo,
+        options.onError,
+      );
+      if (ok) {
+        newPushed += 1;
+        pushedIds.push(todo.id);
+      } else {
+        failed += 1;
+      }
+    }
+
+    return { newPushed, duePushed: 0, failed, pushedIds };
+  }
+
+  async function doScanDue(excludeIds?: ReadonlySet<number>): Promise<TickResult> {
+    // 窗口：due_at <= now + 提前量。已过期的也应提醒（用户仍然需要知道）。
+    const threshold = now().getTime() + options.dueLeadMs;
+    const due = options.store
+      .listDueForNotification(threshold)
+      .filter((todo) => excludeIds === undefined || !excludeIds.has(todo.id));
+    let duePushed = 0;
+    let failed = 0;
+
+    for (const todo of due) {
+      const ok = await pushOne(
+        options.store,
+        options.client,
+        todo,
+        'due',
+        options.timeZone,
+        stamp,
+        options.onInfo,
+        options.onError,
+      );
+      if (ok) duePushed += 1;
+      else failed += 1;
+    }
+
+    return { newPushed: 0, duePushed, failed, pushedIds: [] };
+  }
+
+  /**
+   * 推送必须串行。
+   *
+   * 批次入库后的立即推送、学习通同步后的立即推送、每分钟的定时 tick 是三个独立
+   * 入口；并发时两个调用都会读到同一批 `notified_at IS NULL` 的待办，在任一方
+   * 写回时间戳之前各发一条。时间戳只能防「顺序执行/重启后」重复，防不住并发。
+   */
+  let chain: Promise<unknown> = Promise.resolve();
+  function serialize<T>(action: () => Promise<T>): Promise<T> {
+    const next = chain.then(action, action);
+    chain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   const scheduler: Scheduler = {
-    async pushNewTodos(): Promise<TickResult> {
-      const pending = options.store.listPendingUnnotified();
-      let newPushed = 0;
-      let failed = 0;
-      const pushedIds: number[] = [];
-
-      for (const todo of pending) {
-        const ok = await pushOne(
-          options.store,
-          options.client,
-          todo,
-          'new',
-          options.timeZone,
-          stamp,
-          options.onInfo,
-          options.onError,
-        );
-        if (ok) {
-          newPushed += 1;
-          pushedIds.push(todo.id);
-        } else {
-          failed += 1;
-        }
-      }
-
-      return { newPushed, duePushed: 0, failed, pushedIds };
+    pushNewTodos(): Promise<TickResult> {
+      return serialize(doPushNewTodos);
     },
 
-    async scanDue(excludeIds?: ReadonlySet<number>): Promise<TickResult> {
-      // 窗口：due_at <= now + 提前量。已过期的也应提醒（用户仍然需要知道）。
-      const threshold = now().getTime() + options.dueLeadMs;
-      const due = options.store
-        .listDueForNotification(threshold)
-        .filter((todo) => excludeIds === undefined || !excludeIds.has(todo.id));
-      let duePushed = 0;
-      let failed = 0;
-
-      for (const todo of due) {
-        const ok = await pushOne(
-          options.store,
-          options.client,
-          todo,
-          'due',
-          options.timeZone,
-          stamp,
-          options.onInfo,
-          options.onError,
-        );
-        if (ok) duePushed += 1;
-        else failed += 1;
-      }
-
-      return { newPushed: 0, duePushed, failed, pushedIds: [] };
+    scanDue(excludeIds?: ReadonlySet<number>): Promise<TickResult> {
+      return serialize(() => doScanDue(excludeIds));
     },
 
-    async tick(): Promise<TickResult> {
-      const fresh = await scheduler.pushNewTodos();
-      // 刚推过「新待办」的条目在同一节拍里不再推「到期」，避免同一条连发两条消息。
-      const dueSoon = await scheduler.scanDue(new Set(fresh.pushedIds));
-      return {
-        newPushed: fresh.newPushed,
-        duePushed: dueSoon.duePushed,
-        failed: fresh.failed + dueSoon.failed,
-        pushedIds: fresh.pushedIds,
-      };
+    tick(): Promise<TickResult> {
+      // tick 必须作为整体串行：如果 push 和 scan 各排一次队，别的调用可以插进
+      // 两者之间，导致同一条待办在同一节拍里既收「新待办」又收「到期」。
+      return serialize(async () => {
+        const fresh = await doPushNewTodos();
+        // 刚推过「新待办」的条目在同一节拍里不再推「到期」，避免同一条连发两条消息。
+        const dueSoon = await doScanDue(new Set(fresh.pushedIds));
+        return {
+          newPushed: fresh.newPushed,
+          duePushed: dueSoon.duePushed,
+          failed: fresh.failed + dueSoon.failed,
+          pushedIds: fresh.pushedIds,
+        };
+      });
     },
   };
 

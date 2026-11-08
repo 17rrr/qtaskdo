@@ -45,6 +45,77 @@ function fakeClient(responder?: (content: string) => SendResult): QqBotClient & 
   };
 }
 
+test('并发 pushNewTodos 串行执行，只发一条', async () => {
+  const store = freshStore();
+  store.insertTodo(sampleTodo({ dueAt: null }));
+
+  let release = (): void => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const sent: string[] = [];
+  const client: QqBotClient = {
+    async sendToOwner(content: string): Promise<SendResult> {
+      sent.push(content);
+      await gate;
+      return { ok: true, error: null };
+    },
+    resetToken(): void {},
+  };
+  const scheduler = createScheduler({
+    store,
+    client,
+    timeZone: 'Asia/Shanghai',
+    dueLeadMs: 3_600_000,
+  });
+
+  const first = scheduler.pushNewTodos();
+  const second = scheduler.pushNewTodos();
+  // 让第一个调用真正进入 sendToOwner，再放行；第二个必须排队。
+  await Promise.resolve();
+  release();
+
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(sent.length, 1, '并发的第二次调用不应重复发送');
+  assert.equal(a.newPushed, 1);
+  assert.equal(b.newPushed, 0);
+  store.close();
+});
+
+test('并发 tick 与 pushNewTodos 也只发一条', async () => {
+  const store = freshStore();
+  store.insertTodo(sampleTodo({ dueAt: null }));
+
+  let release = (): void => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const sent: string[] = [];
+  const client: QqBotClient = {
+    async sendToOwner(content: string): Promise<SendResult> {
+      sent.push(content);
+      await gate;
+      return { ok: true, error: null };
+    },
+    resetToken(): void {},
+  };
+  const scheduler = createScheduler({
+    store,
+    client,
+    timeZone: 'Asia/Shanghai',
+    dueLeadMs: 3_600_000,
+  });
+
+  const first = scheduler.tick();
+  const second = scheduler.pushNewTodos();
+  await Promise.resolve();
+  release();
+  await Promise.all([first, second]);
+
+  assert.equal(sent.length, 1);
+  store.close();
+});
+
 test('新待办被推送一次并写入 notified_at，第二次不再推', async () => {
   const store = freshStore();
   store.insertTodo(sampleTodo());
