@@ -1,14 +1,15 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import type {
-  BotContact,
-  NewTodo,
-  Todo,
-  TodoPriority,
-  TodoSourceKind,
-  TodoStatus,
-  WatchedGroup,
+import {
+  TODO_SOURCE_KINDS,
+  type BotContact,
+  type NewTodo,
+  type Todo,
+  type TodoPriority,
+  type TodoSourceKind,
+  type TodoStatus,
+  type WatchedGroup,
 } from '../domain.ts';
 
 /**
@@ -234,7 +235,14 @@ export function openStore(options: OpenStoreOptions): Store {
     return Number.isNaN(parsed) ? null : parsed;
   }
 
-  function rowToTodo(row: TodoRow): Todo {
+  /** 库里的 source_kind 是 TEXT；不认识的旧值/脏值按 QQ 群来源处理，不让类型断言说谎。 */
+function parseSourceKind(raw: string): TodoSourceKind {
+  return (TODO_SOURCE_KINDS as readonly string[]).includes(raw)
+    ? (raw as TodoSourceKind)
+    : 'qq_group';
+}
+
+function rowToTodo(row: TodoRow): Todo {
     return {
       id: row.id,
       title: row.title,
@@ -248,7 +256,7 @@ export function openStore(options: OpenStoreOptions): Store {
       sourceSenderName: row.source_sender_name,
       sourceMessageId: row.source_message_id,
       sourceSnippet: row.source_snippet,
-      sourceKind: row.source_kind as TodoSourceKind,
+      sourceKind: parseSourceKind(row.source_kind),
       sourceUrl: row.source_url,
       aiConfidence: row.ai_confidence,
       notifiedAt: row.notified_at,
@@ -311,17 +319,20 @@ export function openStore(options: OpenStoreOptions): Store {
       // 注意：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，必须显式 ALTER。
       // 补列必须发生在建 due_at_ms 索引之前 —— 否则旧库上建索引会因列不存在而直接抛错，
       // 整个迁移失败、进程起不来。
-      const hasColumn = (name: string): boolean =>
+      // 列信息只读一次，后面几个 ALTER 共用；避免每次迁移三趟 PRAGMA。
+      const columns = new Set(
         (
           db.prepare('PRAGMA table_info(todos)').all() as unknown as Array<{ name: string }>
-        ).some((column) => column.name === name);
+        ).map((column) => column.name),
+      );
 
       // v1 建库时没有 due_at_ms。旧库要补列并回填，否则到期扫描查不到历史数据。
       // 注意：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，必须显式 ALTER。
       // 补列必须发生在建 due_at_ms 索引之前 —— 否则旧库上建索引会因列不存在而直接抛错，
       // 整个迁移失败、进程起不来。
-      if (!hasColumn('due_at_ms')) {
+      if (!columns.has('due_at_ms')) {
         db.exec('ALTER TABLE todos ADD COLUMN due_at_ms INTEGER');
+        columns.add('due_at_ms');
       }
 
       // v2 建库时没有 source_kind / source_url。旧行先统一按 qq_group 补上，
@@ -329,12 +340,14 @@ export function openStore(options: OpenStoreOptions): Store {
       //
       // 回填只在「刚补出 source_kind 列」的那一次执行。放在这里无条件跑的话，
       // 每次启动都会把未来某个来源字段全空的 qq_group 行误改成 manual。
-      const addedSourceKind = !hasColumn('source_kind');
+      const addedSourceKind = !columns.has('source_kind');
       if (addedSourceKind) {
         db.exec("ALTER TABLE todos ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'qq_group'");
+        columns.add('source_kind');
       }
-      if (!hasColumn('source_url')) {
+      if (!columns.has('source_url')) {
         db.exec('ALTER TABLE todos ADD COLUMN source_url TEXT');
+        columns.add('source_url');
       }
       if (addedSourceKind) {
         db.exec(`
