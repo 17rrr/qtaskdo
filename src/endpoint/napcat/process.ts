@@ -85,16 +85,24 @@ export function resolveLaunchCommand(
   const withQq = (base: string[]): string[] => (qq === null || qq === '' ? base : [...base, qq]);
 
   if (platform === 'win32') {
+    // 带 `.\` 前缀而不是裸文件名。
+    //
+    // `cmd.exe` 默认会搜索当前目录，但 Windows 的安全基线（或 CI 沙箱）可能设置
+    // `NoDefaultCurrentDirectoryInExePath=1`，此时裸文件名只查 PATH，不查 cwd，
+    // 于是明明文件就在 installDir 里也会报「不是内部或外部命令」。
+    // 显式相对路径带路径分隔符，不依赖那项搜索策略。
+    const bat = (name: string): string => `.\\${name}`;
+
     // 一键安装包解压后的目录用 napcat.bat，优先它
     if (has('napcat.bat')) {
-      return { command: 'napcat.bat', args: withQq([]), useShell: true, label: 'napcat.bat' };
+      return { command: bat('napcat.bat'), args: withQq([]), useShell: true, label: 'napcat.bat' };
     }
     if (has('launcher.bat')) {
-      return { command: 'launcher.bat', args: withQq([]), useShell: true, label: 'launcher.bat' };
+      return { command: bat('launcher.bat'), args: withQq([]), useShell: true, label: 'launcher.bat' };
     }
     if (has('launcher-win10.bat')) {
       return {
-        command: 'launcher-win10.bat',
+        command: bat('launcher-win10.bat'),
         args: withQq([]),
         useShell: true,
         label: 'launcher-win10.bat',

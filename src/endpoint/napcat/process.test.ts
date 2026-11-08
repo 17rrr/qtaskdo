@@ -75,7 +75,7 @@ test('Windows 优先用 napcat.bat（一键安装包布局）', () => {
     writeFileSync(join(dir, 'launcher.bat'), '@echo off');
     const cmd = resolveLaunchCommand(dir, { platform: 'win32' });
     assert.ok(cmd);
-    assert.equal(cmd.command, 'napcat.bat');
+    assert.equal(cmd.command, '.\\napcat.bat');
     assert.equal(cmd.useShell, true, 'Windows 下必须用 shell 解析 .bat');
   });
 });
@@ -85,7 +85,7 @@ test('只有 launcher.bat 时用它', () => {
     writeFileSync(join(dir, 'launcher.bat'), '@echo off');
     const cmd = resolveLaunchCommand(dir, { platform: 'win32' });
     assert.ok(cmd);
-    assert.equal(cmd.command, 'launcher.bat');
+    assert.equal(cmd.command, '.\\launcher.bat');
   });
 });
 
@@ -94,7 +94,7 @@ test('Win10 专用启动脚本也能识别', () => {
     writeFileSync(join(dir, 'launcher-win10.bat'), '@echo off');
     const cmd = resolveLaunchCommand(dir, { platform: 'win32' });
     assert.ok(cmd);
-    assert.equal(cmd.command, 'launcher-win10.bat');
+    assert.equal(cmd.command, '.\\launcher-win10.bat');
   });
 });
 
