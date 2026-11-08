@@ -8,6 +8,10 @@ export type TodoStatus = (typeof TODO_STATUSES)[number];
 export const TODO_PRIORITIES = ['low', 'normal', 'high'] as const;
 export type TodoPriority = (typeof TODO_PRIORITIES)[number];
 
+/** 待办来源。新增来源时在这里加一项，面板按 kind 渲染。 */
+export const TODO_SOURCE_KINDS = ['qq_group', 'chaoxing', 'manual'] as const;
+export type TodoSourceKind = (typeof TODO_SOURCE_KINDS)[number];
+
 /** 一条待办。时间字段一律为带偏移的 ISO8601 字符串，可空者用 null。 */
 export interface Todo {
   id: number;
@@ -24,6 +28,10 @@ export interface Todo {
   sourceMessageId: string | null;
   /** 原话截断摘要，最多 200 字 —— 不长期保存他人消息正文 */
   sourceSnippet: string | null;
+  /** 来源类型：群消息 / 学习通作业 / 手工录入 */
+  sourceKind: TodoSourceKind;
+  /** 来源页面链接（学习通作业等），没有则为 null */
+  sourceUrl: string | null;
   aiConfidence: number | null;
   notifiedAt: string | null;
   dueNotifiedAt: string | null;
@@ -43,6 +51,8 @@ export interface NewTodo {
   sourceSenderName: string | null;
   sourceMessageId: string | null;
   sourceSnippet: string | null;
+  sourceKind: TodoSourceKind;
+  sourceUrl: string | null;
   aiConfidence: number | null;
 }
 

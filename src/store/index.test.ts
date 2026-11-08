@@ -26,6 +26,8 @@ function sampleTodo(overrides: Partial<NewTodo> = {}): NewTodo {
     sourceSenderName: '张三',
     sourceMessageId: '1001',
     sourceSnippet: '明天下午三点前把报告交到群里',
+    sourceKind: 'qq_group',
+    sourceUrl: null,
     aiConfidence: 0.9,
     ...overrides,
   };
@@ -34,7 +36,7 @@ function sampleTodo(overrides: Partial<NewTodo> = {}): NewTodo {
 test('迁移可重复执行且写入 schema 版本', () => {
   const store = freshStore();
   store.migrate();
-  assert.equal(store.getMeta('schema_version'), '2', 'v2 加 due_at_ms 与到期扫描索引');
+  assert.equal(store.getMeta('schema_version'), '3', 'v3 加来源类型与来源链接');
   store.close();
 });
 
@@ -54,6 +56,48 @@ test('插入待办后可读回，字段与入参一致', () => {
   const read = store.getTodo(created.id);
   assert.ok(read);
   assert.deepEqual(read, created);
+  store.close();
+});
+
+test('来源类型与来源链接可读回，并按外部 ID 查重', () => {
+  const store = freshStore();
+  const assignment = store.insertTodo(
+    sampleTodo({
+      title: '实验一',
+      sourceKind: 'chaoxing',
+      sourceGroupId: 'course-1',
+      sourceSenderName: '数据结构',
+      sourceMessageId: 'work-123',
+      sourceSnippet: '未交',
+      sourceUrl: 'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?workId=123',
+    }),
+  );
+
+  assert.equal(assignment.sourceKind, 'chaoxing');
+  assert.equal(assignment.sourceUrl, 'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?workId=123');
+
+  const found = store.findBySourceMessageId('chaoxing', 'work-123');
+  assert.equal(found?.id, assignment.id);
+  assert.equal(store.findBySourceMessageId('qq_group', 'work-123'), null, '来源类型必须参与匹配');
+  assert.equal(store.findBySourceMessageId('chaoxing', ''), null);
+  store.close();
+});
+
+test('学习通外部 ID 由唯一索引兜底，重复插入会失败而不是静默成功', () => {
+  const store = freshStore();
+  store.insertTodo(
+    sampleTodo({ sourceKind: 'chaoxing', sourceMessageId: 'work-dup', sourceGroupId: 'c1' }),
+  );
+  assert.throws(
+    () =>
+      store.insertTodo(
+        sampleTodo({ sourceKind: 'chaoxing', sourceMessageId: 'work-dup', sourceGroupId: 'c1' }),
+      ),
+    /UNIQUE/,
+  );
+  // 其他来源不受这个唯一索引影响：群消息仍用标题 + 时间窗去重。
+  store.insertTodo(sampleTodo({ sourceKind: 'qq_group', sourceMessageId: 'work-dup' }));
+  store.insertTodo(sampleTodo({ sourceKind: 'qq_group', sourceMessageId: 'work-dup' }));
   store.close();
 });
 
@@ -269,7 +313,8 @@ test('从 v1 旧库升级会补出 due_at_ms 并回填', () => {
     // 回填后的毫秒列必须可用于到期扫描
     const due = store.listDueForNotification(Date.parse('2025-10-28T15:00:00+08:00'));
     assert.equal(due.length, 1, '旧待办应能被到期扫描查到');
-    assert.equal(store.getMeta('schema_version'), '2');
+    assert.equal(store.getMeta('schema_version'), '3');
+    assert.equal(store.listTodos()[0]?.sourceKind, 'manual', '旧库全空来源字段应回填为 manual');
     store.close();
   } finally {
     // Windows 上 SQLite 的 WAL/SHM 句柄可能稍后才释放，删目录会 EPERM。

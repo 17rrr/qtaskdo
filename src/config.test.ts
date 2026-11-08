@@ -138,3 +138,91 @@ test('AI 只配一半是配置错误而不是静默降级', () => {
   assert.ok(errors.some((e) => e.includes('AI_API_KEY')), '应点名缺失项');
   assert.ok(errors.some((e) => e.includes('AI_MODEL')));
 });
+
+// ── 学习通作业同步（可选来源）──────────────────────────────
+
+test('不配学习通 Cookie 时同步关闭', () => {
+  const { config, errors } = loadConfig(VALID_ENV);
+  assert.deepEqual(errors, []);
+  assert.ok(config);
+  assert.equal(config.chaoxing, null);
+});
+
+test('学习通 Cookie 打开同步，默认 30 分钟轮询', () => {
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    CHAOXING_COOKIE: 'UID=1; _uid=2; fid=503',
+  });
+  assert.deepEqual(errors, []);
+  assert.ok(config?.chaoxing);
+  assert.equal(config.chaoxing.cookie, 'UID=1; _uid=2; fid=503');
+  assert.equal(config.chaoxing.pollMs, 1_800_000);
+  assert.equal(config.chaoxing.baseUrl, 'https://mooc1.chaoxing.com');
+});
+
+test('学习通基址去掉尾斜杠，轮询间隔可覆盖', () => {
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    CHAOXING_COOKIE: 'UID=1',
+    CHAOXING_BASE_URL: 'http://127.0.0.1:9999/',
+    CHAOXING_POLL_MS: '120000',
+  });
+  assert.deepEqual(errors, []);
+  assert.ok(config?.chaoxing);
+  assert.equal(config.chaoxing.baseUrl, 'http://127.0.0.1:9999');
+  assert.equal(config.chaoxing.pollMs, 120_000);
+});
+
+test('学习通轮询间隔不能低于一分钟', () => {
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    CHAOXING_COOKIE: 'UID=1',
+    CHAOXING_POLL_MS: '1000',
+  });
+  assert.equal(config, null);
+  assert.ok(errors.some((e) => e.includes('CHAOXING_POLL_MS')));
+});
+
+test('学习通 Cookie 含换行时拒绝启动（防头注入）', () => {
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    CHAOXING_COOKIE: 'UID=1\r\nX-Injected: 1',
+  });
+  assert.equal(config, null);
+  assert.ok(errors.some((e) => e.includes('CHAOXING_COOKIE')));
+});
+
+test('学习通基址非法时拒绝启动', () => {
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    CHAOXING_COOKIE: 'UID=1',
+    CHAOXING_BASE_URL: 'file:///etc/passwd',
+  });
+  assert.equal(config, null);
+  assert.ok(errors.some((e) => e.includes('CHAOXING_BASE_URL')));
+});
+
+test('学习通基址不能带查询串或账号信息', () => {
+  for (const bad of [
+    'https://mooc1.chaoxing.com/?tenant=abc',
+    'https://someuser@mooc1.chaoxing.com',
+    'https://mooc1.chaoxing.com/#frag',
+  ]) {
+    const { config, errors } = loadConfig({
+      ...VALID_ENV,
+      CHAOXING_COOKIE: 'UID=1',
+      CHAOXING_BASE_URL: bad,
+    });
+    assert.equal(config, null, `${bad} 应被拒绝`);
+    assert.ok(errors.some((e) => e.includes('CHAOXING_BASE_URL')));
+  }
+});
+
+test('学习通 Cookie 出现控制字符时拒绝启动', () => {
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    CHAOXING_COOKIE: 'UID=1\u0000X-Injected: 1',
+  });
+  assert.equal(config, null);
+  assert.ok(errors.some((e) => e.includes('CHAOXING_COOKIE')));
+});

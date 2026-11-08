@@ -25,6 +25,8 @@ function sampleTodo(overrides: Partial<NewTodo> = {}): NewTodo {
     sourceSenderName: '张三',
     sourceMessageId: '1001',
     sourceSnippet: '明天下午三点前把报告交到群里',
+    sourceKind: 'qq_group',
+    sourceUrl: null,
     aiConfidence: 0.9,
     ...overrides,
   };

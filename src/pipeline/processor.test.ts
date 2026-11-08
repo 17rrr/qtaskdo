@@ -187,6 +187,8 @@ test('标题只差标点时也算重复', async () => {
     sourceSenderName: null,
     sourceMessageId: null,
     sourceSnippet: null,
+    sourceKind: 'qq_group',
+    sourceUrl: null,
     aiConfidence: null,
   });
 

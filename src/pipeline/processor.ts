@@ -71,6 +71,8 @@ export function createProcessor(options: ProcessorOptions): Processor {
           sourceSenderName: sourceMessage?.senderName ?? null,
           sourceMessageId: sourceMessage?.messageId ?? null,
           sourceSnippet: sourceMessage === undefined ? null : toSnippet(sourceMessage.text),
+          sourceKind: 'qq_group',
+          sourceUrl: null,
           aiConfidence: item.confidence,
         };
 

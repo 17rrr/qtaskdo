@@ -17,6 +17,20 @@ export interface QqBotConfig {
   ownerOpenId: string;
 }
 
+/**
+ * 学习通作业同步配置。
+ *
+ * 只支持 Cookie 认证：手机号/密码登录需要 AES 加密与验证码，且把密码写进
+ * 环境变量比一次性 Cookie 风险更高。Cookie 失效时同步会明确报错，等用户更新。
+ */
+export interface ChaoxingConfig {
+  cookie: string;
+  /** 轮询间隔（毫秒） */
+  pollMs: number;
+  /** 学习通 Web 基址，测试可指向本地假端点 */
+  baseUrl: string;
+}
+
 export interface Config {
   /** NapCat 反向 WS 连接的监听端口 */
   onebotPort: number;
@@ -49,6 +63,8 @@ export interface Config {
   ownerHint: string | null;
   /** QQ 机器人配置；null 表示未配置，推送链路关闭 */
   qqbot: QqBotConfig | null;
+  /** 学习通作业同步配置；null 表示未配置，作业同步关闭 */
+  chaoxing: ChaoxingConfig | null;
   /** 到期提醒提前量（毫秒），默认 60 分钟 */
   dueLeadMs: number;
   /** 到期扫描节拍（毫秒），默认 60 秒 */
@@ -81,6 +97,10 @@ const DEFAULT_AI_TIMEOUT_MS = 60 * 1000;
 const DEFAULT_DUE_LEAD_MS = 60 * 60 * 1000;
 const DEFAULT_SCHEDULER_INTERVAL_MS = 60 * 1000;
 const DEFAULT_HTTP_HOST = '127.0.0.1';
+const DEFAULT_CHAOXING_BASE_URL = 'https://mooc1.chaoxing.com';
+const DEFAULT_CHAOXING_POLL_MS = 30 * 60 * 1000;
+/** 学习通有风控，轮询不能太快；一分钟是硬下限。 */
+const MIN_CHAOXING_POLL_MS = 60 * 1000;
 
 export function loadConfig(env: Record<string, string | undefined>): LoadResult {
   const errors: string[] = [];
@@ -199,6 +219,51 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
     );
   }
 
+  // 学习通是可选来源：只有配了 Cookie 才启用。Cookie 失效不会影响主管道，
+  // 同步器会把错误写进日志与面板，等用户更新 Cookie。
+  const chaoxingCookie = optional('CHAOXING_COOKIE') ?? null;
+  let chaoxing: ChaoxingConfig | null = null;
+  if (chaoxingCookie !== null) {
+    // Cookie 会原样放进 HTTP 头。控制字符（含 CR/LF/NUL）会破坏请求或造成头注入，
+    // 统一在这里拒绝，让配置错误在启动时暴露，而不是变成运行时同步失败。
+    if (/[\u0000-\u001f\u007f]/.test(chaoxingCookie)) {
+      errors.push('配置 CHAOXING_COOKIE 不能包含控制字符（换行、制表符等）');
+    }
+
+    const chaoxingPollMs = positiveInt(
+      'CHAOXING_POLL_MS',
+      DEFAULT_CHAOXING_POLL_MS,
+      MIN_CHAOXING_POLL_MS,
+    );
+    const chaoxingBaseRaw = optional('CHAOXING_BASE_URL') ?? DEFAULT_CHAOXING_BASE_URL;
+    let chaoxingBaseUrl = chaoxingBaseRaw;
+    try {
+      const parsed = new URL(chaoxingBaseRaw);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('unsupported protocol');
+      }
+      if (
+        parsed.username !== '' ||
+        parsed.password !== '' ||
+        parsed.search !== '' ||
+        parsed.hash !== ''
+      ) {
+        errors.push(
+          '配置 CHAOXING_BASE_URL 不能包含账号、查询串或片段，只填 scheme + host + 可选路径',
+        );
+      }
+      // 只保留 origin + pathname。拼接接口路径时统一按「无尾斜杠」处理，
+      // 避免出现 //work/stu-work 或把接口路径拼进查询串。
+      chaoxingBaseUrl = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+    } catch {
+      errors.push(
+        `配置 CHAOXING_BASE_URL 不是合法的 http(s) URL，当前为 "${chaoxingBaseRaw}"`,
+      );
+    }
+
+    chaoxing = { cookie: chaoxingCookie, pollMs: chaoxingPollMs, baseUrl: chaoxingBaseUrl };
+  }
+
   const dueLeadMs = positiveInt('DUE_LEAD_MS', DEFAULT_DUE_LEAD_MS, 1);
   const schedulerIntervalMs = positiveInt(
     'SCHEDULER_INTERVAL_MS',
@@ -241,6 +306,7 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
       ai,
       ownerHint: optional('OWNER_HINT') ?? null,
       qqbot,
+      chaoxing,
       dueLeadMs,
       schedulerIntervalMs,
       napcatHttpUrl: optional('NAPCAT_HTTP_URL') ?? null,

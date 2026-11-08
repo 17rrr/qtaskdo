@@ -488,6 +488,8 @@ function createTodo(request: ApiRequest, deps: ApiDeps): ApiResponse {
     sourceSenderName: null,
     sourceMessageId: null,
     sourceSnippet: null,
+    sourceKind: 'manual',
+    sourceUrl: null,
     aiConfidence: null,
   });
 

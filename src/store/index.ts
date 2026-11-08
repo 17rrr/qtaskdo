@@ -6,6 +6,7 @@ import type {
   NewTodo,
   Todo,
   TodoPriority,
+  TodoSourceKind,
   TodoStatus,
   WatchedGroup,
 } from '../domain.ts';
@@ -56,6 +57,11 @@ export interface Store {
     normalizedTitle: string,
     since: Date,
   ): Todo | null;
+  /**
+   * 按外部来源 ID 查重。学习通作业用 workId 去重，重跑同步不会重复入库。
+   * 同一来源 ID 理论上只会有一条；真出现多条时取最新一条。
+   */
+  findBySourceMessageId(sourceKind: TodoSourceKind, sourceMessageId: string): Todo | null;
   upsertBotContact(contact: BotContact): void;
   getBotContact(openid: string): BotContact | null;
   getMeta(key: string): string | null;
@@ -81,7 +87,7 @@ export interface TodoPatch {
   dueNotifiedAt?: string | null;
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const WRITE_RETRY_LIMIT = 3;
 
 /**
@@ -116,6 +122,8 @@ interface TodoRow {
   source_sender_name: string | null;
   source_message_id: string | null;
   source_snippet: string | null;
+  source_kind: string;
+  source_url: string | null;
   ai_confidence: number | null;
   notified_at: string | null;
   due_notified_at: string | null;
@@ -211,8 +219,9 @@ export function openStore(options: OpenStoreOptions): Store {
       INSERT INTO todos (
         title, detail, due_at, due_at_ms, status, priority, needs_review,
         source_group_id, source_sender_id, source_sender_name, source_message_id,
-        source_snippet, ai_confidence, notified_at, due_notified_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+        source_snippet, source_kind, source_url, ai_confidence, notified_at,
+        due_notified_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
     `);
 
   /**
@@ -239,6 +248,8 @@ export function openStore(options: OpenStoreOptions): Store {
       sourceSenderName: row.source_sender_name,
       sourceMessageId: row.source_message_id,
       sourceSnippet: row.source_snippet,
+      sourceKind: row.source_kind as TodoSourceKind,
+      sourceUrl: row.source_url,
       aiConfidence: row.ai_confidence,
       notifiedAt: row.notified_at,
       dueNotifiedAt: row.due_notified_at,
@@ -272,6 +283,8 @@ export function openStore(options: OpenStoreOptions): Store {
           source_sender_name  TEXT,
           source_message_id   TEXT,
           source_snippet      TEXT,
+          source_kind         TEXT NOT NULL DEFAULT 'qq_group',
+          source_url          TEXT,
           ai_confidence       REAL,
           notified_at         TEXT,
           due_notified_at     TEXT,
@@ -298,16 +311,53 @@ export function openStore(options: OpenStoreOptions): Store {
       // 注意：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，必须显式 ALTER。
       // 补列必须发生在建 due_at_ms 索引之前 —— 否则旧库上建索引会因列不存在而直接抛错，
       // 整个迁移失败、进程起不来。
-      const columns = db.prepare('PRAGMA table_info(todos)').all() as unknown as Array<{
-        name: string;
-      }>;
-      const hasDueMs = columns.some((column) => column.name === 'due_at_ms');
-      if (!hasDueMs) {
+      const hasColumn = (name: string): boolean =>
+        (
+          db.prepare('PRAGMA table_info(todos)').all() as unknown as Array<{ name: string }>
+        ).some((column) => column.name === name);
+
+      // v1 建库时没有 due_at_ms。旧库要补列并回填，否则到期扫描查不到历史数据。
+      // 注意：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，必须显式 ALTER。
+      // 补列必须发生在建 due_at_ms 索引之前 —— 否则旧库上建索引会因列不存在而直接抛错，
+      // 整个迁移失败、进程起不来。
+      if (!hasColumn('due_at_ms')) {
         db.exec('ALTER TABLE todos ADD COLUMN due_at_ms INTEGER');
+      }
+
+      // v2 建库时没有 source_kind / source_url。旧行先统一按 qq_group 补上，
+      // 再把「所有来源字段都为空」的旧行改判为 manual —— 手工新增的待办就是这种形状。
+      //
+      // 回填只在「刚补出 source_kind 列」的那一次执行。放在这里无条件跑的话，
+      // 每次启动都会把未来某个来源字段全空的 qq_group 行误改成 manual。
+      const addedSourceKind = !hasColumn('source_kind');
+      if (addedSourceKind) {
+        db.exec("ALTER TABLE todos ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'qq_group'");
+      }
+      if (!hasColumn('source_url')) {
+        db.exec('ALTER TABLE todos ADD COLUMN source_url TEXT');
+      }
+      if (addedSourceKind) {
+        db.exec(`
+          UPDATE todos SET source_kind = 'manual'
+          WHERE source_kind = 'qq_group'
+            AND source_group_id IS NULL
+            AND source_sender_id IS NULL
+            AND source_sender_name IS NULL
+            AND source_message_id IS NULL
+            AND source_snippet IS NULL
+        `);
       }
 
       // 到期扫描与按截止时间排序都走这一列：整数比较不受时区偏移影响。
       db.exec('CREATE INDEX IF NOT EXISTS idx_todos_status_due_ms ON todos(status, due_at_ms)');
+      // 外部来源按 ID 去重。唯一索引是契约的一部分：并发同步（或两个进程共享同一个
+      // 数据库）时，仅靠「先查后插」仍可能插出重复行。只对 chaoxing 生效，
+      // 避免历史 qq_group 数据里碰巧重复的 message_id 让迁移失败。
+      db.exec(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_todos_chaoxing_source
+         ON todos(source_kind, source_message_id)
+         WHERE source_kind = 'chaoxing' AND source_message_id IS NOT NULL`,
+      );
 
       // 回填：把已有的 due_at 字符串换算成毫秒。解析失败的行留 NULL（不猜）。
       const needsBackfill = db
@@ -405,6 +455,8 @@ export function openStore(options: OpenStoreOptions): Store {
           todo.sourceSenderName,
           todo.sourceMessageId,
           todo.sourceSnippet,
+          todo.sourceKind,
+          todo.sourceUrl,
           todo.aiConfidence,
           at,
           at,
@@ -549,6 +601,19 @@ export function openStore(options: OpenStoreOptions): Store {
         if (normalizeTitle(row.title) === normalizedTitle) return rowToTodo(row);
       }
       return null;
+    },
+
+    findBySourceMessageId(sourceKind: TodoSourceKind, sourceMessageId: string): Todo | null {
+      if (sourceMessageId === '') return null;
+      const row = db
+        .prepare(
+          `SELECT * FROM todos
+           WHERE source_kind = ? AND source_message_id = ?
+           ORDER BY id DESC
+           LIMIT 1`,
+        )
+        .get(sourceKind, sourceMessageId) as unknown as TodoRow | undefined;
+      return row === undefined ? null : rowToTodo(row);
     },
 
     upsertBotContact(contact: BotContact): void {
