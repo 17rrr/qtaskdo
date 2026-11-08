@@ -12,6 +12,7 @@ const els = {
   lastMsg: document.getElementById('lastMsg'),
   buffers: document.getElementById('buffers'),
   aiState: document.getElementById('aiState'),
+  chaoxingState: document.getElementById('chaoxingState'),
   pushState: document.getElementById('pushState'),
   serverTime: document.getElementById('serverTime'),
   errorsBox: document.getElementById('errorsBox'),
@@ -189,6 +190,20 @@ function renderSkeleton() {
   els.list.append(box);
 }
 
+/** 只放行 chaoxing.com 的 https 链接；作业来源 HTML 不可信。 */
+function safeChaoxingUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:') return null;
+    const host = url.hostname.toLowerCase();
+    if (host !== 'chaoxing.com' && !host.endsWith('.chaoxing.com')) return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
 function renderTodos() {
   els.list.textContent = '';
   els.list.setAttribute('aria-busy', 'false');
@@ -257,14 +272,36 @@ function renderTodos() {
 
     if (todo.needsReview) addMeta('待确认', 'badge review');
 
-    // 来源（用户故事 61）：群号、发送者、原话片段
+    // 来源：群消息 / 学习通作业 / 手工录入。按 sourceKind 渲染，
+    // 避免把学习通的课程 ID 误显示成「群」。
     const source = node.querySelector('.todo-source');
+    const kind = todo.sourceKind ?? 'qq_group';
     const bits = [];
-    if (todo.sourceGroupId !== null) bits.push(`群 ${todo.sourceGroupId}`);
-    if (todo.sourceSenderName !== null) bits.push(todo.sourceSenderName);
-    if (todo.sourceSnippet !== null) bits.push(`「${todo.sourceSnippet}」`);
-    source.textContent = bits.join(' · ');
-    if (source.textContent === '') source.remove();
+    if (kind === 'chaoxing') {
+      bits.push('学习通');
+      if (todo.sourceSenderName !== null) bits.push(todo.sourceSenderName);
+      if (todo.sourceSnippet !== null) bits.push(todo.sourceSnippet);
+    } else if (kind === 'qq_group') {
+      if (todo.sourceGroupId !== null) bits.push(`群 ${todo.sourceGroupId}`);
+      if (todo.sourceSenderName !== null) bits.push(todo.sourceSenderName);
+      if (todo.sourceSnippet !== null) bits.push(`「${todo.sourceSnippet}」`);
+    }
+
+    const sourceUrl = kind === 'chaoxing' ? safeChaoxingUrl(todo.sourceUrl) : null;
+    if (bits.length === 0 && sourceUrl === null) {
+      source.remove();
+    } else {
+      source.textContent = bits.join(' · ');
+      if (sourceUrl !== null) {
+        if (bits.length > 0) source.append(' · ');
+        const link = document.createElement('a');
+        link.href = sourceUrl;
+        link.target = '_blank';
+        link.rel = 'noreferrer noopener';
+        link.textContent = '打开作业';
+        source.append(link);
+      }
+    }
 
     node.querySelector('.act-done').addEventListener('click', () => patchTodo(todo.id, { status: 'done' }));
     node.querySelector('.act-dismiss').addEventListener('click', () => patchTodo(todo.id, { status: 'dismissed' }));
@@ -405,6 +442,9 @@ async function loadStatus() {
 
   els.aiState.textContent = status.aiEnabled ? '已启用' : '规则抽取';
   els.aiState.className = `value ${status.aiEnabled ? 'ok' : 'off'}`;
+
+  els.chaoxingState.textContent = status.chaoxingEnabled ? '已启用' : '未配置';
+  els.chaoxingState.className = `value ${status.chaoxingEnabled ? 'ok' : 'off'}`;
 
   els.pushState.textContent = status.pushEnabled ? '已启用' : '未配置';
   els.pushState.className = `value ${status.pushEnabled ? 'ok' : 'off'}`;

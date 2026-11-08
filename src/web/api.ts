@@ -57,6 +57,8 @@ export interface RuntimeStatus {
   aiEnabled: boolean;
   /** 推送是否启用 */
   pushEnabled: boolean;
+  /** 学习通作业同步是否启用 */
+  chaoxingEnabled: boolean;
   /** 当前时间 */
   now: string;
 }
@@ -581,7 +583,12 @@ export interface StatusTracker {
   recordMessage(at: string): void;
   setBufferCounts(counts: Record<string, number>): void;
   recordError(source: string, message: string): void;
-  snapshot(options: { aiEnabled: boolean; pushEnabled: boolean; timeZone: string }): RuntimeStatus;
+  snapshot(options: {
+    aiEnabled: boolean;
+    pushEnabled: boolean;
+    chaoxingEnabled?: boolean;
+    timeZone: string;
+  }): RuntimeStatus;
 }
 
 export function createStatusTracker(now: () => Date = () => new Date()): StatusTracker {
@@ -616,6 +623,7 @@ export function createStatusTracker(now: () => Date = () => new Date()): StatusT
         recentErrors: [...errors].reverse(),
         aiEnabled: options.aiEnabled,
         pushEnabled: options.pushEnabled,
+        chaoxingEnabled: options.chaoxingEnabled ?? false,
         now: toIsoWithOffset(now(), options.timeZone),
       };
     },

@@ -430,6 +430,15 @@ button.primary:hover {
   overflow-wrap: anywhere;
 }
 
+.todo-source a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.todo-source a:hover {
+  text-decoration: underline;
+}
+
 /* 徽标用方角小标签，和圆角按钮形成区分 */
 .badge {
   display: inline-flex;

@@ -12,6 +12,8 @@ import { createStatusTracker } from './web/api.ts';
 import { createWebServer } from './web/server.ts';
 import { createNapCatApi } from './onebot/api.ts';
 import { createNapCatSetup } from './endpoint/napcat/adapter.ts';
+import { createChaoxingClient } from './sources/chaoxing/client.ts';
+import { createChaoxingPoller } from './sources/chaoxing/poller.ts';
 import { resolve } from 'node:path';
 
 /**
@@ -98,6 +100,33 @@ async function main(): Promise<void> {
           onError: (message) => {
             logger.error(message);
             statusTracker.recordError('push', message);
+          },
+        });
+
+  // 学习通作业是独立的只读来源：配了 Cookie 才启用，失败只记录错误，
+  // 不影响 QQ 群消息与推送主链路。
+  const chaoxingPoller =
+    config.chaoxing === null
+      ? null
+      : createChaoxingPoller({
+          client: createChaoxingClient({
+            baseUrl: config.chaoxing.baseUrl,
+            cookie: config.chaoxing.cookie
+          }),
+          store,
+          timeZone: config.timeZone,
+          baseUrl: config.chaoxing.baseUrl,
+          intervalMs: config.chaoxing.pollMs,
+          onInfo: (message) => logger.info(message),
+          onError: (message) => {
+            logger.error(message);
+            statusTracker.recordError('chaoxing', message);
+          },
+          onImported: async (result) => {
+            // 作业入库后立即推送；没有配 QQ 机器人时保持静默。
+            if (scheduler !== null && result.inserted.length > 0) {
+              await scheduler.pushNewTodos();
+            }
           },
         });
 
@@ -204,6 +233,7 @@ async function main(): Promise<void> {
         statusTracker.snapshot({
           aiEnabled: config.ai !== null,
           pushEnabled: config.qqbot !== null,
+          chaoxingEnabled: config.chaoxing !== null,
           timeZone: config.timeZone,
         }),
       // NapCat 引导：只探测 + 写配置文件，不下载不打包。
@@ -237,7 +267,15 @@ async function main(): Promise<void> {
       ? '未配置 QQ 机器人，推送链路关闭（待办仍会正常入库）。'
       : `推送已启用：到期前 ${Math.round(config.dueLeadMs / 60000)} 分钟提醒，每 ${Math.round(config.schedulerIntervalMs / 1000)} 秒扫描一次。`,
   );
+  logger.info(
+    config.chaoxing === null
+      ? '未配置学习通 Cookie，作业同步关闭。'
+      : `学习通作业同步已启用：每 ${Math.round(config.chaoxing.pollMs / 60000)} 分钟检查一次。`,
+  );
   logger.info('请在 NapCat 中配置反向 WebSocket 指向上述地址。');
+
+  // 首次同步立即跑一轮，不必等第一个轮询周期。
+  chaoxingPoller?.start();
 
   let stopped = false;
   const shutdown = (): void => {
@@ -246,6 +284,7 @@ async function main(): Promise<void> {
     logger.info('收到退出信号，正在关闭…');
     clearInterval(tickTimer);
     if (schedulerTimer !== null) clearInterval(schedulerTimer);
+    chaoxingPoller?.stop();
     // 未成批的消息在退出时丢弃（不落盘），符合 spec 7.2。
     batcher.discard();
     // 两个服务都要停：只停一个会让进程挂在那里不退。

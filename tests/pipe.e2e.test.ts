@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import { createServer } from 'node:http';
 import type { Readable } from 'node:stream';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,7 +38,25 @@ async function startServer(extraEnv: Record<string, string> = {}): Promise<Runni
       // 漏了这一项时所有 e2e 子进程都抢默认的 8787，而 node --test 默认并发跑
       // 多个测试文件 → EADDRINUSE，失败条数随机漂移，最糟时进程挂住不退。
       HTTP_PORT: '0',
+      HTTP_HOST: '127.0.0.1',
+      HTTP_PASSWORD: '',
       DATA_DIR: dataDir,
+      TZ: 'Asia/Shanghai',
+      // 屏蔽开发者 .env 里的可选层：e2e 必须 hermetic，不能因为本机配了
+      // 学习通 Cookie / AI / QQ 机器人就真的发外网请求。需要启用的用例
+      // 通过 extraEnv 显式覆盖。
+      AI_BASE_URL: '',
+      AI_API_KEY: '',
+      AI_MODEL: '',
+      OWNER_HINT: '',
+      QQBOT_APP_ID: '',
+      QQBOT_CLIENT_SECRET: '',
+      QQBOT_OWNER_OPENID: '',
+      CHAOXING_COOKIE: '',
+      CHAOXING_POLL_MS: '',
+      CHAOXING_BASE_URL: '',
+      NAPCAT_HTTP_URL: '',
+      NAPCAT_DIR: '',
       ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -248,14 +267,29 @@ test('缺少必填配置时进程以非零码退出', async () => {
 // ────────────────────────────────────────────────────────────
 
 /** 直接打开该进程写过的库，读回待办 —— 断言外部可观察结果而非日志。 */
-function readTodos(dataDir: string): Array<{ title: string; dueAt: string | null; needsReview: boolean; sourceGroupId: string | null }> {
+function readTodos(dataDir: string): Array<{
+  title: string;
+  detail: string | null;
+  dueAt: string | null;
+  needsReview: boolean;
+  sourceKind: string;
+  sourceGroupId: string | null;
+  sourceSenderName: string | null;
+  sourceMessageId: string | null;
+  sourceUrl: string | null;
+}> {
   const store = openStore({ dataDir });
   store.migrate();
   const todos = store.listTodos().map((t) => ({
     title: t.title,
+    detail: t.detail,
     dueAt: t.dueAt,
     needsReview: t.needsReview,
+    sourceKind: t.sourceKind,
     sourceGroupId: t.sourceGroupId,
+    sourceSenderName: t.sourceSenderName,
+    sourceMessageId: t.sourceMessageId,
+    sourceUrl: t.sourceUrl,
   }));
   store.close();
   return todos;
@@ -843,6 +877,64 @@ test('面板能通过 API 管理关注群（用户故事 10）', async () => {
     assert.ok(!after.groups.some((g) => g.groupId === '999'), '取消后不应再出现');
   } finally {
     await server.stop();
+  }
+});
+
+test('学习通作业同步：Cookie 拉取 → 待办入库，已完成作业跳过', async () => {
+  const cookies: Array<string | undefined> = [];
+  const paths: string[] = [];
+  const fake = createServer((request, response) => {
+    paths.push(request.url ?? '');
+    cookies.push(request.headers.cookie);
+    if (request.url?.startsWith('/work/stu-work')) {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end(`<html><body>
+        <li onclick="goTask(this);" data="https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=7&amp;classId=8&amp;workId=42&amp;answerId=0&amp;enc=x">
+          <div class="right-content"><p class="overHidden2 fl">学习通实验一</p><p class="status fl">未交</p></div>
+          <span>《数据结构》</span><span class="fr">剩余7天</span>
+        </li>
+        <li onclick="goTask(this);" data="https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=7&amp;classId=8&amp;workId=43&amp;answerId=0&amp;enc=x">
+          <div class="right-content"><p class="overHidden2 fl">已完成作业</p><p class="status fl">已完成</p></div>
+        </li>
+      </body></html>`);
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  await new Promise<void>((resolve) => fake.listen(0, '127.0.0.1', resolve));
+  const address = fake.address();
+  const fakePort = typeof address === 'object' && address !== null ? address.port : 0;
+
+  const server = await startServer({
+    CHAOXING_COOKIE: 'UID=1; _uid=2',
+    CHAOXING_BASE_URL: `http://127.0.0.1:${String(fakePort)}`,
+    CHAOXING_POLL_MS: '60000',
+  });
+  try {
+    await waitForOutput(server, (out) => out.includes('学习通：发现 2 条作业'), 8000);
+
+    const todos = readTodos(server.dataDir);
+    assert.equal(todos.length, 1, `只应导入未交作业。输出：\n${server.output()}`);
+    const todo = todos[0];
+    assert.ok(todo);
+    assert.equal(todo.title, '学习通实验一');
+    // 用相对截止时间，避免测试在某个固定日期之后必然过期。
+    assert.ok(todo.dueAt !== null, '相对截止时间应被换算成绝对时间');
+    const dueMs = Date.parse(todo.dueAt ?? '');
+    assert.ok(Number.isFinite(dueMs) && dueMs > Date.now(), `截止时间应在未来：${todo.dueAt}`);
+    assert.equal(todo.sourceKind, 'chaoxing');
+    assert.equal(todo.sourceGroupId, '7');
+    assert.equal(todo.sourceSenderName, '数据结构');
+    assert.equal(todo.sourceMessageId, '42');
+    assert.match(todo.sourceUrl ?? '', /workId=42/);
+    assert.match(todo.detail ?? '', /课程：数据结构/);
+
+    assert.ok(paths.some((path) => path === '/work/stu-work?ut=s'));
+    assert.equal(cookies[0], 'UID=1; _uid=2', '应携带配置的 Cookie');
+  } finally {
+    await server.stop();
+    await new Promise<void>((resolve) => fake.close(() => resolve()));
   }
 });
 
