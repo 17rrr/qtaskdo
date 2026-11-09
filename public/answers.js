@@ -9,6 +9,7 @@
 export function createAnswerPanel({ list, api, setStatus }) {
   const cache = new Map();
   const answering = new Set();
+  const saving = new Set();
 
   function containerFor(todoId) {
     const article = list.querySelector(`.todo[data-id="${String(todoId)}"]`);
@@ -32,7 +33,24 @@ export function createAnswerPanel({ list, api, setStatus }) {
     const container = containerFor(todoId);
     if (container === null) return;
     container.hidden = false;
-    renderAnswers(container, data);
+    renderAnswers(container, data, saveOptions(todoId));
+  }
+
+  function saveOptions(todoId) {
+    return {
+      saving: saving.has(todoId),
+      onSaveDraft: () => void saveDraft(todoId),
+    };
+  }
+
+  /** 列表重绘后原按钮可能已被替换，状态要按当前 DOM 重新设置。 */
+  function setSaveButtonState(todoId) {
+    const container = containerFor(todoId);
+    const button = container === null ? null : container.querySelector('.answer-save');
+    if (button === null) return;
+    const busy = saving.has(todoId);
+    button.disabled = busy;
+    button.textContent = busy ? '保存中…' : '保存到学习通草稿';
   }
 
   function showError(todoId, message) {
@@ -85,6 +103,47 @@ export function createAnswerPanel({ list, api, setStatus }) {
     }
   }
 
+  /**
+   * 只保存草稿：先让用户在原生 confirm 里确认，再调服务端。
+   * 服务端还要求 confirm=true，并且只构造 tempSave=true 的请求。
+   */
+  async function saveDraft(todoId) {
+    if (saving.has(todoId)) return;
+    const data = cache.get(todoId);
+    if (data === undefined) return;
+
+    const answers = draftAnswers(data);
+    if (answers.length === 0) {
+      setStatus('没有可保存的 AI 答案', true);
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `将把 ${String(answers.length)} 道题的 AI 答案保存到学习通草稿。\n\n` +
+        '只保存草稿，不会正式提交。保存后请到学习通网页人工核对并手动提交。\n\n继续？',
+    );
+    if (!confirmed) return;
+
+    saving.add(todoId);
+    setSaveButtonState(todoId);
+    try {
+      const result = await api(`/api/todos/${encodeURIComponent(String(todoId))}/draft`, {
+        method: 'POST',
+        body: JSON.stringify({ confirm: true, answers }),
+      });
+      const container = containerFor(todoId);
+      if (container !== null) showSaveResult(container, result);
+      setStatus(result.message ?? '已保存到学习通草稿');
+    } catch (error) {
+      // 保存失败时保留已有 AI 草稿，只在容器顶部补一条错误说明。
+      showError(todoId, error.message);
+      setStatus(error.message, true);
+    } finally {
+      saving.delete(todoId);
+      setSaveButtonState(todoId);
+    }
+  }
+
   return {
     /** 给学习通待办追加答案容器和按钮；缓存命中时直接恢复上次草稿。 */
     decorate(article, todo) {
@@ -96,7 +155,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
       const cached = cache.get(todo.id);
       if (cached !== undefined) {
         answers.hidden = false;
-        renderAnswers(answers, cached);
+        renderAnswers(answers, cached, saveOptions(todo.id));
       }
 
       const button = document.createElement('button');
@@ -114,7 +173,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
   };
 }
 
-function renderAnswers(container, data) {
+function renderAnswers(container, data, options = {}) {
   container.textContent = '';
 
   const header = document.createElement('div');
@@ -127,6 +186,10 @@ function renderAnswers(container, data) {
   disclaimer.textContent = '请人工核对 · 不会自动提交';
   header.append(title, disclaimer);
   container.append(header);
+
+  if (data.drafts.length > 0 && options.onSaveDraft !== undefined) {
+    container.append(buildSaveBar(options));
+  }
 
   if (data.aiError !== null) {
     const error = document.createElement('p');
@@ -199,4 +262,91 @@ function renderAnswers(container, data) {
     }
     container.append(warnings);
   }
+}
+
+function buildSaveBar(options) {
+  const bar = document.createElement('div');
+  bar.className = 'answer-actions';
+
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'answer-save';
+  button.disabled = options.saving === true;
+  button.textContent = options.saving === true ? '保存中…' : '保存到学习通草稿';
+  button.addEventListener('click', () => options.onSaveDraft());
+
+  const note = document.createElement('span');
+  note.className = 'answer-save-note';
+  note.textContent = '只保存草稿，不会正式提交';
+
+  bar.append(button, note);
+  return bar;
+}
+
+/**
+ * 把面板上的草稿转成 API 形状。
+ * questionId 用题目 externalId（学习通页面里的题目标识），index 供服务端兜底匹配。
+ */
+function draftAnswers(data) {
+  const questionById = new Map(data.questions.map((question) => [question.externalId, question]));
+  const answers = [];
+  for (const draft of data.drafts) {
+    const answer = typeof draft.answer === 'string' ? draft.answer.trim() : '';
+    const question = questionById.get(draft.questionExternalId);
+    if (answer === '' || question === undefined) continue;
+    answers.push({
+      questionId: question.externalId,
+      index: question.index,
+      answer,
+    });
+  }
+  return answers;
+}
+
+function showSaveResult(container, result) {
+  // 多次保存只保留最新结果，避免结果块越堆越多。
+  const previous = container.querySelector('.answer-save-result');
+  if (previous !== null) previous.remove();
+
+  const savedAny = typeof result.saved === 'number' && result.saved > 0;
+
+  const box = document.createElement('section');
+  box.className = savedAny ? 'answer-save-result' : 'answer-save-result answer-save-result-empty';
+
+  const title = document.createElement('p');
+  title.className = 'answer-save-title';
+  title.textContent = savedAny
+    ? '已写入学习通草稿（未正式提交）'
+    : '没有写入学习通草稿';
+  box.append(title);
+
+  const summary = document.createElement('p');
+  summary.textContent = result.message ?? '';
+  box.append(summary);
+
+  appendIssues(box, result.rejected, '被拒绝');
+  appendIssues(box, result.failed, '保存失败');
+  if (result.warnings.length > 0) {
+    const warnings = document.createElement('ul');
+    for (const warning of result.warnings) {
+      const item = document.createElement('li');
+      item.textContent = warning;
+      warnings.append(item);
+    }
+    box.append(warnings);
+  }
+
+  container.append(box);
+}
+
+function appendIssues(box, issues, label) {
+  if (issues.length === 0) return;
+  const list = document.createElement('ul');
+  for (const issue of issues) {
+    const item = document.createElement('li');
+    const question = issue.questionId === null ? '题目' : `题目 ${issue.questionId}`;
+    item.textContent = `${label} · ${question}：${issue.message}`;
+    list.append(item);
+  }
+  box.append(list);
 }

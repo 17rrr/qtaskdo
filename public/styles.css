@@ -468,6 +468,65 @@ button.primary:hover {
   overflow-wrap: anywhere;
 }
 
+.answer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.answer-save {
+  font-size: 12px;
+  padding: 6px 11px;
+  color: var(--accent);
+  border-color: var(--accent-dim);
+  background: transparent;
+}
+
+.answer-save:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-glow);
+}
+
+.answer-save-note {
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.answer-save-result {
+  padding: 9px 11px;
+  border-left: 2px solid var(--accent);
+  background: var(--surface-2);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+.answer-save-result p {
+  margin: 0;
+}
+
+.answer-save-title {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.answer-save-result-empty {
+  border-left-color: var(--warn);
+}
+
+.answer-save-result-empty .answer-save-title {
+  color: var(--warn);
+}
+
+.answer-save-result ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--warn);
+}
+
 .answer-card {
   padding: 10px 12px;
   border: 1px solid var(--border);
