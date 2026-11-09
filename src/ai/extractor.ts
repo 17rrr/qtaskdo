@@ -1,3 +1,4 @@
+import { createChatClient, type ChatUsage } from './chat.ts';
 import { extractJsonArray, renderBatchMessages } from './validate.ts';
 import type { IncomingMessage } from '../onebot/normalize.ts';
 
@@ -15,11 +16,7 @@ export interface Extractor {
   extract(messages: IncomingMessage[], feedback?: string): Promise<unknown>;
 }
 
-export interface AiUsage {
-  durationMs: number;
-  promptTokens: number | null;
-  completionTokens: number | null;
-}
+export type AiUsage = ChatUsage;
 
 export interface AiExtractorOptions {
   baseUrl: string;
@@ -49,21 +46,21 @@ const SYSTEM_PROMPT = `你是一个待办识别助手。用户会给你一批 QQ
 - 同一人分几句说完的一件事，合并成一条待办，source_message_index 取首句下标。
 - 没有待办时输出 []。`;
 
-interface ChatCompletionResponse {
-  choices?: Array<{ message?: { content?: string } }>;
-  usage?: { prompt_tokens?: number; completion_tokens?: number };
-}
-
 export function createAiExtractor(options: AiExtractorOptions): Extractor {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const now = options.now ?? ((): Date => new Date());
-  const endpoint = `${options.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+  const chat = createChatClient({
+    baseUrl: options.baseUrl,
+    apiKey: options.apiKey,
+    model: options.model,
+    timeoutMs: options.timeoutMs,
+    fetchImpl: options.fetchImpl,
+    now: options.now,
+    onUsage: options.onUsage,
+  });
 
   return {
     async extract(messages: IncomingMessage[], feedback?: string): Promise<unknown> {
-      const startedAt = now().getTime();
       const userContent = renderMessages(messages, options.timeZone, options.ownerHint);
-      const messages_: Array<{ role: string; content: string }> = [
+      const { content } = await chat.complete([
         { role: 'system', content: SYSTEM_PROMPT },
         {
           role: 'user',
@@ -72,41 +69,7 @@ export function createAiExtractor(options: AiExtractorOptions): Extractor {
               ? userContent
               : `${userContent}\n\n上一次你的返回有错误：${feedback}\n请修正后重新只输出 JSON 数组。`,
         },
-      ];
-      const body = {
-        model: options.model,
-        temperature: 0,
-        messages: messages_,
-      };
-
-      const response = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${options.apiKey}`,
-        },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(options.timeoutMs),
-      });
-
-      if (!response.ok) {
-        const text = await response.text().catch(() => '');
-        throw new Error(
-          `AI 接口返回 ${response.status}${text === '' ? '' : `：${text.slice(0, 200)}`}`,
-        );
-      }
-
-      const payload = (await response.json()) as ChatCompletionResponse;
-      const content = payload.choices?.[0]?.message?.content;
-      if (typeof content !== 'string' || content.trim() === '') {
-        throw new Error('AI 返回内容为空');
-      }
-
-      options.onUsage?.({
-        durationMs: now().getTime() - startedAt,
-        promptTokens: payload.usage?.prompt_tokens ?? null,
-        completionTokens: payload.usage?.completion_tokens ?? null,
-      });
+      ]);
 
       // 这里只做「剥出 JSON」，结构校验交给编排层的 validateExtractedTodos。
       return extractJsonArray(content);

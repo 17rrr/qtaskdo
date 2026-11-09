@@ -5,7 +5,10 @@ import { normalizeGroupMessage } from './onebot/normalize.ts';
 import { openStore } from './store/index.ts';
 import { createBatcher } from './pipeline/batcher.ts';
 import { createProcessor } from './pipeline/processor.ts';
+import { createChatClient } from './ai/chat.ts';
 import { createAiExtractor, type Extractor } from './ai/extractor.ts';
+import { createAssignmentAnswerService, type AssignmentAnswerService } from './assignments/service.ts';
+import { createAiAnswerSolver } from './assignments/solver.ts';
 import { createQqBotClient } from './notify/qqbot.ts';
 import { createScheduler } from './notify/scheduler.ts';
 import { createStatusTracker } from './web/api.ts';
@@ -18,7 +21,9 @@ import {
   type ChaoxingSession,
 } from './sources/chaoxing/auth.ts';
 import { createChaoxingClient } from './sources/chaoxing/client.ts';
-import { createChaoxingPoller } from './sources/chaoxing/poller.ts';
+import { createChaoxingPoller, type ChaoxingPoller } from './sources/chaoxing/poller.ts';
+import { createChaoxingQuestionClient } from './sources/chaoxing/question-client.ts';
+import { createChaoxingRequestGate } from './sources/chaoxing/request.ts';
 import { resolve } from 'node:path';
 
 /**
@@ -112,31 +117,63 @@ async function main(): Promise<void> {
         });
 
   // 学习通作业是独立的只读来源：配了账号密码或 Cookie 才启用，失败只记录
-  // 错误，不影响 QQ 群消息与推送主链路。
-  const chaoxingPoller =
-    config.chaoxing === null
-      ? null
-      : createChaoxingPoller({
-          client: createChaoxingClient({
-            baseUrl: config.chaoxing.baseUrl,
-            session: buildChaoxingSession(config.chaoxing),
-          }),
-          store,
-          timeZone: config.timeZone,
-          baseUrl: config.chaoxing.baseUrl,
-          intervalMs: config.chaoxing.pollMs,
-          onInfo: (message) => logger.info(message),
-          onError: (message) => {
-            logger.error(message);
-            statusTracker.recordError('chaoxing', message);
-          },
-          onImported: async (result) => {
-            // 作业入库后立即推送；没有配 QQ 机器人时保持静默。
-            if (scheduler !== null && result.inserted.length > 0) {
-              await scheduler.pushNewTodos();
-            }
-          },
-        });
+  // 错误，不影响 QQ 群消息与推送主链路。作业同步与 AI 答题共享同一个会话，
+  // 避免各自登录一次。
+  let chaoxingPoller: ChaoxingPoller | null = null;
+  let assignmentAnswerer: AssignmentAnswerService | null = null;
+  if (config.chaoxing !== null) {
+    const session = buildChaoxingSession(config.chaoxing);
+    // 作业轮询和面板 AI 抓题共用一把门闩：同一时刻只发一个学习通请求，
+    // 避免并发请求/会话刷新互相踩 Cookie。
+    const gate = createChaoxingRequestGate();
+    chaoxingPoller = createChaoxingPoller({
+      client: createChaoxingClient({
+        baseUrl: config.chaoxing.baseUrl,
+        session,
+        gate,
+      }),
+      store,
+      timeZone: config.timeZone,
+      baseUrl: config.chaoxing.baseUrl,
+      intervalMs: config.chaoxing.pollMs,
+      onInfo: (message) => logger.info(message),
+      onError: (message) => {
+        logger.error(message);
+        statusTracker.recordError('chaoxing', message);
+      },
+      onImported: async (result) => {
+        // 作业入库后立即推送；没有配 QQ 机器人时保持静默。
+        if (scheduler !== null && result.inserted.length > 0) {
+          await scheduler.pushNewTodos();
+        }
+      },
+    });
+
+    assignmentAnswerer = createAssignmentAnswerService({
+      questionClient: createChaoxingQuestionClient({
+        baseUrl: config.chaoxing.baseUrl,
+        session,
+        gate,
+      }),
+      solver:
+        config.ai === null
+          ? null
+          : createAiAnswerSolver({
+              chat: createChatClient({
+                baseUrl: config.ai.baseUrl,
+                apiKey: config.ai.apiKey,
+                model: config.ai.model,
+                timeoutMs: config.ai.timeoutMs,
+              }),
+              model: config.ai.model,
+            }),
+      baseUrl: config.chaoxing.baseUrl,
+      onAiError: (message) => {
+        logger.error(message);
+        statusTracker.recordError('ai', message);
+      },
+    });
+  }
 
   const batcher = createBatcher({
     maxCount: config.batchMaxCount,
@@ -244,6 +281,7 @@ async function main(): Promise<void> {
           chaoxingEnabled: config.chaoxing !== null,
           timeZone: config.timeZone,
         }),
+      assignments: assignmentAnswerer,
       // NapCat 引导：只探测 + 写配置文件，不下载不打包。
       napcatSetup: createNapCatSetup({
         targetUrl: onebotUrl,

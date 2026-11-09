@@ -273,6 +273,7 @@ test('缺少必填配置时进程以非零码退出', async () => {
 
 /** 直接打开该进程写过的库，读回待办 —— 断言外部可观察结果而非日志。 */
 function readTodos(dataDir: string): Array<{
+  id: number;
   title: string;
   detail: string | null;
   dueAt: string | null;
@@ -286,6 +287,7 @@ function readTodos(dataDir: string): Array<{
   const store = openStore({ dataDir });
   store.migrate();
   const todos = store.listTodos().map((t) => ({
+    id: t.id,
     title: t.title,
     detail: t.detail,
     dueAt: t.dueAt,
@@ -732,9 +734,11 @@ test('面板随进程启动，首页与静态资源可加载', async () => {
     const html = await page.text();
     assert.match(html, /待办面板/, '首页应是面板而不是 404');
 
-    // 无构建前端依赖这两个静态资源单独可加载
+    // 无构建前端依赖这些静态资源单独可加载
     assert.equal((await fetch(`${base}/styles.css`)).status, 200);
     assert.equal((await fetch(`${base}/app.js`)).status, 200);
+    assert.equal((await fetch(`${base}/answers.js`)).status, 200);
+    assert.equal((await fetch(`${base}/napcat.js`)).status, 200);
   } finally {
     await server.stop();
   }
@@ -1011,6 +1015,118 @@ test('学习通账号密码登录 → 会话 Cookie → 作业入库', async () 
     assert.equal(todos[0]?.title, '密码登录作业');
     assert.equal(todos[0]?.sourceKind, 'chaoxing');
     assert.equal(server.output().includes(password), false, '日志不能出现密码');
+  } finally {
+    await server.stop();
+    await new Promise<void>((resolve) => fake.close(() => resolve()));
+  }
+});
+
+test('学习通作业 → 只读抓题 → AI 答案草稿 API', async () => {
+  const paths: string[] = [];
+  let aiBody = '';
+  const fake = createServer((request, response) => {
+    paths.push(request.url ?? '');
+
+    if (request.url?.startsWith('/work/stu-work')) {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end(`<html><body>
+        <li onclick="goTask(this);" data="https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=7&amp;classId=8&amp;workId=42&amp;answerId=0&amp;enc=x">
+          <div class="right-content"><p class="overHidden2 fl">AI 答题作业</p><p class="status fl">未交</p></div>
+          <span>《数据结构》</span><span class="fr">剩余7天</span>
+        </li>
+      </body></html>`);
+      return;
+    }
+
+    if (request.url?.startsWith('/api/selectWorkQuestion')) {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end(`
+        <div class="TiMu" data-question-id="q1">
+          <div class="Zy_TItle">【单选题】1 + 1 = ?</div>
+          <ul class="Zy_ulTop">
+            <li><i class="fl">A</i><p>1</p></li>
+            <li><i class="fl">B</i><p>2</p></li>
+          </ul>
+        </div>`);
+      return;
+    }
+
+    if (request.url === '/chat/completions' && request.method === 'POST') {
+      const chunks: Buffer[] = [];
+      request.on('data', (chunk: Buffer) => chunks.push(chunk));
+      request.on('end', () => {
+        aiBody = Buffer.concat(chunks).toString('utf8');
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify([
+                    {
+                      question_id: 'q1',
+                      answer: 'B',
+                      explanation: '1 + 1 = 2',
+                      confidence: 0.99,
+                    },
+                  ]),
+                },
+              },
+            ],
+          }),
+        );
+      });
+      return;
+    }
+
+    response.writeHead(404);
+    response.end();
+  });
+  await new Promise<void>((resolve) => fake.listen(0, '127.0.0.1', resolve));
+  const address = fake.address();
+  const fakePort = typeof address === 'object' && address !== null ? address.port : 0;
+  const fakeBase = `http://127.0.0.1:${String(fakePort)}`;
+
+  const server = await startServer({
+    CHAOXING_COOKIE: 'UID=1; _uid=2',
+    CHAOXING_BASE_URL: fakeBase,
+    CHAOXING_POLL_MS: '60000',
+    AI_BASE_URL: fakeBase,
+    AI_API_KEY: 'sk-test',
+    AI_MODEL: 'test-model',
+  });
+  try {
+    await waitForOutput(server, (out) => out.includes('学习通：发现 1 条作业'), 8000);
+    const todo = readTodos(server.dataDir)[0];
+    assert.ok(todo, '应先导入学习通待办');
+
+    const panelPort = await waitForPanelPort(server);
+    const response = await fetch(
+      `http://127.0.0.1:${String(panelPort)}/api/todos/${String(todo.id)}/answers`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      },
+    );
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as {
+      ok: boolean;
+      questions: Array<{ stem: string }>;
+      drafts: Array<{ answer: string }>;
+      aiEnabled: boolean;
+      model: string | null;
+      aiError: string | null;
+    };
+    assert.equal(body.ok, true);
+    assert.equal(body.questions.length, 1);
+    assert.match(body.questions[0]?.stem ?? '', /1 \+ 1/);
+    assert.equal(body.drafts[0]?.answer, 'B');
+    assert.equal(body.aiEnabled, true);
+    assert.equal(body.model, 'test-model');
+    assert.equal(body.aiError, null);
+    assert.ok(paths.some((path) => path.startsWith('/api/selectWorkQuestion')));
+    assert.match(aiBody, /1 \+ 1/, '发给 AI 的题干不能被选项文本误删');
   } finally {
     await server.stop();
     await new Promise<void>((resolve) => fake.close(() => resolve()));

@@ -174,7 +174,13 @@ export function createWebServer(options: WebServerOptions): WebServer {
 
     // 拉取 NapCat 群列表是唯一需要等待上游的路由，这里统一 await 一次。
     const result = await handleApiRequest(
-      { method, path: pathname, query: url.searchParams, body },
+      {
+        method,
+        path: pathname,
+        query: url.searchParams,
+        body,
+        contentType: request.headers['content-type'] ?? null,
+      },
       options.api,
     );
     sendJson(response, result.status, result.json);

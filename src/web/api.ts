@@ -1,3 +1,4 @@
+import type { AssignmentAnswerService } from '../assignments/service.ts';
 import type { Store, TodoFilter } from '../store/index.ts';
 import { TODO_PRIORITIES, TODO_STATUSES, type TodoPriority, type TodoStatus } from '../domain.ts';
 import { parseIso, toIsoWithOffset } from '../time.ts';
@@ -21,6 +22,7 @@ import type {
  *   GET    /api/todos/:id        读取单条
  *   PATCH  /api/todos/:id        局部更新（标题/详情/截止/优先级/状态）
  *   DELETE /api/todos/:id        删除
+ *   POST   /api/todos/:id/answers 学习通抓题 + AI 答案草稿（只读，不提交）
  *   GET    /api/groups           关注群列表
  *   GET    /api/status           运行状态
  *
@@ -35,6 +37,8 @@ export interface ApiRequest {
   query: URLSearchParams;
   /** 已解析的 JSON 体；无体或解析失败为 undefined */
   body: unknown;
+  /** 原始 Content-Type；AI 答题等有副作用的接口要求 application/json */
+  contentType: string | null;
 }
 
 export interface ApiResponse {
@@ -80,6 +84,11 @@ export interface ApiDeps {
    * 面板改造完成前，下面的「临时兼容层」把它翻译成面板现在读的旧 JSON。
    */
   napcatSetup: EndpointAdapter;
+  /**
+   * 学习通 AI 答题服务；null 表示未配置学习通账号，面板会提示先配置。
+   * 可选是为了让只关心待办 CRUD 的测试不必构造整套学习通依赖。
+   */
+  assignments?: AssignmentAnswerService | null;
 }
 
 const MAX_LIMIT = 500;
@@ -212,6 +221,22 @@ export function handleApiRequest(
     const id = Number(idPart);
     if (!Number.isInteger(id) || id <= 0) return json(400, { error: 'invalid_id' });
 
+    // POST /api/todos/:id/answers：抓题并生成 AI 答案草稿（只读，不提交）
+    if (segments[3] === 'answers') {
+      if (segments.length > 4) return json(404, { error: 'not_found' });
+      if (method !== 'POST') return json(405, { error: 'method_not_allowed' });
+      // 有副作用的接口要求 JSON：跨站表单发不出这个 Content-Type，
+      // 而跨站 fetch 会被 CORS 预检拦住，避免任意网页触发学习通/AI 调用。
+      if (!(request.contentType ?? '').toLowerCase().startsWith('application/json')) {
+        return json(415, {
+          error: 'unsupported_media_type',
+          message: '该接口只接受 application/json 请求',
+        });
+      }
+      return answerTodo(id, deps);
+    }
+    if (segments.length > 3) return json(404, { error: 'not_found' });
+
     if (method === 'GET') {
       const todo = deps.store.getTodo(id);
       return todo === null ? json(404, { error: 'not_found' }) : json(200, todo);
@@ -225,6 +250,29 @@ export function handleApiRequest(
   }
 
   return json(404, { error: 'not_found' });
+}
+
+async function answerTodo(id: number, deps: ApiDeps): Promise<ApiResponse> {
+  const todo = deps.store.getTodo(id);
+  if (todo === null) return json(404, { error: 'not_found' });
+
+  if (deps.assignments === undefined || deps.assignments === null) {
+    return json(503, {
+      error: 'chaoxing_not_configured',
+      message: '未配置学习通账号，无法获取题目；请先配置 CHAOXING_USERNAME / CHAOXING_PASSWORD。',
+    });
+  }
+
+  const result = await deps.assignments.answer(todo);
+  if (result.ok) return json(200, result);
+
+  const status =
+    result.code === 'busy'
+      ? 409
+      : result.code === 'not_chaoxing' || result.code === 'missing_target'
+        ? 400
+        : 502;
+  return json(status, { error: result.code, message: result.message });
 }
 
 // ── 临时兼容层（Task 5 删除）────────────────────────────────

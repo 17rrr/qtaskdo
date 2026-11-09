@@ -1,0 +1,208 @@
+import type { Todo } from '../domain.ts';
+import type {
+  ChaoxingQuestionClient,
+  ChaoxingQuestionTarget,
+} from '../sources/chaoxing/question-client.ts';
+import { parseQuestionPage } from '../sources/chaoxing/question-parse.ts';
+import type { AnswerSolver } from './solver.ts';
+import type {
+  AnswerAssignmentResult,
+  AssignmentQuestion,
+} from './types.ts';
+import {
+  AnswerValidationError,
+  validateAnswerDrafts,
+  type ValidateAnswersResult,
+} from './validate.ts';
+
+/**
+ * 「作业 → 抓题 → AI 草稿」的编排层。
+ *
+ * 它只依赖两个接缝：题目客户端（学习通）与答案生成器（AI）。HTTP、HTML 解析、
+ * AI 传输分别在各自模块里；这一层负责：
+ * - 从 Todo 里还原 workId/courseId/classId
+ * - 题目抓取失败/解析失败时返回结构化错误
+ * - AI 未配置时仍返回题目，方便人工作答
+ * - AI 返回格式错误时带 feedback 重试一次，之后保留题目并给出错误
+ *
+ * 永远不提交作业，也不把答案写回学习通。
+ */
+
+export interface AssignmentAnswerService {
+  answer(todo: Todo): Promise<AnswerAssignmentResult>;
+}
+
+export interface AssignmentAnswerServiceOptions {
+  questionClient: ChaoxingQuestionClient;
+  solver: AnswerSolver | null;
+  baseUrl: string;
+  /** 最终 AI 失败时通知状态栏；题目抓取失败由调用方根据返回值处理 */
+  onAiError?: (message: string) => void;
+}
+
+export function createAssignmentAnswerService(
+  options: AssignmentAnswerServiceOptions,
+): AssignmentAnswerService {
+  const inFlight = new Set<number>();
+
+  async function answerOnce(todo: Todo): Promise<AnswerAssignmentResult> {
+    if (todo.sourceKind !== 'chaoxing') {
+      return {
+        ok: false,
+        code: 'not_chaoxing',
+        message: '只有学习通作业支持 AI 答题',
+      };
+    }
+
+    const target = buildQuestionTarget(todo);
+    if (target === null) {
+      return {
+        ok: false,
+        code: 'missing_target',
+        message: '这条作业缺少 workId / courseId，无法定位题目',
+      };
+    }
+
+    const fetched = await options.questionClient.fetchQuestions(target);
+    if (!fetched.ok) {
+      return { ok: false, code: 'fetch', message: fetched.error.message };
+    }
+
+    const parsed = parseQuestionPage(fetched.html, { baseUrl: options.baseUrl });
+    if (!parsed.ok) {
+      return { ok: false, code: 'parse', message: parsed.error.message };
+    }
+
+    const warnings = [...parsed.warnings];
+    if (options.solver === null) {
+      return {
+        ok: true,
+        questions: parsed.questions,
+        drafts: [],
+        warnings,
+        aiEnabled: false,
+        model: null,
+        aiError: '未配置 AI，已只获取题目；请配置 AI_BASE_URL / AI_API_KEY / AI_MODEL',
+      };
+    }
+
+    const solved = await solveWithRetry(options.solver, parsed.questions);
+    if (!solved.ok) {
+      options.onAiError?.(solved.message);
+      return {
+        ok: true,
+        questions: parsed.questions,
+        drafts: [],
+        warnings,
+        aiEnabled: true,
+        model: options.solver.model,
+        aiError: solved.message,
+      };
+    }
+
+    return {
+      ok: true,
+      questions: parsed.questions,
+      drafts: solved.drafts,
+      warnings: [...warnings, ...solved.warnings],
+      aiEnabled: true,
+      model: options.solver.model,
+      aiError: null,
+    };
+  }
+
+  return {
+    async answer(todo: Todo): Promise<AnswerAssignmentResult> {
+      if (inFlight.has(todo.id)) {
+        return { ok: false, code: 'busy', message: '正在生成答案，请稍候再试' };
+      }
+      inFlight.add(todo.id);
+      try {
+        return await answerOnce(todo);
+      } finally {
+        inFlight.delete(todo.id);
+      }
+    },
+  };
+}
+
+export function buildQuestionTarget(
+  todo: Pick<Todo, 'sourceGroupId' | 'sourceMessageId' | 'sourceUrl'>,
+): ChaoxingQuestionTarget | null {
+  const courseId = digitsOf(todo.sourceGroupId);
+  const urlWorkId = queryValue(todo.sourceUrl, 'workId');
+  // 部分作业链接只有 taskrefId，没有 workId。sourceMessageId 此时存的是
+  // taskrefId，不能当作 workId 去查题目，否则会拿到别的作业/空页面。
+  const taskrefId = queryValue(todo.sourceUrl, 'taskrefId');
+  const workId = urlWorkId ?? (taskrefId === null ? digitsOf(todo.sourceMessageId) : null);
+  if (courseId === null || workId === null) return null;
+
+  return {
+    workId,
+    courseId,
+    classId:
+      queryValue(todo.sourceUrl, 'classId') ??
+      queryValue(todo.sourceUrl, 'clazzId') ??
+      queryValue(todo.sourceUrl, 'clazzid'),
+    referer: safeReferer(todo.sourceUrl),
+  };
+}
+
+async function solveWithRetry(
+  solver: AnswerSolver,
+  questions: AssignmentQuestion[],
+): Promise<
+  | ({ ok: true } & ValidateAnswersResult)
+  | { ok: false; message: string }
+> {
+  let feedback: string | undefined;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const raw = await solver.solve(questions, feedback);
+      return { ok: true, ...validateAnswerDrafts(raw, questions, solver.model) };
+    } catch (error) {
+      // 只对「格式不对」重试：网络/401/超时重试一次只会把等待时间和
+      // AI 费用翻倍，而且把传输错误当 feedback 对模型没有帮助。
+      if (attempt === 0 && error instanceof AnswerValidationError) {
+        feedback = error.feedback;
+        continue;
+      }
+      return { ok: false, message: `AI 答案生成失败：${messageOf(error)}` };
+    }
+  }
+  return { ok: false, message: 'AI 答案生成失败' };
+}
+
+function digitsOf(value: string | null): string | null {
+  if (value === null) return null;
+  const trimmed = value.trim();
+  return /^\d+$/.test(trimmed) ? trimmed : null;
+}
+
+function queryValue(url: string | null, name: string): string | null {
+  if (url === null) return null;
+  try {
+    const value = new URL(url).searchParams.get(name);
+    if (value === null || !/^\d+$/.test(value)) return null;
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+function safeReferer(url: string | null): string | null {
+  if (url === null) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'chaoxing.com' && !host.endsWith('.chaoxing.com')) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

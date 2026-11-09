@@ -8,6 +8,8 @@ import {
   type ApiResponse,
 } from './api.ts';
 import { openStore, type Store } from '../store/index.ts';
+import type { AssignmentAnswerService } from '../assignments/service.ts';
+import type { AnswerAssignmentResult } from '../assignments/types.ts';
 import type { NapCatApi } from '../onebot/api.ts';
 import type { EndpointAdapter, ProcessView } from '../endpoint/types.ts';
 
@@ -71,13 +73,18 @@ function deps(store?: Store, napcat: NapCatApi | null = null, setup?: EndpointAd
 function req(
   method: string,
   path: string,
-  options: { query?: Record<string, string>; body?: unknown } = {},
+  options: {
+    query?: Record<string, string>;
+    body?: unknown;
+    contentType?: string | null;
+  } = {},
 ): ApiRequest {
   return {
     method,
     path,
     query: new URLSearchParams(options.query ?? {}),
     body: options.body,
+    contentType: options.contentType === undefined ? 'application/json' : options.contentType,
   };
 }
 
@@ -920,5 +927,119 @@ test('兼容层：configure 结果里账号键仍叫 qq', () => {
   assert.equal(body.results.length, 1);
   assert.equal(body.results[0]?.qq, '123456', '内部字段 account 必须翻译成面板认识的 qq');
   assert.ok(!('account' in (body.results[0] ?? {})), '不该把内部字段泄漏到线上');
+  d.store.close();
+});
+test('POST /api/todos/:id/answers 抓题并返回 AI 草稿，不存在的服务返回 503', async () => {
+  const d = deps();
+  const todo = d.store.insertTodo({
+    title: '学习通作业',
+    detail: null,
+    dueAt: null,
+    priority: null,
+    needsReview: false,
+    sourceGroupId: '7',
+    sourceSenderId: null,
+    sourceSenderName: '课程',
+    sourceMessageId: '42',
+    sourceSnippet: null,
+    sourceKind: 'chaoxing',
+    sourceUrl: 'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=7&workId=42',
+    aiConfidence: null,
+  });
+
+  const withoutService = await handleApiRequest(req('POST', `/api/todos/${String(todo.id)}/answers`), d);
+  assert.equal(withoutService.status, 503);
+
+  const assignments: AssignmentAnswerService = {
+    async answer(target) {
+      assert.equal(target.id, todo.id);
+      return {
+        ok: true,
+        questions: [
+          {
+            externalId: 'q1',
+            index: 1,
+            type: 'single_choice',
+            typeLabel: '单选题',
+            stem: '1+1=?',
+            options: [
+              { label: 'A', text: '1' },
+              { label: 'B', text: '2' },
+            ],
+            images: [],
+          },
+        ],
+        drafts: [
+          {
+            questionExternalId: 'q1',
+            answer: 'B',
+            explanation: null,
+            confidence: 0.9,
+            model: 'm',
+          },
+        ],
+        warnings: [],
+        aiEnabled: true,
+        model: 'm',
+        aiError: null,
+      };
+    },
+  };
+  d.assignments = assignments;
+
+  const response = await handleApiRequest(req('POST', `/api/todos/${String(todo.id)}/answers`), d);
+  assert.equal(response.status, 200);
+  const body = response.json as AnswerAssignmentResult;
+  assert.equal(body.ok, true);
+  if (body.ok) assert.equal(body.drafts[0]?.answer, 'B');
+
+  const wrongMethod = await handleApiRequest(req('GET', `/api/todos/${String(todo.id)}/answers`), d);
+  assert.equal(wrongMethod.status, 405);
+
+  const wrongType = await handleApiRequest(
+    req('POST', `/api/todos/${String(todo.id)}/answers`, {
+      contentType: 'application/x-www-form-urlencoded',
+    }),
+    d,
+  );
+  assert.equal(wrongType.status, 415);
+
+  d.store.close();
+});
+
+test('AI 答题路由把抓题失败映射成 502，把非法目标映射成 400', async () => {
+  const d = deps();
+  const todo = d.store.insertTodo({
+    title: '学习通作业',
+    detail: null,
+    dueAt: null,
+    priority: null,
+    needsReview: false,
+    sourceGroupId: '7',
+    sourceSenderId: null,
+    sourceSenderName: null,
+    sourceMessageId: '42',
+    sourceSnippet: null,
+    sourceKind: 'chaoxing',
+    sourceUrl: null,
+    aiConfidence: null,
+  });
+
+  d.assignments = {
+    async answer() {
+      return { ok: false, code: 'fetch', message: '登录失效' };
+    },
+  };
+  const upstream = await handleApiRequest(req('POST', `/api/todos/${String(todo.id)}/answers`), d);
+  assert.equal(upstream.status, 502);
+
+  d.assignments = {
+    async answer() {
+      return { ok: false, code: 'missing_target', message: '缺少 workId' };
+    },
+  };
+  const badTarget = await handleApiRequest(req('POST', `/api/todos/${String(todo.id)}/answers`), d);
+  assert.equal(badTarget.status, 400);
+
   d.store.close();
 });
