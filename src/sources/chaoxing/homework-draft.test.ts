@@ -60,6 +60,19 @@ const TASK_PAGE = `<html><body>
   <a href="https://mooc1-api.chaoxing.com/mooc-ans/work/phone/doHomeWork?workId=42&index=0">开始作答</a>
 </body></html>`;
 
+const REAL_SINGLE_PAGE = `<!doctype html><html><body>
+  ${SESSION_INPUTS}
+  <h2 class="titType">1. 单选题</h2>
+  <div class="ans-cc timuStyle fontLabel workWrap">操作系统作业管理的主要功能是（ ）。</div>
+  <div class="Answer workTextWrap"><span data="answerq1" class="choose check" orichoice="A">A</span></div>
+  <div class="Answer workTextWrap"><span data="answerq1" class="choose check" orichoice="B">B</span></div>
+  <input type="hidden" name="answerq1" id="answerq1" value="" class="answerInput"/>
+  <input type="hidden" name="typeq1" value="0"/>
+  <input type="hidden" name="questionId" id="questionId" value="q1"/>
+  <input type="hidden" name="index" id="index" value="0"/>
+  <form id="submitTest"><input type="hidden" name="questionId" value="q1"/></form>
+</body></html>`;
+
 function harness(): { calls: Call[]; fetchImpl: typeof fetch } {
   const calls: Call[] = [];
   const fetchImpl: typeof fetch = async (input, init) => {
@@ -313,6 +326,56 @@ test('保存响应没有明确成功状态时按失败处理', async () => {
     assert.equal(result.saved, 0, `响应 ${body} 不应算保存成功`);
     assert.equal(result.failed.length, 1);
   }
+});
+
+test('taskrefId 入口 302 到 task-work 后仍能保存手机端草稿', async () => {
+  const posts: string[] = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (init?.method === 'POST') {
+      posts.push(String(init.body));
+      return new Response('{"status":true}');
+    }
+    if (url.includes('/android/mtaskmsgspecial')) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: '/mooc-ans/work/phone/task-work?taskrefId=42&courseId=7&classId=8',
+        },
+      });
+    }
+    if (url.includes('task-work')) {
+      return new Response(
+        `<html><body><a href="https://mooc1-api.chaoxing.com/work/phone/doHomeWork?workId=42&index=0">开始</a></body></html>`,
+      );
+    }
+    if (url.includes('doHomeWork') && url.includes('index=0')) return new Response(REAL_SINGLE_PAGE);
+    return new Response('<html></html>');
+  };
+  const client = createChaoxingDraftClient({
+    baseUrl: 'https://mooc1.chaoxing.com',
+    session: createCookieSession('UID=1'),
+    fetchImpl,
+  });
+
+  const result = await client.save(
+    {
+      workId: '42',
+      courseId: '7',
+      classId: '8',
+      entryUrl:
+        'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=42&courseId=7',
+    },
+    [{ questionId: 'q1', index: 1, answer: 'B' }],
+  );
+
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.saved, 1);
+  assert.equal(posts.length, 1);
+  const form = new URLSearchParams(posts[0] ?? '');
+  assert.equal(form.get('tempSave'), 'true');
+  assert.equal(form.get('answerq1'), 'B');
 });
 
 test('找不到作业入口时返回明确错误', async () => {

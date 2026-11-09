@@ -36,6 +36,11 @@ ADR 0004 只提供 AI 答案草稿，用户仍需把答案手工抄进学习通�
    「没保存成功」显示成已保存。
 7. **结果不落库**：保存结果只在本次响应和面板里展示；学习通页面才是草稿的
    真实来源，本程序不维护第二份答案状态。
+8. **支持 taskrefId 入口与手机端真实 DOM**：`/mooc-ans/android/mtaskmsgspecial`
+   会 302 到 `/mooc-ans/work/phone/task-work`，草稿入口页必须跟随站内跳转
+   （登录页/外部域不跟随）。手机端单选不是 radio，而是
+   `<span class="choose" data="answer<qid>" orichoice="A">`；解析器同时支持
+   这两种结构，答案写回隐藏的 `answer<qid>` 字段。
 
 ## 后果
 

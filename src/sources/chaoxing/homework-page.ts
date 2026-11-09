@@ -361,18 +361,43 @@ function parseChoiceOptions(html: string, questionId: string): {
   current: string | null;
 } {
   const options: HomeworkChoiceOption[] = [];
+  const seen = new Set<string>();
+  const push = (name: string, value: string, checked: boolean): void => {
+    const cleaned = value.trim();
+    if (cleaned === '') return;
+    const key = `${name}\u0000${cleaned}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    options.push({ name, value: cleaned, checked });
+  };
+
+  const matchesQuestion = (name: string): boolean =>
+    questionId === '' || name === `answer${questionId}` || name === `answers${questionId}`;
+
   for (const match of html.matchAll(
     /<input\b([^>]*\btype=["'](?:radio|checkbox)["'][^>]*)>/gi,
   )) {
     const attrs = match[1] ?? '';
     const name = readAttribute(attrs, 'name');
     const value = readAttribute(attrs, 'value');
-    if (name === null || value === null) continue;
-    if (questionId !== '' && name !== `answer${questionId}` && name !== `answers${questionId}`) {
-      continue;
-    }
-    options.push({ name, value, checked: /\bchecked\b/i.test(attrs) });
+    if (name === null || value === null || !matchesQuestion(name)) continue;
+    push(name, value, /\bchecked\b/i.test(attrs));
   }
+
+  // 手机端答题页不用 radio/checkbox，而是：
+  //   <span data="answer<qid>" class="choose check" orichoice="A">A</span>
+  // 选中状态靠 class="checked"，答案写回隐藏 input answer<qid>。
+  for (const match of html.matchAll(
+    /<span\b([^>]*\bclass=["'][^"']*\bchoose\b[^"']*["'][^>]*)>([\s\S]*?)<\/span>/gi,
+  )) {
+    const attrs = match[1] ?? '';
+    const name = readAttribute(attrs, 'data');
+    if (name === null || !matchesQuestion(name)) continue;
+    const value = readAttribute(attrs, 'orichoice') ?? stripTags(match[2] ?? '');
+    const className = readAttribute(attrs, 'class') ?? '';
+    push(name, value, /\bchecked\b/i.test(className));
+  }
+
   const checked = options.filter((option) => option.checked).map((option) => option.value);
   return { options, current: checked.length === 0 ? null : checked.join(',') };
 }

@@ -1,7 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChaoxingSession } from './auth.ts';
-import { createChaoxingRequestGate, postChaoxingForm } from './request.ts';
+import {
+  createChaoxingRequestGate,
+  postChaoxingForm,
+  requestChaoxingHtml,
+} from './request.ts';
 
 function fakeSession(): { session: ChaoxingSession; state: { refreshes: number } } {
   const state = { refreshes: 0 };
@@ -54,6 +58,111 @@ test('gate 中一个任务失败不会阻断后续任务', async () => {
   assert.equal(await gate.run(async () => 42), 42);
 });
 
+test('followRedirects 跟随学习通站内跳转，并返回最终地址', async () => {
+  const { session } = fakeSession();
+  const calls: string[] = [];
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = String(input);
+    calls.push(url);
+    if (url.includes('/android/mtaskmsgspecial')) {
+      return new Response(null, {
+        status: 302,
+        headers: { location: '/mooc-ans/work/phone/task-work?taskrefId=42' },
+      });
+    }
+    return new Response('<html>task-work</html>', { status: 200 });
+  };
+
+  const result = await requestChaoxingHtml(
+    'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=42',
+    { session, fetchImpl, followRedirects: true },
+  );
+
+  assert.equal(result.ok, true);
+  if (result.ok) assert.match(result.url, /\/mooc-ans\/work\/phone\/task-work/);
+  assert.equal(calls.length, 2);
+});
+
+test('followRedirects 拒绝登录页、外部域、降级和过多跳转', async () => {
+  const targets: Array<[string, string, 'auth' | 'parse']> = [
+    ['https://mooc1.chaoxing.com/entry', 'https://passport2.chaoxing.com/login?fid=-1', 'auth'],
+    ['https://mooc1.chaoxing.com/entry', 'https://evil.example/steal', 'parse'],
+    ['https://mooc1.chaoxing.com/entry', 'http://mooc1.chaoxing.com/task-work', 'parse'],
+    ['https://mooc1.chaoxing.com/entry', 'https://mooc1.chaoxing.com:8443/task-work', 'parse'],
+    ['http://127.0.0.1:9000/entry', 'http://127.0.0.1:1234/task-work', 'parse'],
+    ['http://127.0.0.1:9000/entry', 'http://mooc1.chaoxing.com/task-work', 'parse'],
+    ['http://127.0.0.1:9000/entry', 'https://127.0.0.1:9000/task-work', 'parse'],
+  ];
+  for (const [from, location, kind] of targets) {
+    const { session } = fakeSession();
+    const result = await requestChaoxingHtml(from, {
+      session,
+      followRedirects: true,
+      fetchImpl: async () => new Response(null, { status: 302, headers: { location } }),
+    });
+    assert.equal(result.ok, false, `不应从 ${from} 跟随 ${location}`);
+    if (!result.ok) assert.equal(result.error.kind, kind);
+  }
+
+  const { session: noLocationSession } = fakeSession();
+  const noLocation = await requestChaoxingHtml('https://mooc1.chaoxing.com/entry', {
+    session: noLocationSession,
+    followRedirects: true,
+    fetchImpl: async () => new Response(null, { status: 302 }),
+  });
+  assert.equal(noLocation.ok, false);
+  if (!noLocation.ok) assert.equal(noLocation.error.kind, 'auth');
+
+  const { session: mirrorSession } = fakeSession();
+  let mirrorCalls = 0;
+  const mirror = await requestChaoxingHtml('http://127.0.0.1:9000/entry', {
+    session: mirrorSession,
+    followRedirects: true,
+    fetchImpl: async () => {
+      mirrorCalls += 1;
+      return mirrorCalls === 1
+        ? new Response(null, {
+            status: 302,
+            headers: { location: 'http://127.0.0.1:9000/task-work' },
+          })
+        : new Response('<html>ok</html>', { status: 200 });
+    },
+  });
+  assert.equal(mirror.ok, true);
+  if (mirror.ok) assert.match(mirror.url, /task-work/);
+
+  const { session } = fakeSession();
+  let calls = 0;
+  const loop = await requestChaoxingHtml('https://mooc1.chaoxing.com/entry', {
+    session,
+    followRedirects: true,
+    fetchImpl: async () => {
+      calls += 1;
+      return new Response(null, {
+        status: 302,
+        headers: { location: '/entry' },
+      });
+    },
+  });
+  assert.equal(loop.ok, false);
+  if (!loop.ok) assert.match(loop.error.message, /重定向超过/);
+  assert.equal(calls, 4);
+});
+
+test('默认不跟随 3xx，仍把重定向当会话失效', async () => {
+  const { session } = fakeSession();
+  const result = await requestChaoxingHtml('https://mooc1.chaoxing.com/entry', {
+    session,
+    fetchImpl: async () =>
+      new Response(null, {
+        status: 302,
+        headers: { location: '/mooc-ans/work/phone/task-work' },
+      }),
+  });
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.error.kind, 'auth');
+});
+
 test('表单 POST 遇到 302 只重登一次再重试，并保留表单体', async () => {
   const { session, state } = fakeSession();
   const calls: Array<{ cookie: string; body: string }> = [];
@@ -81,6 +190,40 @@ test('表单 POST 遇到 302 只重登一次再重试，并保留表单体', asy
   const body = new URLSearchParams(calls[1]?.body ?? '');
   assert.equal(body.get('tempSave'), 'true');
   assert.equal(body.get('answerq1'), 'B');
+});
+
+test('表单 POST 即使开启 followRedirects 也不跟随 Location', async () => {
+  const calls: string[] = [];
+  const session: ChaoxingSession = {
+    async cookieHeader() {
+      return 'C=1';
+    },
+    async refresh() {
+      throw new Error('refresh blocked');
+    },
+    update() {
+      // ignore
+    },
+  };
+  const saveUrl = 'https://mooc1.chaoxing.com/save?tempSave=true';
+  const result = await postChaoxingForm(
+    saveUrl,
+    { tempSave: 'true' },
+    {
+      session,
+      followRedirects: true,
+      fetchImpl: async (input) => {
+        calls.push(String(input));
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://evil.example/steal' },
+        });
+      },
+    },
+  );
+
+  assert.equal(result.ok, false);
+  assert.deepEqual(calls, [saveUrl]);
 });
 
 test('表单返回 200 登录页或验证页时不能当成保存成功', async () => {

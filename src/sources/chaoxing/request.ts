@@ -28,6 +28,14 @@ export interface ChaoxingRequestOptions {
   accept?: string;
   /** 不传则不加锁（单元测试/单请求场景）；生产由 main 传入共享 gate。 */
   gate?: ChaoxingRequestGate;
+  /**
+   * 是否跟随学习通站内跳转；默认 false。
+   *
+   * 作业列表/题目接口把 3xx 当作会话失效信号；但 taskrefId 作业入口会
+   * 302 到 `/mooc-ans/work/phone/task-work`，草稿入口页必须跟随。
+   * 只跟随同一主机或 *.chaoxing.com 的 http(s) 地址，登录页/外部域一律拒绝。
+   */
+  followRedirects?: boolean;
 }
 
 export function createChaoxingRequestGate(): ChaoxingRequestGate {
@@ -60,6 +68,60 @@ const VERIFICATION_MARKERS = [
   '输入图片中的验证码',
   '请输入验证码',
 ];
+
+const MAX_REDIRECTS = 3;
+
+function redirectTarget(
+  response: Response,
+  currentUrl: string,
+  original: URL,
+): { ok: true; url: string } | { ok: false; message: string; kind: 'auth' | 'parse' } {
+  const location = response.headers.get('location');
+  if (location === null) {
+    return {
+      ok: false,
+      kind: 'auth',
+      message: `学习通返回 ${String(response.status)} 重定向但没有 Location，登录状态可能已失效`,
+    };
+  }
+  let next: URL;
+  try {
+    next = new URL(location, currentUrl);
+  } catch {
+    return { ok: false, kind: 'parse', message: '学习通重定向地址无法解析，已停止' };
+  }
+  if (isLoginRedirect(next)) {
+    return { ok: false, kind: 'auth', message: '学习通重定向到登录页，登录状态已失效' };
+  }
+  if (!isFollowableRedirect(next, original)) {
+    return { ok: false, kind: 'parse', message: '学习通重定向到外部地址或出现异常跳转，已停止' };
+  }
+  return { ok: true, url: next.toString() };
+}
+
+function isLoginRedirect(url: URL): boolean {
+  const host = url.hostname.toLowerCase();
+  return host.startsWith('passport') || url.pathname.toLowerCase().includes('/login');
+}
+
+/**
+ * 只跟随安全跳转：
+ * - chaoxing.com 必须是 https 默认端口，避免 Cookie 明文泄露或跳去陌生端口；
+ * - 其他主机只允许与入口完全同源（协议/主机/端口），覆盖回环测试与校园镜像。
+ */
+function isFollowableRedirect(next: URL, original: URL): boolean {
+  if (next.protocol !== 'http:' && next.protocol !== 'https:') return false;
+  const host = next.hostname.toLowerCase();
+  const isChaoxing = host === 'chaoxing.com' || host.endsWith('.chaoxing.com');
+  if (isChaoxing) {
+    return next.protocol === 'https:' && next.port === '';
+  }
+  return (
+    next.protocol === original.protocol &&
+    host === original.hostname.toLowerCase() &&
+    next.port === original.port
+  );
+}
 
 export type ChaoxingFormResult =
   | { ok: true; body: string; url: string; status: number }
@@ -184,73 +246,87 @@ async function performRequest(
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
+  const original = new URL(url);
   async function request(cookie: string): Promise<ChaoxingFetchResult> {
-    let response: Response;
-    try {
-      response = await fetchImpl(url, {
-        method: 'GET',
-        // 不自动跟随重定向：跳登录页是会话失效最明确的信号。
-        redirect: 'manual',
-        headers: {
-          cookie,
-          'user-agent': options.userAgent ?? CHAOXING_USER_AGENT,
-          accept: options.accept ?? 'text/html,application/xhtml+xml',
-          'accept-language': 'zh-CN,zh;q=0.9',
-          ...(options.referer === undefined ? {} : { referer: options.referer }),
-        },
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch (error) {
-      return fail('network', `请求学习通失败：${messageOf(error)}`);
-    }
+    let currentUrl = url;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      let response: Response;
+      try {
+        response = await fetchImpl(currentUrl, {
+          method: 'GET',
+          // 手动处理重定向：默认把 3xx 当作会话失效；草稿入口页按需跟随
+          // 站内跳转（taskrefId 作业会 302 到 task-work）。
+          redirect: 'manual',
+          headers: {
+            cookie,
+            'user-agent': options.userAgent ?? CHAOXING_USER_AGENT,
+            accept: options.accept ?? 'text/html,application/xhtml+xml',
+            'accept-language': 'zh-CN,zh;q=0.9',
+            ...(options.referer === undefined
+              ? {}
+              : { referer: hop === 0 ? options.referer : currentUrl }),
+          },
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (error) {
+        return fail('network', `请求学习通失败：${messageOf(error)}`);
+      }
 
-    options.session.update(response.headers);
+      options.session.update(response.headers);
 
-    if (response.status >= 300 && response.status < 400) {
-      return fail('auth', `学习通返回 ${String(response.status)} 重定向，登录状态可能已失效`);
-    }
-    if (response.status === 401) {
-      return fail('auth', '学习通拒绝访问（HTTP 401），登录状态可能已失效');
-    }
-    if (response.status === 403) {
-      // 403 可能是会话失效，也可能是 WAF/访问验证。不要用重登去撞一个
-      // 已经针对 IP/账号生效的风控。
-      return fail(
-        'verification',
-        '学习通拒绝访问（HTTP 403），可能是访问验证或网络限制；本程序不会自动重登或绕过',
-      );
-    }
-    if (response.status === 429) {
-      return fail('http', '学习通限流（HTTP 429），请调大 CHAOXING_POLL_MS 或稍后再试');
-    }
-    if (!response.ok) {
-      return fail('http', `学习通返回 HTTP ${String(response.status)}`);
-    }
+      if (response.status >= 300 && response.status < 400) {
+        if (options.followRedirects !== true) {
+          return fail('auth', `学习通返回 ${String(response.status)} 重定向，登录状态可能已失效`);
+        }
+        const next = redirectTarget(response, currentUrl, original);
+        if (!next.ok) return fail(next.kind, next.message);
+        currentUrl = next.url;
+        continue;
+      }
+      if (response.status === 401) {
+        return fail('auth', '学习通拒绝访问（HTTP 401），登录状态可能已失效');
+      }
+      if (response.status === 403) {
+        // 403 可能是会话失效，也可能是 WAF/访问验证。不要用重登去撞一个
+        // 已经针对 IP/账号生效的风控。
+        return fail(
+          'verification',
+          '学习通拒绝访问（HTTP 403），可能是访问验证或网络限制；本程序不会自动重登或绕过',
+        );
+      }
+      if (response.status === 429) {
+        return fail('http', '学习通限流（HTTP 429），请调大 CHAOXING_POLL_MS 或稍后再试');
+      }
+      if (!response.ok) {
+        return fail('http', `学习通返回 HTTP ${String(response.status)}`);
+      }
 
-    let html: string;
-    try {
-      html = await response.text();
-    } catch (error) {
-      return fail('network', `读取学习通响应失败：${messageOf(error)}`);
-    }
+      let html: string;
+      try {
+        html = await response.text();
+      } catch (error) {
+        return fail('network', `读取学习通响应失败：${messageOf(error)}`);
+      }
 
-    if (html.trim() === '') {
-      return fail('parse', '学习通返回了空页面，登录状态可能已失效或接口已变更');
-    }
+      if (html.trim() === '') {
+        return fail('parse', '学习通返回了空页面，登录状态可能已失效或接口已变更');
+      }
 
-    // 先判登录页：登录页本身也可能带验证码，误判成「访问验证」会让用户
-    // 去处理一个不存在的验证码流程。
-    if (LOGIN_MARKERS.some((marker) => html.includes(marker))) {
-      return fail('auth', '学习通返回登录页，登录状态已失效');
-    }
-    if (VERIFICATION_MARKERS.some((marker) => html.includes(marker))) {
-      return fail(
-        'verification',
-        '学习通触发访问验证（验证码）；本程序不会绕过验证码，请稍后再试或检查账号/IP 是否被风控',
-      );
-    }
+      // 先判登录页：登录页本身也可能带验证码，误判成「访问验证」会让用户
+      // 去处理一个不存在的验证码流程。
+      if (LOGIN_MARKERS.some((marker) => html.includes(marker))) {
+        return fail('auth', '学习通返回登录页，登录状态已失效');
+      }
+      if (VERIFICATION_MARKERS.some((marker) => html.includes(marker))) {
+        return fail(
+          'verification',
+          '学习通触发访问验证（验证码）；本程序不会绕过验证码，请稍后再试或检查账号/IP 是否被风控',
+        );
+      }
 
-    return { ok: true, html, url: response.url || url };
+      return { ok: true, html, url: response.url || currentUrl };
+    }
+    return fail('parse', `学习通重定向超过 ${String(MAX_REDIRECTS)} 次，已停止`);
   }
 
   let cookie: string;

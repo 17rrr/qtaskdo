@@ -286,6 +286,7 @@ async function loadEntryPage(
     timeoutMs: options.timeoutMs,
     userAgent: options.userAgent,
     gate: options.gate,
+    followRedirects: true,
     referer: baseUrl,
   });
   if (!first.ok) return first;
@@ -304,6 +305,7 @@ async function loadEntryPage(
           timeoutMs: options.timeoutMs,
           userAgent: options.userAgent,
           gate: options.gate,
+          followRedirects: true,
           referer: first.url,
         });
         return zero.ok
@@ -345,6 +347,7 @@ async function loadEntryPage(
     timeoutMs: options.timeoutMs,
     userAgent: options.userAgent,
     gate: options.gate,
+    followRedirects: true,
     referer: first.url,
   });
   return phone.ok
@@ -377,6 +380,7 @@ async function walkQuestions(
       timeoutMs: options.timeoutMs,
       userAgent: options.userAgent,
       gate: options.gate,
+      followRedirects: true,
       referer: page.url,
     });
     if (!next.ok) return { ok: false, error: next.error };

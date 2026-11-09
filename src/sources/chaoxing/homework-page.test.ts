@@ -78,6 +78,34 @@ test('页面里的 tempSave=false 会被覆盖，缺少提交表单时拒绝保�
   );
 });
 
+test('识别手机端 span.choose 选项结构并写回隐藏 answer 字段', () => {
+  const html = `<!doctype html><html><body>
+    ${SESSION_INPUTS}
+    <h2 class="titType">1. 单选题</h2>
+    <div class="ans-cc timuStyle fontLabel workWrap">操作系统作业管理的主要功能是（ ）。</div>
+    <div class="Answer workTextWrap"><span data="answerq1" class="choose check" aria-label="选项A.作业调度与控制" orichoice="A">A</span><div class="centerSpan workWrap">作业调度与控制</div></div>
+    <div class="Answer workTextWrap"><span data="answerq1" class="choose check" aria-label="选项B.作业提交" orichoice="B">B</span><div class="centerSpan workWrap">作业提交</div></div>
+    <div class="Answer workTextWrap"><span data="answerq1" class="choose check" aria-label="选项C.作业准备" orichoice="C">C</span><div class="centerSpan workWrap">作业准备</div></div>
+    <div class="Answer workTextWrap"><span data="answerq1" class="choose check" aria-label="选项D.编制程序" orichoice="D">D</span><div class="centerSpan workWrap">编制程序</div></div>
+    <input type="hidden" name="answerq1" id="answerq1" value="" class="answerInput"/>
+    <input type="hidden" name="typeq1" value="0"/>
+    <input type="hidden" name="questionId" id="questionId" value="q1"/>
+    <input type="hidden" name="index" id="index" value="0"/>
+    <form id="submitTest"><input type="hidden" name="questionId" value="q1"/></form>
+  </body></html>`;
+
+  const question = parsePhoneQuestion(html);
+  assert.equal(question.type, 0);
+  assert.deepEqual(
+    question.choiceOptions.map((option) => option.value),
+    ['A', 'B', 'C', 'D'],
+  );
+
+  const form = buildDraftSaveForm(html, { choice: 'B' });
+  assert.equal(form.answerq1, 'B');
+  assert.equal(form.tempSave, 'true');
+});
+
 test('填空题把每个空映射到 answer{qid}{slot}', () => {
   const html = `<!doctype html><html><body>
     ${SESSION_INPUTS}
