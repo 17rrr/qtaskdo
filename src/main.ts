@@ -7,6 +7,10 @@ import { createBatcher } from './pipeline/batcher.ts';
 import { createProcessor } from './pipeline/processor.ts';
 import { createChatClient } from './ai/chat.ts';
 import { createAiExtractor, type Extractor } from './ai/extractor.ts';
+import {
+  createDraftSubmissionService,
+  type DraftSubmissionService,
+} from './assignments/draft-service.ts';
 import { createAssignmentAnswerService, type AssignmentAnswerService } from './assignments/service.ts';
 import { createAiAnswerSolver } from './assignments/solver.ts';
 import { createQqBotClient } from './notify/qqbot.ts';
@@ -21,6 +25,7 @@ import {
   type ChaoxingSession,
 } from './sources/chaoxing/auth.ts';
 import { createChaoxingClient } from './sources/chaoxing/client.ts';
+import { createChaoxingDraftClient } from './sources/chaoxing/homework-draft.ts';
 import { createChaoxingPoller, type ChaoxingPoller } from './sources/chaoxing/poller.ts';
 import { createChaoxingQuestionClient } from './sources/chaoxing/question-client.ts';
 import { createChaoxingRequestGate } from './sources/chaoxing/request.ts';
@@ -121,6 +126,7 @@ async function main(): Promise<void> {
   // 避免各自登录一次。
   let chaoxingPoller: ChaoxingPoller | null = null;
   let assignmentAnswerer: AssignmentAnswerService | null = null;
+  let draftSubmitter: DraftSubmissionService | null = null;
   if (config.chaoxing !== null) {
     const session = buildChaoxingSession(config.chaoxing);
     // 作业轮询和面板 AI 抓题共用一把门闩：同一时刻只发一个学习通请求，
@@ -172,6 +178,14 @@ async function main(): Promise<void> {
         logger.error(message);
         statusTracker.recordError('ai', message);
       },
+    });
+
+    draftSubmitter = createDraftSubmissionService({
+      draftClient: createChaoxingDraftClient({
+        baseUrl: config.chaoxing.baseUrl,
+        session,
+        gate,
+      }),
     });
   }
 
@@ -282,6 +296,7 @@ async function main(): Promise<void> {
           timeZone: config.timeZone,
         }),
       assignments: assignmentAnswerer,
+      assignmentsDraft: draftSubmitter,
       // NapCat 引导：只探测 + 写配置文件，不下载不打包。
       napcatSetup: createNapCatSetup({
         targetUrl: onebotUrl,

@@ -1,3 +1,7 @@
+import type {
+  DraftSubmissionAnswer,
+  DraftSubmissionService,
+} from '../assignments/draft-service.ts';
 import type { AssignmentAnswerService } from '../assignments/service.ts';
 import type { Store, TodoFilter } from '../store/index.ts';
 import { TODO_PRIORITIES, TODO_STATUSES, type TodoPriority, type TodoStatus } from '../domain.ts';
@@ -23,6 +27,7 @@ import type {
  *   PATCH  /api/todos/:id        局部更新（标题/详情/截止/优先级/状态）
  *   DELETE /api/todos/:id        删除
  *   POST   /api/todos/:id/answers 学习通抓题 + AI 答案草稿（只读，不提交）
+ *   POST   /api/todos/:id/draft   人工确认后保存学习通草稿（tempSave=true，不正式提交）
  *   GET    /api/groups           关注群列表
  *   GET    /api/status           运行状态
  *
@@ -89,6 +94,8 @@ export interface ApiDeps {
    * 可选是为了让只关心待办 CRUD 的测试不必构造整套学习通依赖。
    */
   assignments?: AssignmentAnswerService | null;
+  /** 人工确认后保存到学习通草稿；null 表示未配置学习通账号 */
+  assignmentsDraft?: DraftSubmissionService | null;
 }
 
 const MAX_LIMIT = 500;
@@ -100,6 +107,10 @@ function json(status: number, body: unknown): ApiResponse {
 
 function asString(value: unknown): string | null {
   return typeof value === 'string' ? value : null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** 校验并规整状态值。 */
@@ -235,6 +246,19 @@ export function handleApiRequest(
       }
       return answerTodo(id, deps);
     }
+
+    // POST /api/todos/:id/draft：人工确认后保存到学习通草稿（tempSave=true）
+    if (segments[3] === 'draft') {
+      if (segments.length > 4) return json(404, { error: 'not_found' });
+      if (method !== 'POST') return json(405, { error: 'method_not_allowed' });
+      if (!(request.contentType ?? '').toLowerCase().startsWith('application/json')) {
+        return json(415, {
+          error: 'unsupported_media_type',
+          message: '该接口只接受 application/json 请求',
+        });
+      }
+      return saveDraft(id, request, deps);
+    }
     if (segments.length > 3) return json(404, { error: 'not_found' });
 
     if (method === 'GET') {
@@ -270,6 +294,68 @@ async function answerTodo(id: number, deps: ApiDeps): Promise<ApiResponse> {
     result.code === 'busy'
       ? 409
       : result.code === 'not_chaoxing' || result.code === 'missing_target'
+        ? 400
+        : 502;
+  return json(status, { error: result.code, message: result.message });
+}
+
+async function saveDraft(
+  id: number,
+  request: ApiRequest,
+  deps: ApiDeps,
+): Promise<ApiResponse> {
+  const todo = deps.store.getTodo(id);
+  if (todo === null) return json(404, { error: 'not_found' });
+
+  if (deps.assignmentsDraft === undefined || deps.assignmentsDraft === null) {
+    return json(503, {
+      error: 'chaoxing_not_configured',
+      message: '未配置学习通账号，无法保存草稿。',
+    });
+  }
+
+  if (!isRecord(request.body)) return json(400, { error: 'invalid_body' });
+  if (request.body.confirm !== true) {
+    return json(400, {
+      error: 'confirmation_required',
+      message: '保存草稿需要显式确认（confirm=true）',
+    });
+  }
+
+  const rawAnswers = request.body.answers;
+  if (!Array.isArray(rawAnswers) || rawAnswers.length === 0) {
+    return json(400, { error: 'answers_required', message: 'answers 不能为空' });
+  }
+
+  const answers: DraftSubmissionAnswer[] = [];
+  for (const raw of rawAnswers) {
+    if (!isRecord(raw)) return json(400, { error: 'invalid_answer' });
+    const questionId = asString(raw.questionId)?.trim() ?? '';
+    const answer = asString(raw.answer);
+    if (questionId === '' || answer === null) {
+      return json(400, { error: 'invalid_answer', message: '每项需要 questionId 与 answer' });
+    }
+    const rawIndex = raw.index;
+    if (rawIndex !== undefined && rawIndex !== null && typeof rawIndex !== 'number') {
+      return json(400, { error: 'invalid_answer', message: 'index 必须是数字或 null' });
+    }
+    answers.push({
+      questionId,
+      index: typeof rawIndex === 'number' ? rawIndex : null,
+      answer,
+    });
+  }
+
+  const result = await deps.assignmentsDraft.save(todo, answers);
+  if (result.ok) return json(200, result);
+
+  const status =
+    result.code === 'busy'
+      ? 409
+      : result.code === 'not_chaoxing' ||
+          result.code === 'missing_target' ||
+          result.code === 'no_answers' ||
+          result.code === 'invalid_answers'
         ? 400
         : 502;
   return json(status, { error: result.code, message: result.message });

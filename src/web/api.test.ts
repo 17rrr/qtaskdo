@@ -8,6 +8,10 @@ import {
   type ApiResponse,
 } from './api.ts';
 import { openStore, type Store } from '../store/index.ts';
+import type {
+  DraftSubmissionAnswer,
+  DraftSubmissionService,
+} from '../assignments/draft-service.ts';
 import type { AssignmentAnswerService } from '../assignments/service.ts';
 import type { AnswerAssignmentResult } from '../assignments/types.ts';
 import type { NapCatApi } from '../onebot/api.ts';
@@ -1040,6 +1044,123 @@ test('AI 答题路由把抓题失败映射成 502，把非法目标映射成 400
   };
   const badTarget = await handleApiRequest(req('POST', `/api/todos/${String(todo.id)}/answers`), d);
   assert.equal(badTarget.status, 400);
+
+  d.store.close();
+});
+
+test('POST /api/todos/:id/draft 需要显式确认，并调用草稿保存服务', async () => {
+  const d = deps();
+  const todo = d.store.insertTodo({
+    title: '学习通作业',
+    detail: null,
+    dueAt: null,
+    priority: null,
+    needsReview: false,
+    sourceGroupId: '7',
+    sourceSenderId: null,
+    sourceSenderName: null,
+    sourceMessageId: '42',
+    sourceSnippet: null,
+    sourceKind: 'chaoxing',
+    sourceUrl: 'https://mooc1.chaoxing.com/task?workId=42&courseId=7',
+    aiConfidence: null,
+  });
+  const path = `/api/todos/${String(todo.id)}/draft`;
+
+  const withoutService = await handleApiRequest(
+    req('POST', path, { body: { confirm: true, answers: [] } }),
+    d,
+  );
+  assert.equal(withoutService.status, 503);
+
+  const calls: Array<{ id: number; answers: DraftSubmissionAnswer[] }> = [];
+  const service: DraftSubmissionService = {
+    async save(target, answers) {
+      calls.push({ id: target.id, answers });
+      return {
+        ok: true,
+        saved: answers.length,
+        failed: [],
+        rejected: [],
+        warnings: [],
+        message: `已保存 ${String(answers.length)} 道题`,
+      };
+    },
+  };
+  d.assignmentsDraft = service;
+
+  const noConfirm = await handleApiRequest(
+    req('POST', path, { body: { answers: [{ questionId: 'q1', answer: 'B' }] } }),
+    d,
+  );
+  assert.equal(noConfirm.status, 400);
+
+  const response = await handleApiRequest(
+    req('POST', path, {
+      body: {
+        confirm: true,
+        answers: [{ questionId: 'q1', index: 1, answer: 'B' }],
+      },
+    }),
+    d,
+  );
+  assert.equal(response.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.id, todo.id);
+  assert.deepEqual(calls[0]?.answers, [{ questionId: 'q1', index: 1, answer: 'B' }]);
+
+  const wrongType = await handleApiRequest(
+    req('POST', path, {
+      contentType: 'application/x-www-form-urlencoded',
+      body: { confirm: true, answers: [] },
+    }),
+    d,
+  );
+  assert.equal(wrongType.status, 415);
+
+  d.store.close();
+});
+
+test('草稿保存的 busy / upstream 错误映射成 409 / 502', async () => {
+  const d = deps();
+  const todo = d.store.insertTodo({
+    title: '学习通作业',
+    detail: null,
+    dueAt: null,
+    priority: null,
+    needsReview: false,
+    sourceGroupId: '7',
+    sourceSenderId: null,
+    sourceSenderName: null,
+    sourceMessageId: '42',
+    sourceSnippet: null,
+    sourceKind: 'chaoxing',
+    sourceUrl: 'https://mooc1.chaoxing.com/task?workId=42&courseId=7',
+    aiConfidence: null,
+  });
+  const path = `/api/todos/${String(todo.id)}/draft`;
+  const body = { confirm: true, answers: [{ questionId: 'q1', answer: 'B' }] };
+
+  d.assignmentsDraft = {
+    async save() {
+      return { ok: false, code: 'busy', message: '正在保存' };
+    },
+  };
+  assert.equal((await handleApiRequest(req('POST', path, { body }), d)).status, 409);
+
+  d.assignmentsDraft = {
+    async save() {
+      return { ok: false, code: 'upstream', message: '登录失效' };
+    },
+  };
+  assert.equal((await handleApiRequest(req('POST', path, { body }), d)).status, 502);
+
+  d.assignmentsDraft = {
+    async save() {
+      return { ok: false, code: 'invalid_answers', message: '答案包含控制字符' };
+    },
+  };
+  assert.equal((await handleApiRequest(req('POST', path, { body }), d)).status, 400);
 
   d.store.close();
 });
