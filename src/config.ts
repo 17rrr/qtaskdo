@@ -18,17 +18,25 @@ export interface QqBotConfig {
 }
 
 /**
- * 学习通作业同步配置。
+ * 学习通认证方式。
  *
- * 只支持 Cookie 认证：手机号/密码登录需要 AES 加密与验证码，且把密码写进
- * 环境变量比一次性 Cookie 风险更高。Cookie 失效时同步会明确报错，等用户更新。
+ * 产品默认让用户只提供账号密码：进程启动时登录，会话过期自动重登，密码只
+ * 存在于进程内存。Cookie 模式保留给调试、测试，以及不方便在环境里放密码的
+ * 部署；两种方式互斥，避免「配了 Cookie 又配密码」时行为不明确。
  */
+export type ChaoxingAuth =
+  | { kind: 'cookie'; cookie: string }
+  | { kind: 'password'; username: string; password: string; fid: string | null };
+
+/** 学习通作业同步配置。 */
 export interface ChaoxingConfig {
-  cookie: string;
+  auth: ChaoxingAuth;
   /** 轮询间隔（毫秒） */
   pollMs: number;
   /** 学习通 Web 基址，测试可指向本地假端点 */
   baseUrl: string;
+  /** 登录服务基址，测试可指向本地假端点 */
+  loginBaseUrl: string;
 }
 
 export interface Config {
@@ -98,9 +106,34 @@ const DEFAULT_DUE_LEAD_MS = 60 * 60 * 1000;
 const DEFAULT_SCHEDULER_INTERVAL_MS = 60 * 1000;
 const DEFAULT_HTTP_HOST = '127.0.0.1';
 const DEFAULT_CHAOXING_BASE_URL = 'https://mooc1.chaoxing.com';
+const DEFAULT_CHAOXING_LOGIN_BASE_URL = 'https://passport2.chaoxing.com';
 const DEFAULT_CHAOXING_POLL_MS = 30 * 60 * 1000;
 /** 学习通有风控，轮询不能太快；一分钟是硬下限。 */
 const MIN_CHAOXING_POLL_MS = 60 * 1000;
+
+function isLoopbackHost(hostname: string): boolean {
+  // URL.hostname 对 IPv6 会保留方括号（如 [::1]），比较前去掉。
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+/**
+ * 配置已经读进内存后，从 `process.env` 删除长期机密。
+ *
+ * NapCat/QQ 是第三方子进程；spawn 时不传 env 会继承整个 process.env。
+ * 这些变量只属于本程序，没必要让子进程读到。账号密码仍由 config 对象持有，
+ * 不影响后续登录。
+ */
+const SECRET_ENV_KEYS = [
+  'CHAOXING_PASSWORD',
+  'CHAOXING_COOKIE',
+  'AI_API_KEY',
+  'QQBOT_CLIENT_SECRET',
+] as const;
+
+export function scrubSecretsFromEnv(env: Record<string, string | undefined>): void {
+  for (const key of SECRET_ENV_KEYS) delete env[key];
+}
 
 export function loadConfig(env: Record<string, string | undefined>): LoadResult {
   const errors: string[] = [];
@@ -142,6 +175,46 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
     const raw = env[key];
     if (raw === undefined || raw.trim() === '') return undefined;
     return raw.trim();
+  };
+
+  /**
+   * 与 optional 相同，但保留原始空白。
+   * 密码可能以空格开头/结尾，不能在这里 trim；账号在 auth 模块里单独 trim。
+   */
+  const optionalRaw = (key: string): string | undefined => {
+    const raw = env[key];
+    if (raw === undefined || raw === '') return undefined;
+    return raw;
+  };
+
+  /**
+   * 校验并规范化 HTTP 基址：只保留 origin + pathname，不允许账号、查询串、
+   * 片段；明文 http 只允许回环地址，避免会话 Cookie / 密码明文过网。
+   */
+  const httpBaseUrl = (key: string, raw: string): string => {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('unsupported protocol');
+      }
+      if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
+        errors.push(
+          `配置 ${key} 使用明文 http 时只允许回环地址（127.0.0.1 / localhost / ::1），其余必须用 https`,
+        );
+      }
+      if (
+        parsed.username !== '' ||
+        parsed.password !== '' ||
+        parsed.search !== '' ||
+        parsed.hash !== ''
+      ) {
+        errors.push(`配置 ${key} 不能包含账号、查询串或片段，只填 scheme + host + 可选路径`);
+      }
+      return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+    } catch {
+      errors.push(`配置 ${key} 不是合法的 http(s) URL，当前为 "${raw}"`);
+      return raw.replace(/\/+$/, '');
+    }
   };
 
   const onebotToken = required('ONEBOT_ACCESS_TOKEN');
@@ -219,11 +292,55 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
     );
   }
 
-  // 学习通是可选来源：只有配了 Cookie 才启用。Cookie 失效不会影响主管道，
-  // 同步器会把错误写进日志与面板，等用户更新 Cookie。
-  const chaoxingCookie = optional('CHAOXING_COOKIE') ?? null;
+  // 学习通是可选来源：账号密码是产品默认，Cookie 保留为兼容/调试模式。
+  // 两者互斥，避免「Cookie 已过期但账号密码可用」时行为取决于实现细节。
+  const chaoxingUsername = optional('CHAOXING_USERNAME');
+  const chaoxingPassword = optionalRaw('CHAOXING_PASSWORD');
+  const chaoxingCookie = optional('CHAOXING_COOKIE');
+  const hasUsername = chaoxingUsername !== undefined;
+  const hasPassword = chaoxingPassword !== undefined;
+  const hasAnyPasswordCredential = hasUsername || hasPassword;
+
+  if (chaoxingPassword !== undefined && chaoxingPassword.trim() === '') {
+    errors.push('配置 CHAOXING_PASSWORD 不能只包含空白字符');
+  }
+
   let chaoxing: ChaoxingConfig | null = null;
-  if (chaoxingCookie !== null) {
+  if (hasAnyPasswordCredential && chaoxingCookie !== undefined) {
+    // 先报冲突，再报缺项：用户已经有一只脚踩在两种模式上时，
+    // 先告诉他「只能留一种」比只报「密码没填」更接近真实修复动作。
+    errors.push('学习通账号密码与 CHAOXING_COOKIE 只能配置一种');
+  } else if (hasUsername !== hasPassword) {
+    errors.push(
+      '学习通账号密码配置不完整，必须同时设置 CHAOXING_USERNAME 和 CHAOXING_PASSWORD',
+    );
+  } else if (chaoxingUsername !== undefined && chaoxingPassword !== undefined) {
+    const chaoxingPollMs = positiveInt(
+      'CHAOXING_POLL_MS',
+      DEFAULT_CHAOXING_POLL_MS,
+      MIN_CHAOXING_POLL_MS,
+    );
+    const chaoxingBaseUrl = httpBaseUrl(
+      'CHAOXING_BASE_URL',
+      optional('CHAOXING_BASE_URL') ?? DEFAULT_CHAOXING_BASE_URL,
+    );
+    const loginBaseUrl = httpBaseUrl(
+      'CHAOXING_LOGIN_BASE_URL',
+      optional('CHAOXING_LOGIN_BASE_URL') ?? DEFAULT_CHAOXING_LOGIN_BASE_URL,
+    );
+
+    chaoxing = {
+      auth: {
+        kind: 'password',
+        username: chaoxingUsername,
+        password: chaoxingPassword,
+        fid: optional('CHAOXING_FID') ?? null,
+      },
+      pollMs: chaoxingPollMs,
+      baseUrl: chaoxingBaseUrl,
+      loginBaseUrl,
+    };
+  } else if (chaoxingCookie !== undefined) {
     // Cookie 会原样放进 HTTP 头。控制字符（含 CR/LF/NUL）会破坏请求或造成头注入，
     // 统一在这里拒绝，让配置错误在启动时暴露，而不是变成运行时同步失败。
     if (/[\u0000-\u001f\u007f]/.test(chaoxingCookie)) {
@@ -235,43 +352,15 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
       DEFAULT_CHAOXING_POLL_MS,
       MIN_CHAOXING_POLL_MS,
     );
-    const chaoxingBaseRaw = optional('CHAOXING_BASE_URL') ?? DEFAULT_CHAOXING_BASE_URL;
-    let chaoxingBaseUrl = chaoxingBaseRaw;
-    try {
-      const parsed = new URL(chaoxingBaseRaw);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        throw new Error('unsupported protocol');
-      }
-      // Cookie 会随请求发出。非回环地址必须用 https，否则会话凭据会明文过网。
-      if (parsed.protocol === 'http:') {
-        const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-        const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
-        if (!isLoopback) {
-          errors.push(
-            '配置 CHAOXING_BASE_URL 使用明文 http 时只允许回环地址（127.0.0.1 / localhost / ::1），其余必须用 https',
-          );
-        }
-      }
-      if (
-        parsed.username !== '' ||
-        parsed.password !== '' ||
-        parsed.search !== '' ||
-        parsed.hash !== ''
-      ) {
-        errors.push(
-          '配置 CHAOXING_BASE_URL 不能包含账号、查询串或片段，只填 scheme + host + 可选路径',
-        );
-      }
-      // 只保留 origin + pathname。拼接接口路径时统一按「无尾斜杠」处理，
-      // 避免出现 //work/stu-work 或把接口路径拼进查询串。
-      chaoxingBaseUrl = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
-    } catch {
-      errors.push(
-        `配置 CHAOXING_BASE_URL 不是合法的 http(s) URL，当前为 "${chaoxingBaseRaw}"`,
-      );
-    }
-
-    chaoxing = { cookie: chaoxingCookie, pollMs: chaoxingPollMs, baseUrl: chaoxingBaseUrl };
+    chaoxing = {
+      auth: { kind: 'cookie', cookie: chaoxingCookie },
+      pollMs: chaoxingPollMs,
+      baseUrl: httpBaseUrl(
+        'CHAOXING_BASE_URL',
+        optional('CHAOXING_BASE_URL') ?? DEFAULT_CHAOXING_BASE_URL,
+      ),
+      loginBaseUrl: DEFAULT_CHAOXING_LOGIN_BASE_URL,
+    };
   }
 
   const dueLeadMs = positiveInt('DUE_LEAD_MS', DEFAULT_DUE_LEAD_MS, 1);

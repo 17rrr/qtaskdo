@@ -1,4 +1,4 @@
-import { loadConfig } from './config.ts';
+import { loadConfig, scrubSecretsFromEnv, type ChaoxingConfig } from './config.ts';
 import { createLogger } from './logger.ts';
 import { createOneBotServer } from './onebot/server.ts';
 import { normalizeGroupMessage } from './onebot/normalize.ts';
@@ -12,6 +12,11 @@ import { createStatusTracker } from './web/api.ts';
 import { createWebServer } from './web/server.ts';
 import { createNapCatApi } from './onebot/api.ts';
 import { createNapCatSetup } from './endpoint/napcat/adapter.ts';
+import {
+  createChaoxingPasswordSession,
+  createCookieSession,
+  type ChaoxingSession,
+} from './sources/chaoxing/auth.ts';
 import { createChaoxingClient } from './sources/chaoxing/client.ts';
 import { createChaoxingPoller } from './sources/chaoxing/poller.ts';
 import { resolve } from 'node:path';
@@ -38,6 +43,9 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     return;
   }
+
+  // 配置对象已经持有这些机密；从环境里删掉，避免 NapCat/QQ 子进程继承。
+  scrubSecretsFromEnv(process.env);
 
   const store = openStore({ dataDir: config.dataDir });
   store.migrate();
@@ -103,15 +111,15 @@ async function main(): Promise<void> {
           },
         });
 
-  // 学习通作业是独立的只读来源：配了 Cookie 才启用，失败只记录错误，
-  // 不影响 QQ 群消息与推送主链路。
+  // 学习通作业是独立的只读来源：配了账号密码或 Cookie 才启用，失败只记录
+  // 错误，不影响 QQ 群消息与推送主链路。
   const chaoxingPoller =
     config.chaoxing === null
       ? null
       : createChaoxingPoller({
           client: createChaoxingClient({
             baseUrl: config.chaoxing.baseUrl,
-            cookie: config.chaoxing.cookie
+            session: buildChaoxingSession(config.chaoxing),
           }),
           store,
           timeZone: config.timeZone,
@@ -269,8 +277,8 @@ async function main(): Promise<void> {
   );
   logger.info(
     config.chaoxing === null
-      ? '未配置学习通 Cookie，作业同步关闭。'
-      : `学习通作业同步已启用：每 ${Math.round(config.chaoxing.pollMs / 60000)} 分钟检查一次。`,
+      ? '未配置学习通账号，作业同步关闭。'
+      : `学习通作业同步已启用（${config.chaoxing.auth.kind === 'password' ? '账号密码登录' : 'Cookie'}）：每 ${Math.round(config.chaoxing.pollMs / 60000)} 分钟检查一次。`,
   );
   logger.info('请在 NapCat 中配置反向 WebSocket 指向上述地址。');
 
@@ -296,6 +304,18 @@ async function main(): Promise<void> {
 
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+}
+
+function buildChaoxingSession(config: ChaoxingConfig): ChaoxingSession {
+  if (config.auth.kind === 'cookie') {
+    return createCookieSession(config.auth.cookie);
+  }
+  return createChaoxingPasswordSession({
+    username: config.auth.username,
+    password: config.auth.password,
+    fid: config.auth.fid,
+    loginBaseUrl: config.loginBaseUrl,
+  });
 }
 
 main().catch((error: unknown) => {

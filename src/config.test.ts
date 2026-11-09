@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadConfig } from './config.ts';
+import { loadConfig, scrubSecretsFromEnv } from './config.ts';
 
 const VALID_ENV = {
   ONEBOT_ACCESS_TOKEN: 'secret-token',
@@ -155,7 +155,8 @@ test('学习通 Cookie 打开同步，默认 30 分钟轮询', () => {
   });
   assert.deepEqual(errors, []);
   assert.ok(config?.chaoxing);
-  assert.equal(config.chaoxing.cookie, 'UID=1; _uid=2; fid=503');
+  assert.equal(config.chaoxing.auth.kind === 'cookie' ? config.chaoxing.auth.cookie : null, 'UID=1; _uid=2; fid=503');
+  assert.equal(config.chaoxing.auth.kind, 'cookie');
   assert.equal(config.chaoxing.pollMs, 1_800_000);
   assert.equal(config.chaoxing.baseUrl, 'https://mooc1.chaoxing.com');
 });
@@ -235,4 +236,89 @@ test('学习通 Cookie 出现控制字符时拒绝启动', () => {
   });
   assert.equal(config, null);
   assert.ok(errors.some((e) => e.includes('CHAOXING_COOKIE')));
+});
+
+test('学习通账号密码启用同步，账号 trim、密码保留原始空白', () => {
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    CHAOXING_USERNAME: ' 13800138000 ',
+    CHAOXING_PASSWORD: '  p@ss word  ',
+    CHAOXING_FID: '503',
+  });
+  assert.deepEqual(errors, []);
+  assert.ok(config?.chaoxing);
+  assert.equal(config.chaoxing.auth.kind, 'password');
+  if (config.chaoxing.auth.kind !== 'password') return;
+  assert.equal(config.chaoxing.auth.username, '13800138000');
+  assert.equal(config.chaoxing.auth.password, '  p@ss word  ');
+  assert.equal(config.chaoxing.auth.fid, '503');
+  assert.equal(config.chaoxing.loginBaseUrl, 'https://passport2.chaoxing.com');
+});
+
+test('学习通账号密码必须成对配置', () => {
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    CHAOXING_USERNAME: '13800138000',
+  });
+  assert.equal(config, null);
+  assert.ok(errors.some((e) => e.includes('CHAOXING_USERNAME')));
+});
+
+test('学习通账号密码与 Cookie 不能同时配置', () => {
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    CHAOXING_USERNAME: '13800138000',
+    CHAOXING_PASSWORD: 'secret',
+    CHAOXING_COOKIE: 'UID=1',
+  });
+  assert.equal(config, null);
+  assert.ok(errors.some((e) => e.includes('只能配置一种')));
+});
+
+test('学习通登录基址用非回环 http 时拒绝启动（密码会明文过网）', () => {
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    CHAOXING_USERNAME: '13800138000',
+    CHAOXING_PASSWORD: 'secret',
+    CHAOXING_LOGIN_BASE_URL: 'http://passport2.chaoxing.com',
+  });
+  assert.equal(config, null);
+  assert.ok(errors.some((e) => e.includes('CHAOXING_LOGIN_BASE_URL')));
+});
+
+test('学习通密码只含空白时拒绝启动', () => {
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    CHAOXING_USERNAME: '13800138000',
+    CHAOXING_PASSWORD: '   ',
+  });
+  assert.equal(config, null);
+  assert.ok(errors.some((e) => e.includes('CHAOXING_PASSWORD')));
+});
+
+test('学习通账号与 Cookie 冲突优先于缺密码提示', () => {
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    CHAOXING_USERNAME: '13800138000',
+    CHAOXING_COOKIE: 'UID=1',
+  });
+  assert.equal(config, null);
+  assert.ok(errors.some((e) => e.includes('只能配置一种')));
+  assert.ok(!errors.some((e) => e.includes('不完整')));
+});
+
+test('scrubSecretsFromEnv 删除长期机密但保留其他配置', () => {
+  const env: Record<string, string | undefined> = {
+    CHAOXING_PASSWORD: 'password',
+    CHAOXING_COOKIE: 'UID=1',
+    AI_API_KEY: 'sk-test',
+    QQBOT_CLIENT_SECRET: 'secret',
+    ONEBOT_ACCESS_TOKEN: 'keep',
+  };
+  scrubSecretsFromEnv(env);
+  assert.equal(env.CHAOXING_PASSWORD, undefined);
+  assert.equal(env.CHAOXING_COOKIE, undefined);
+  assert.equal(env.AI_API_KEY, undefined);
+  assert.equal(env.QQBOT_CLIENT_SECRET, undefined);
+  assert.equal(env.ONEBOT_ACCESS_TOKEN, 'keep');
 });

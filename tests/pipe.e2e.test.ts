@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
 import { openStore } from '../src/store/index.ts';
+import { encryptChaoxingCredential } from '../src/sources/chaoxing/auth.ts';
 
 const TOKEN = 'test-token';
 const GROUP_ID = '111';
@@ -53,8 +54,12 @@ async function startServer(extraEnv: Record<string, string> = {}): Promise<Runni
       QQBOT_CLIENT_SECRET: '',
       QQBOT_OWNER_OPENID: '',
       CHAOXING_COOKIE: '',
+      CHAOXING_USERNAME: '',
+      CHAOXING_PASSWORD: '',
+      CHAOXING_FID: '',
       CHAOXING_POLL_MS: '',
       CHAOXING_BASE_URL: '',
+      CHAOXING_LOGIN_BASE_URL: '',
       NAPCAT_HTTP_URL: '',
       NAPCAT_DIR: '',
       ...extraEnv,
@@ -932,6 +937,80 @@ test('学习通作业同步：Cookie 拉取 → 待办入库，已完成作业�
 
     assert.ok(paths.some((path) => path === '/work/stu-work?ut=s'));
     assert.equal(cookies[0], 'UID=1; _uid=2', '应携带配置的 Cookie');
+  } finally {
+    await server.stop();
+    await new Promise<void>((resolve) => fake.close(() => resolve()));
+  }
+});
+
+test('学习通账号密码登录 → 会话 Cookie → 作业入库', async () => {
+  const paths: string[] = [];
+  const cookies: Array<string | undefined> = [];
+  const loginBodies: string[] = [];
+  const fake = createServer((request, response) => {
+    paths.push(request.url ?? '');
+    cookies.push(request.headers.cookie);
+
+    if (request.method === 'POST' && request.url === '/fanyalogin') {
+      const chunks: Buffer[] = [];
+      request.on('data', (chunk: Buffer) => chunks.push(chunk));
+      request.on('end', () => {
+        loginBodies.push(Buffer.concat(chunks).toString('utf8'));
+        response.writeHead(200, {
+          'content-type': 'application/json',
+          'set-cookie': 'SESSION=ok; Path=/; HttpOnly',
+        });
+        response.end(JSON.stringify({ status: true }));
+      });
+      return;
+    }
+
+    if (request.url?.startsWith('/work/stu-work')) {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end(`<html><body>
+        <li onclick="goTask(this);" data="https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=9&amp;classId=10&amp;workId=99&amp;answerId=0&amp;enc=x">
+          <div class="right-content"><p class="overHidden2 fl">密码登录作业</p><p class="status fl">未交</p></div>
+          <span>《编译原理》</span><span class="fr">剩余7天</span>
+        </li>
+      </body></html>`);
+      return;
+    }
+
+    response.writeHead(404);
+    response.end();
+  });
+  await new Promise<void>((resolve) => fake.listen(0, '127.0.0.1', resolve));
+  const address = fake.address();
+  const fakePort = typeof address === 'object' && address !== null ? address.port : 0;
+  const fakeBase = `http://127.0.0.1:${String(fakePort)}`;
+  const username = '13800138000';
+  const password = 'test-pass';
+
+  const server = await startServer({
+    CHAOXING_USERNAME: username,
+    CHAOXING_PASSWORD: password,
+    CHAOXING_BASE_URL: fakeBase,
+    CHAOXING_LOGIN_BASE_URL: fakeBase,
+    CHAOXING_POLL_MS: '60000',
+  });
+  try {
+    await waitForOutput(server, (out) => out.includes('学习通：发现 1 条作业'), 8000);
+
+    assert.ok(paths.includes('/fanyalogin'), `应请求登录接口。实际：${paths.join(', ')}`);
+    assert.ok(loginBodies.length >= 1);
+    const body = new URLSearchParams(loginBodies[0]);
+    assert.equal(body.get('fid'), '-1');
+    assert.equal(body.get('uname'), encryptChaoxingCredential(username));
+    assert.equal(body.get('password'), encryptChaoxingCredential(password));
+
+    const homeworkCookie = cookies[paths.findIndex((p) => p.startsWith('/work/stu-work'))];
+    assert.equal(homeworkCookie, 'SESSION=ok', '作业请求应携带登录会话 Cookie');
+
+    const todos = readTodos(server.dataDir);
+    assert.equal(todos.length, 1);
+    assert.equal(todos[0]?.title, '密码登录作业');
+    assert.equal(todos[0]?.sourceKind, 'chaoxing');
+    assert.equal(server.output().includes(password), false, '日志不能出现密码');
   } finally {
     await server.stop();
     await new Promise<void>((resolve) => fake.close(() => resolve()));
