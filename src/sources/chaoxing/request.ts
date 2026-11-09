@@ -61,12 +61,120 @@ const VERIFICATION_MARKERS = [
   '请输入验证码',
 ];
 
+export type ChaoxingFormResult =
+  | { ok: true; body: string; url: string; status: number }
+  | { ok: false; error: ChaoxingError };
+
 export function requestChaoxingHtml(
   url: string,
   options: ChaoxingRequestOptions,
 ): Promise<ChaoxingFetchResult> {
   const action = (): Promise<ChaoxingFetchResult> => performRequest(url, options);
   return options.gate === undefined ? action() : options.gate.run(action);
+}
+
+/**
+ * 提交表单（目前只用于 tempSave=true 的作业草稿保存）。
+ *
+ * 只对 302/401 做一次重登重试：这两种响应通常表示请求没有被业务逻辑接受；
+ * 403/429 不重登，避免撞风控。网络超时不自动重试，交给上层决定。
+ */
+export function postChaoxingForm(
+  url: string,
+  form: Record<string, string>,
+  options: ChaoxingRequestOptions,
+): Promise<ChaoxingFormResult> {
+  const action = (): Promise<ChaoxingFormResult> => performForm(url, form, options);
+  return options.gate === undefined ? action() : options.gate.run(action);
+}
+
+async function performForm(
+  url: string,
+  form: Record<string, string>,
+  options: ChaoxingRequestOptions,
+): Promise<ChaoxingFormResult> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+
+  async function send(cookie: string): Promise<ChaoxingFormResult> {
+    let response: Response;
+    try {
+      response = await fetchImpl(url, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          cookie,
+          'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'x-requested-with': 'XMLHttpRequest',
+          accept: 'application/json, text/javascript, */*; q=0.01',
+          'user-agent': options.userAgent ?? CHAOXING_USER_AGENT,
+          ...(options.referer === undefined ? {} : { referer: options.referer }),
+        },
+        body: new URLSearchParams(form).toString(),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      return formFail('network', `提交学习通表单失败：${messageOf(error)}`);
+    }
+
+    options.session.update(response.headers);
+
+    if (response.status >= 300 && response.status < 400) {
+      return formFail('auth', `学习通返回 ${String(response.status)} 重定向，登录状态可能已失效`);
+    }
+    if (response.status === 401) {
+      return formFail('auth', '学习通拒绝访问（HTTP 401），登录状态可能已失效');
+    }
+    if (response.status === 403) {
+      return formFail(
+        'verification',
+        '学习通拒绝访问（HTTP 403），可能是访问验证或网络限制；本程序不会自动重登或绕过',
+      );
+    }
+    if (response.status === 429) {
+      return formFail('http', '学习通限流（HTTP 429），请稍后再试');
+    }
+    if (!response.ok) {
+      return formFail('http', `学习通返回 HTTP ${String(response.status)}`);
+    }
+
+    let body: string;
+    try {
+      body = await response.text();
+    } catch (error) {
+      return formFail('network', `读取学习通表单响应失败：${messageOf(error)}`);
+    }
+    // 学习通有时用 200 返回登录页/验证页；不先判这两个，会把「没保存成功」
+    // 当成草稿已保存。
+    if (LOGIN_MARKERS.some((marker) => body.includes(marker))) {
+      return formFail('auth', '学习通返回登录页，登录状态已失效');
+    }
+    if (VERIFICATION_MARKERS.some((marker) => body.includes(marker))) {
+      return formFail(
+        'verification',
+        '学习通触发访问验证（验证码）；本程序不会绕过验证码，请稍后再试',
+      );
+    }
+    return { ok: true, body, url: response.url || url, status: response.status };
+  }
+
+  let cookie: string;
+  try {
+    cookie = await options.session.cookieHeader();
+  } catch (error) {
+    return formLoginFail(error);
+  }
+
+  const first = await send(cookie);
+  if (first.ok || first.error.kind !== 'auth') return first;
+
+  let refreshed: string;
+  try {
+    refreshed = await options.session.refresh();
+  } catch (error) {
+    return formLoginFail(error);
+  }
+  return send(refreshed);
 }
 
 async function performRequest(
@@ -175,6 +283,17 @@ function loginFail(error: unknown): ChaoxingFetchResult {
     return fail(error.kind, error.message);
   }
   return fail('auth', `学习通登录失败：${messageOf(error)}`);
+}
+
+function formFail(kind: ChaoxingError['kind'], message: string): ChaoxingFormResult {
+  return { ok: false, error: { kind, message } };
+}
+
+function formLoginFail(error: unknown): ChaoxingFormResult {
+  if (error instanceof ChaoxingLoginError) {
+    return formFail(error.kind, error.message);
+  }
+  return formFail('auth', `学习通登录失败：${messageOf(error)}`);
 }
 
 function messageOf(error: unknown): string {
