@@ -49,12 +49,7 @@ export interface AssignmentAnswerView {
   aiError: string | null;
 }
 
-export type AssignmentAnswerErrorCode =
-  | 'not_chaoxing'
-  | 'missing_target'
-  | 'fetch'
-  | 'parse'
-  | 'busy';
+export type AssignmentAnswerErrorCode = 'missing_target' | 'fetch' | 'parse' | 'busy';
 
 export type AnswerAssignmentResult =
   | ({ ok: true } & AssignmentAnswerView)

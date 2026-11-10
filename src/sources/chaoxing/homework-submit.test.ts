@@ -249,7 +249,7 @@ test('正式提交遇到 302 时不自动重登重发，避免重复提交', asy
   assert.equal(refreshes, 0);
 });
 
-test('答题页作业 ID 与待办不一致时拒绝', async () => {
+test('答题页作业 ID 与本地作业不一致时拒绝', async () => {
   const { calls, fetchImpl } = harness(PAGE_HTML, JSON.stringify({ status: true }));
   const client = createChaoxingSubmitClient({
     baseUrl: BASE,
@@ -266,11 +266,11 @@ test('答题页作业 ID 与待办不一致时拒绝', async () => {
     ],
   );
   assert.equal(result.ok, false);
-  if (!result.ok) assert.match(result.error.message, /作业 42 与待办 99 不一致/);
+  if (!result.ok) assert.match(result.error.message, /作业 42 与本地作业 99 不一致/);
   assert.equal(calls.filter((call) => call.method === 'POST').length, 0);
 });
 
-test('答题页课程与待办不一致时拒绝', async () => {
+test('答题页课程与本地作业不一致时拒绝', async () => {
   const { calls, fetchImpl } = harness(PAGE_HTML, JSON.stringify({ status: true }));
   const client = createChaoxingSubmitClient({
     baseUrl: BASE,
@@ -287,6 +287,6 @@ test('答题页课程与待办不一致时拒绝', async () => {
     ],
   );
   assert.equal(result.ok, false);
-  if (!result.ok) assert.match(result.error.message, /与待办 999 不一致/);
+  if (!result.ok) assert.match(result.error.message, /与本地作业 999 不一致/);
   assert.equal(calls.filter((call) => call.method === 'POST').length, 0);
 });

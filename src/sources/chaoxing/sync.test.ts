@@ -5,7 +5,6 @@ import { importChaoxingAssignments } from './sync.ts';
 import type { ChaoxingAssignment } from './types.ts';
 
 const NOW = new Date('2026-11-08T12:00:00+08:00');
-const TZ = 'Asia/Shanghai';
 
 function freshStore(): Store {
   const store = openStore({ dataDir: ':memory:' });
@@ -38,24 +37,23 @@ function run(store: Store, assignments: ChaoxingAssignment[], includeOverdue = f
   });
 }
 
-test('未交作业入库为 chaoxing 来源，带课程、状态、截止与链接', () => {
+test('未交作业入库为学习通作业，带课程、状态、截止与链接', () => {
   const store = freshStore();
   const result = run(store, [assignment()]);
 
   assert.equal(result.inserted.length, 1);
-  const todo = result.inserted[0];
-  assert.ok(todo);
-  assert.equal(todo.title, '实验一');
-  assert.equal(todo.sourceKind, 'chaoxing');
-  assert.equal(todo.sourceCourseId, 'course-1');
-  assert.equal(todo.sourceCourseName, '数据结构');
-  assert.equal(todo.sourceExternalId, 'work-1');
-  assert.equal(todo.sourceUrl, assignment().url);
-  assert.match(todo.sourceSnippet ?? '', /未交/);
-  assert.match(todo.detail ?? '', /课程：数据结构/);
-  assert.match(todo.detail ?? '', /状态：未交/);
-  assert.equal(todo.needsReview, false);
-  assert.equal(todo.priority, 'high', '20 小时内到期应标 high');
+  const created = result.inserted[0];
+  assert.ok(created);
+  assert.equal(created.title, '实验一');
+  assert.equal(created.externalId, 'work-1');
+  assert.equal(created.courseId, 'course-1');
+  assert.equal(created.courseName, '数据结构');
+  assert.equal(created.url, assignment().url);
+  assert.match(created.summary ?? '', /未交/);
+  assert.match(created.detail ?? '', /课程：数据结构/);
+  assert.match(created.detail ?? '', /状态：未交/);
+  assert.equal(created.needsReview, false);
+  assert.equal(created.priority, 'high', '20 小时内到期应标 high');
   store.close();
 });
 
@@ -109,10 +107,9 @@ test('状态未知或截止时间解析失败时标待确认', () => {
 
 test('重复同步不重复入库；标题/截止变化会更新，但保留用户的状态', () => {
   const store = freshStore();
-  const first = run(store, [assignment()]);
-  const created = first.inserted[0];
+  const created = run(store, [assignment()]).inserted[0];
   assert.ok(created);
-  store.updateTodo(created.id, { status: 'done' });
+  store.updateAssignment(created.id, { status: 'done' });
 
   const unchanged = run(store, [assignment()]);
   assert.equal(unchanged.inserted.length, 0);
@@ -123,7 +120,7 @@ test('重复同步不重复入库；标题/截止变化会更新，但保留用�
     assignment({ title: '实验一（改）', dueAt: '2026-11-10T09:00:00+08:00' }),
   ]);
   assert.equal(changed.updated.length, 1);
-  const updated = store.getTodo(created.id);
+  const updated = store.getAssignment(created.id);
   assert.equal(updated?.title, '实验一（改）');
   assert.equal(updated?.dueAt, '2026-11-10T09:00:00+08:00');
   assert.equal(updated?.status, 'done', '同步不能把用户点过的完成重新打开');
@@ -132,41 +129,40 @@ test('重复同步不重复入库；标题/截止变化会更新，但保留用�
 
 test('并发冲突（唯一索引报错）时按已存在跳过，不把错误抛给上层', () => {
   const store = freshStore();
-  const existing = store.insertTodo({
+  const existing = store.insertAssignment({
     title: '已有作业',
     detail: null,
     dueAt: null,
     priority: 'normal',
     needsReview: false,
-    sourceKind: 'chaoxing',
-    sourceExternalId: 'work-race',
-    sourceCourseId: 'course-1',
-    sourceCourseName: '数据结构',
-    sourceSnippet: null,
-    sourceUrl: null,
+    externalId: 'work-race',
+    courseId: 'course-1',
+    courseName: '数据结构',
+    summary: null,
+    url: null,
   });
 
   let lookups = 0;
   const racingStore: Store = {
     ...store,
-    findBySourceExternalId(sourceKind, sourceExternalId) {
+    findByExternalId(externalId) {
       lookups += 1;
       // 第一次查重看不到（模拟另一个同步刚好插在查重和插入之间），
       // 插入失败后第二次查重能看到。
-      return lookups === 1 ? null : store.findBySourceExternalId(sourceKind, sourceExternalId);
+      return lookups === 1 ? null : store.findByExternalId(externalId);
     },
-    insertTodo() {
-      throw new Error('UNIQUE constraint failed: todos.source_kind, todos.source_external_id');
+    insertAssignment() {
+      throw new Error('UNIQUE constraint failed: assignments.external_id');
     },
   };
 
-  const result = importChaoxingAssignments(
-    [assignment({ externalId: 'work-race' })],
-    { store: racingStore, now: () => NOW },
-  );
+  const result = importChaoxingAssignments([assignment({ externalId: 'work-race' })], {
+    store: racingStore,
+    now: () => NOW,
+  });
   assert.equal(result.inserted.length, 0);
   assert.equal(result.skipped, 1);
-  assert.equal(store.getTodo(existing.id)?.title, '已有作业');
+  assert.equal(store.getAssignment(existing.id)?.title, '已有作业');
   store.close();
 });
 
@@ -177,17 +173,15 @@ test('截止时间超过 24 小时时优先级为 normal', () => {
   store.close();
 });
 
-test('平台已提交/已完成时，把本地 pending 待办回写为 done', () => {
+test('平台已提交/已完成时，把本地 pending 作业回写为 done', () => {
   const store = freshStore();
   const created = run(store, [assignment()]).inserted[0];
   assert.ok(created);
 
-  const result = run(store, [
-    assignment({ status: 'completed', statusLabel: '已完成' }),
-  ]);
+  const result = run(store, [assignment({ status: 'completed', statusLabel: '已完成' })]);
   assert.equal(result.updated.length, 1);
-  assert.equal(result.ignored, 0, '已有待办走对账路径，不算忽略');
-  assert.equal(store.getTodo(created.id)?.status, 'done');
+  assert.equal(result.ignored, 0, '已有作业走对账路径，不算忽略');
+  assert.equal(store.getAssignment(created.id)?.status, 'done');
   store.close();
 });
 
@@ -197,7 +191,7 @@ test('平台不再给出截止时间时保留最后一次已知值，并标待�
   assert.ok(created);
 
   run(store, [assignment({ dueAt: null, deadlineLabel: null })]);
-  const updated = store.getTodo(created.id);
+  const updated = store.getAssignment(created.id);
   assert.equal(updated?.dueAt, '2026-11-09T09:00:00+08:00', '不能把旧截止时间抹掉');
   assert.equal(updated?.needsReview, true);
   store.close();
@@ -212,11 +206,11 @@ test('平台后来给出确定状态与截止时间时清除待确认', () => {
   assert.equal(created.needsReview, true);
 
   run(store, [assignment({ status: 'pending', statusLabel: '未交' })]);
-  assert.equal(store.getTodo(created.id)?.needsReview, false);
+  assert.equal(store.getAssignment(created.id)?.needsReview, false);
   store.close();
 });
 
-test('平台更新来源链接与优先级时会同步到已有待办', () => {
+test('平台更新来源链接与优先级时会同步到已有作业', () => {
   const store = freshStore();
   const created = run(store, [assignment()]).inserted[0];
   assert.ok(created);
@@ -224,11 +218,9 @@ test('平台更新来源链接与优先级时会同步到已有待办', () => {
 
   const newUrl =
     'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=course-1&workId=work-1&enc=new';
-  run(store, [
-    assignment({ dueAt: '2026-11-12T09:00:00+08:00', url: newUrl }),
-  ]);
-  const updated = store.getTodo(created.id);
-  assert.equal(updated?.sourceUrl, newUrl);
+  run(store, [assignment({ dueAt: '2026-11-12T09:00:00+08:00', url: newUrl })]);
+  const updated = store.getAssignment(created.id);
+  assert.equal(updated?.url, newUrl);
   assert.equal(updated?.priority, 'normal');
   store.close();
 });

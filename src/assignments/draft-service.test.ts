@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Todo } from '../domain.ts';
+import type { Assignment } from '../domain.ts';
 import type {
   ChaoxingDraftClient,
   ChaoxingDraftTarget,
@@ -8,7 +8,7 @@ import type {
 } from '../sources/chaoxing/homework-draft.ts';
 import { createDraftSubmissionService } from './draft-service.ts';
 
-function todo(overrides: Partial<Todo> = {}): Todo {
+function assignment(overrides: Partial<Assignment> = {}): Assignment {
   return {
     id: 1,
     title: '作业',
@@ -17,13 +17,11 @@ function todo(overrides: Partial<Todo> = {}): Todo {
     status: 'pending',
     priority: null,
     needsReview: false,
-    sourceKind: 'chaoxing',
-    sourceExternalId: '42',
-    sourceCourseId: '7',
-    sourceCourseName: '课程',
-    sourceSnippet: null,
-    sourceUrl:
-      'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=7&classId=8&workId=42',
+    externalId: '42',
+    courseId: '7',
+    courseName: '课程',
+    summary: null,
+    url: 'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=7&classId=8&workId=42',
     createdAt: '2026-11-09T00:00:00.000Z',
     updatedAt: '2026-11-09T00:00:00.000Z',
     ...overrides,
@@ -62,7 +60,7 @@ test('把人工确认的答案交给草稿客户端，并返回保存摘要', as
   const { client, targets, answers } = fakeClient();
   const service = createDraftSubmissionService({ draftClient: client });
 
-  const result = await service.save(todo(), [
+  const result = await service.save(assignment(), [
     { questionId: ' q1 ', index: 1, answer: ' B ' },
   ]);
 
@@ -80,27 +78,21 @@ test('把人工确认的答案交给草稿客户端，并返回保存摘要', as
   assert.deepEqual(answers[0], [{ questionId: 'q1', index: 1, answer: 'B' }]);
 });
 
-test('非学习通、缺少目标、空答案与控制字符都被拒绝', async () => {
+test('缺少目标、空答案与控制字符都被拒绝', async () => {
   const { client } = fakeClient();
   const service = createDraftSubmissionService({ draftClient: client });
 
-  const notChaoxing = await service.save(todo({ sourceKind: 'manual' }), [
-    { questionId: 'q1', index: 1, answer: 'B' },
-  ]);
-  assert.equal(notChaoxing.ok, false);
-  if (!notChaoxing.ok) assert.equal(notChaoxing.code, 'not_chaoxing');
-
-  const missing = await service.save(todo({ sourceCourseId: null }), [
+  const missing = await service.save(assignment({ courseId: null }), [
     { questionId: 'q1', index: 1, answer: 'B' },
   ]);
   assert.equal(missing.ok, false);
   if (!missing.ok) assert.equal(missing.code, 'missing_target');
 
-  const empty = await service.save(todo(), []);
+  const empty = await service.save(assignment(), []);
   assert.equal(empty.ok, false);
   if (!empty.ok) assert.equal(empty.code, 'no_answers');
 
-  const control = await service.save(todo(), [
+  const control = await service.save(assignment(), [
     { questionId: 'q1', index: 1, answer: 'B\u0000' },
   ]);
   assert.equal(control.ok, false);
@@ -109,14 +101,14 @@ test('非学习通、缺少目标、空答案与控制字符都被拒绝', async
     assert.match(control.message, /控制字符/);
   }
 
-  const badId = await service.save(todo(), [
+  const badId = await service.save(assignment(), [
     { questionId: 'q\u0000', index: 1, answer: 'B' },
   ]);
   assert.equal(badId.ok, false);
   if (!badId.ok) assert.equal(badId.code, 'invalid_answers');
 
   const tooMany = await service.save(
-    todo(),
+    assignment(),
     Array.from({ length: 101 }, (_, index) => ({
       questionId: `q${String(index)}`,
       index: index + 1,
@@ -133,7 +125,7 @@ test('草稿客户端失败映射为 upstream', async () => {
     error: { kind: 'auth', message: '登录失效' },
   });
   const service = createDraftSubmissionService({ draftClient: client });
-  const result = await service.save(todo(), [
+  const result = await service.save(assignment(), [
     { questionId: 'q1', index: 1, answer: 'B' },
   ]);
   assert.equal(result.ok, false);
@@ -143,7 +135,7 @@ test('草稿客户端失败映射为 upstream', async () => {
   }
 });
 
-test('同一道待办并发保存只允许一个请求', async () => {
+test('同一道作业并发保存只允许一个请求', async () => {
   const deferred: { release: (() => void) | null } = { release: null };
   const gate = new Promise<void>((resolve) => {
     deferred.release = resolve;
@@ -157,8 +149,8 @@ test('同一道待办并发保存只允许一个请求', async () => {
     },
   });
 
-  const first = service.save(todo(), [{ questionId: 'q1', index: 1, answer: 'B' }]);
-  const second = await service.save(todo(), [
+  const first = service.save(assignment(), [{ questionId: 'q1', index: 1, answer: 'B' }]);
+  const second = await service.save(assignment(), [
     { questionId: 'q1', index: 1, answer: 'B' },
   ]);
   assert.equal(second.ok, false);

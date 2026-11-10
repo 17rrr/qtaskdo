@@ -44,8 +44,8 @@ export interface Config {
   timeZone: string;
   /** AI 配置；null 表示未配置，仍可只取题 */
   ai: AiConfig | null;
-  /** 学习通作业同步配置；null 表示未配置，作业同步关闭 */
-  chaoxing: ChaoxingConfig | null;
+  /** 学习通作业同步配置。当前产品只服务学习通，因此必填 */
+  chaoxing: ChaoxingConfig;
 }
 
 export interface LoadResult {
@@ -147,7 +147,7 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
 
   // 面板默认只监听回环地址：不配置就绝不暴露到局域网。
   const httpHost = optional('HTTP_HOST') ?? DEFAULT_HTTP_HOST;
-  // 外网访问必须显式设口令，否则任何人都能改你的待办。
+  // 外网访问必须显式设口令，否则任何人都能改你的作业。
   const httpPassword = optional('HTTP_PASSWORD') ?? null;
   const loopbackHosts = new Set(['127.0.0.1', 'localhost', '::1']);
   if (!loopbackHosts.has(httpHost) && httpPassword === null) {
@@ -261,7 +261,11 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
     };
   }
 
-  if (errors.length > 0) return { config: null, errors };
+  if (chaoxing === null) {
+    errors.push('必须配置学习通账号密码（CHAOXING_USERNAME / CHAOXING_PASSWORD）或 CHAOXING_COOKIE');
+  }
+
+  if (errors.length > 0 || chaoxing === null) return { config: null, errors };
 
   return {
     config: {

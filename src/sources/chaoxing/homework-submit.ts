@@ -121,7 +121,7 @@ export function createChaoxingSubmitClient(
           ok: false,
           error: {
             kind: 'parse',
-            message: `答题页属于课程 ${pageCourseId}，与待办 ${target.courseId} 不一致，拒绝提交`,
+            message: `答题页属于课程 ${pageCourseId}，与本地作业 ${target.courseId} 不一致，拒绝提交`,
           },
         };
       }
@@ -147,7 +147,7 @@ export function createChaoxingSubmitClient(
           ok: false,
           error: {
             kind: 'parse',
-            message: `答题页作业 ${pageWorkId} 与待办 ${target.workId} 不一致，拒绝提交`,
+            message: `答题页作业 ${pageWorkId} 与本地作业 ${target.workId} 不一致，拒绝提交`,
           },
         };
       }

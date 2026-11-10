@@ -1,4 +1,4 @@
-import type { Todo } from '../domain.ts';
+import type { Assignment } from '../domain.ts';
 import type {
   ChaoxingDraftClient,
   ChaoxingDraftResult,
@@ -21,7 +21,6 @@ import { buildSubmissionTarget } from './service.ts';
 export type DraftSubmissionAnswer = SubmissionAnswer;
 
 export type DraftSubmissionErrorCode =
-  | 'not_chaoxing'
   | 'missing_target'
   | 'no_answers'
   | 'invalid_answers'
@@ -41,7 +40,7 @@ export type DraftSubmissionResult =
   | { ok: false; code: DraftSubmissionErrorCode; message: string };
 
 export interface DraftSubmissionService {
-  save(todo: Todo, answers: DraftSubmissionAnswer[]): Promise<DraftSubmissionResult>;
+  save(assignment: Assignment, answers: DraftSubmissionAnswer[]): Promise<DraftSubmissionResult>;
 }
 
 export interface DraftSubmissionServiceOptions {
@@ -56,11 +55,8 @@ export function createDraftSubmissionService(
   const lock = options.lock ?? createSubmissionLock();
 
   return {
-    async save(todo, answers): Promise<DraftSubmissionResult> {
-      if (todo.sourceKind !== 'chaoxing') {
-        return { ok: false, code: 'not_chaoxing', message: '只有学习通作业支持保存草稿' };
-      }
-      if (todo.status !== 'pending') {
+    async save(assignment, answers): Promise<DraftSubmissionResult> {
+      if (assignment.status !== 'pending') {
         return {
           ok: false,
           code: 'not_savable',
@@ -69,8 +65,8 @@ export function createDraftSubmissionService(
       }
 
       // taskrefId 作业没有 workId；草稿客户端需要的是收件箱入口 ID。
-      const target = buildSubmissionTarget(todo);
-      if (target === null || todo.sourceUrl === null) {
+      const target = buildSubmissionTarget(assignment);
+      if (target === null || assignment.url === null) {
         return {
           ok: false,
           code: 'missing_target',
@@ -83,7 +79,7 @@ export function createDraftSubmissionService(
         return { ok: false, code: cleaned.code, message: cleaned.message };
       }
 
-      if (!lock.tryAcquire(todo.id)) {
+      if (!lock.tryAcquire(assignment.id)) {
         return { ok: false, code: 'busy', message: '正在保存草稿或提交，请稍候再试' };
       }
       try {
@@ -92,7 +88,7 @@ export function createDraftSubmissionService(
             workId: target.workId,
             courseId: target.courseId,
             classId: target.classId,
-            entryUrl: todo.sourceUrl,
+            entryUrl: assignment.url,
           },
           cleaned.answers,
         );
@@ -108,7 +104,7 @@ export function createDraftSubmissionService(
           message: draftMessage(result),
         };
       } finally {
-        lock.release(todo.id);
+        lock.release(assignment.id);
       }
     },
   };

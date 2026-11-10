@@ -38,7 +38,7 @@ async function start(options: { password?: string | null; staticDir?: string } =
     api: {
       store,
       timeZone: TZ,
-      status: () => tracker.snapshot({ aiEnabled: false, chaoxingEnabled: false, timeZone: TZ }),
+      status: () => tracker.snapshot({ aiEnabled: false, timeZone: TZ }),
     },
   });
   const port = await server.start();
@@ -59,35 +59,43 @@ async function start(options: { password?: string | null; staticDir?: string } =
   };
 }
 
-test('GET /api/todos 走真实 HTTP 返回 JSON 列表', async () => {
+function insertAssignment(store: Store) {
+  return store.insertAssignment({
+    title: '写实验报告',
+    detail: null,
+    dueAt: '2026-11-09T09:00:00+08:00',
+    priority: 'high',
+    needsReview: false,
+    externalId: 'work-1',
+    courseId: 'course-1',
+    courseName: '数据结构',
+    summary: '未交',
+    url: 'https://mooc1.chaoxing.com/work?workId=1',
+  });
+}
+
+test('GET /api/assignments 走真实 HTTP 返回 JSON 列表', async () => {
   const h = await start();
   try {
-    const response = await fetch(`${h.baseUrl}/api/todos`);
+    const response = await fetch(`${h.baseUrl}/api/assignments`);
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type') ?? '', /application\/json/);
-    assert.deepEqual(await response.json(), { todos: [] });
+    assert.deepEqual(await response.json(), { assignments: [] });
   } finally {
     await h.stop();
   }
 });
 
-test('POST 创建 → GET 读回 → PATCH 更新 → DELETE 删除（完整 CRUD）', async () => {
+test('GET 读回 → PATCH 更新 → DELETE 删除（完整 CRUD）', async () => {
   const h = await start();
   try {
-    const created = await fetch(`${h.baseUrl}/api/todos`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ title: '写周报', priority: 'high' }),
-    });
-    assert.equal(created.status, 201);
-    const todo = (await created.json()) as { id: number; title: string; priority: string };
-    assert.equal(todo.title, '写周报');
-    assert.equal(todo.priority, 'high');
+    const assignment = insertAssignment(h.store);
 
-    const read = await fetch(`${h.baseUrl}/api/todos/${String(todo.id)}`);
+    const read = await fetch(`${h.baseUrl}/api/assignments/${String(assignment.id)}`);
     assert.equal(read.status, 200);
+    assert.equal(((await read.json()) as { title: string }).title, '写实验报告');
 
-    const patched = await fetch(`${h.baseUrl}/api/todos/${String(todo.id)}`, {
+    const patched = await fetch(`${h.baseUrl}/api/assignments/${String(assignment.id)}`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ status: 'done' }),
@@ -95,10 +103,12 @@ test('POST 创建 → GET 读回 → PATCH 更新 → DELETE 删除（完整 CRU
     assert.equal(patched.status, 200);
     assert.equal(((await patched.json()) as { status: string }).status, 'done');
 
-    const removed = await fetch(`${h.baseUrl}/api/todos/${String(todo.id)}`, { method: 'DELETE' });
+    const removed = await fetch(`${h.baseUrl}/api/assignments/${String(assignment.id)}`, {
+      method: 'DELETE',
+    });
     assert.equal(removed.status, 200);
 
-    const gone = await fetch(`${h.baseUrl}/api/todos/${String(todo.id)}`);
+    const gone = await fetch(`${h.baseUrl}/api/assignments/${String(assignment.id)}`);
     assert.equal(gone.status, 404);
   } finally {
     await h.stop();
@@ -147,15 +157,15 @@ test('配置口令后 /api/* 需要 Bearer，静态资源仍可加载', async ()
     assert.equal((await fetch(`${h.baseUrl}/`)).status, 200);
 
     // 数据接口需要口令
-    const denied = await fetch(`${h.baseUrl}/api/todos`);
+    const denied = await fetch(`${h.baseUrl}/api/assignments`);
     assert.equal(denied.status, 401);
 
-    const wrong = await fetch(`${h.baseUrl}/api/todos`, {
+    const wrong = await fetch(`${h.baseUrl}/api/assignments`, {
       headers: { authorization: 'Bearer wrong' },
     });
     assert.equal(wrong.status, 401);
 
-    const allowed = await fetch(`${h.baseUrl}/api/todos`, {
+    const allowed = await fetch(`${h.baseUrl}/api/assignments`, {
       headers: { authorization: `Bearer ${secret}` },
     });
     assert.equal(allowed.status, 200);
@@ -167,8 +177,9 @@ test('配置口令后 /api/* 需要 Bearer，静态资源仍可加载', async ()
 test('非法 JSON 体返回 400 而不是崩掉服务', async () => {
   const h = await start();
   try {
-    const bad = await fetch(`${h.baseUrl}/api/todos`, {
-      method: 'POST',
+    const assignment = insertAssignment(h.store);
+    const bad = await fetch(`${h.baseUrl}/api/assignments/${String(assignment.id)}`, {
+      method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: '{ not json',
     });
@@ -176,7 +187,7 @@ test('非法 JSON 体返回 400 而不是崩掉服务', async () => {
     assert.deepEqual(await bad.json(), { error: 'invalid_json' });
 
     // 服务仍然活着
-    assert.equal((await fetch(`${h.baseUrl}/api/todos`)).status, 200);
+    assert.equal((await fetch(`${h.baseUrl}/api/assignments`)).status, 200);
   } finally {
     await h.stop();
   }
@@ -199,11 +210,9 @@ test('/api/status 反映运行状态', async () => {
     const response = await fetch(`${h.baseUrl}/api/status`);
     const status = (await response.json()) as {
       aiEnabled: boolean;
-      chaoxingEnabled: boolean;
       now: string;
     };
     assert.equal(status.aiEnabled, false);
-    assert.equal(status.chaoxingEnabled, false);
     assert.match(status.now, /\+08:00$/, '时间应带本时区偏移');
   } finally {
     await h.stop();
@@ -232,7 +241,7 @@ test('口令错误时不泄露任何数据，也不透露口令长度', async ()
   const h = await start({ password: 'correct-horse-battery' });
   try {
     for (const attempt of ['wrong', 'c', 'correct-horse-batter', 'correct-horse-batteryX']) {
-      const response = await fetch(`${h.baseUrl}/api/todos`, {
+      const response = await fetch(`${h.baseUrl}/api/assignments`, {
         headers: { authorization: `Bearer ${attempt}` },
       });
       assert.equal(response.status, 401, `${attempt} 应被拒`);

@@ -144,7 +144,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
     const pathname = url.pathname;
 
     // 静态资源不要求口令：否则浏览器无法加载面板本身。
-    // 所有数据都在 /api/* 后面，静态资源只是壳子，不含任何待办内容。
+    // 所有数据都在 /api/* 后面，静态资源只是壳子，不含任何作业内容。
     if (!pathname.startsWith('/api/')) {
       if (method !== 'GET' && method !== 'HEAD') {
         sendJson(response, 405, { error: 'method_not_allowed' });

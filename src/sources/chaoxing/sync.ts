@@ -1,18 +1,23 @@
-import { toSnippet, type NewTodo, type Todo, type TodoPriority } from '../../domain.ts';
-import type { Store, TodoPatch } from '../../store/index.ts';
+import {
+  toSummary,
+  type Assignment,
+  type AssignmentPriority,
+  type NewAssignment,
+} from '../../domain.ts';
+import type { AssignmentPatch, Store } from '../../store/index.ts';
 import { isActionable } from './parse.ts';
 import type { ChaoxingAssignment } from './types.ts';
 
 /**
- * 把解析出的作业映射成待办并入库。
+ * 把解析出的作业映射成领域对象并入库。
  *
  * 关键规则：
  * - 新作业只导入需要用户行动的 pending / unknown；已提交、已完成、已截止跳过。
- * - 已导入的作业如果平台变成已提交/已完成，会把本地 pending 待办回写为 done，
- *   否则平台已经交过的作业会一直留在待办列表里。
+ * - 已导入的作业如果平台变成已提交/已完成，会把本地 pending 作业回写为 done，
+ *   否则平台已经交过的作业会一直留在作业列表里。
  * - 默认跳过已过截止时间的作业，避免第一次同步把历史作业全部翻出来。
- * - 以 `sourceKind='chaoxing' + externalId` 去重；重复同步更新标题/详情/截止/
- *   来源链接/优先级，但不把用户点过的 done / dismissed 重新打开。
+ * - 以学习通 externalId 去重；重复同步更新标题/详情/截止/链接/优先级，
+ *   但不把用户点过的 done / dismissed 重新打开。
  * - 状态未知或「有截止文案但解析不出绝对时间」标 needsReview。
  */
 
@@ -24,8 +29,8 @@ export interface ImportChaoxingOptions {
 }
 
 export interface ImportChaoxingResult {
-  inserted: Todo[];
-  updated: Todo[];
+  inserted: Assignment[];
+  updated: Assignment[];
   /** 已有且无需改动，或并发冲突后确认已存在 */
   skipped: number;
   /** 不需要行动的：已提交/已完成/已截止、已过期 */
@@ -39,16 +44,16 @@ export function importChaoxingAssignments(
   options: ImportChaoxingOptions,
 ): ImportChaoxingResult {
   const now = options.now ?? ((): Date => new Date());
-  const inserted: Todo[] = [];
-  const updated: Todo[] = [];
+  const inserted: Assignment[] = [];
+  const updated: Assignment[] = [];
   let skipped = 0;
   let ignored = 0;
 
   for (const assignment of assignments) {
     const current = now();
-    const existing = options.store.findBySourceExternalId('chaoxing', assignment.externalId);
+    const existing = options.store.findByExternalId(assignment.externalId);
 
-    // 已有待办先对账，再判断是否需要行动：平台已经收卷的作业要回写成本地完成。
+    // 已有作业先对账，再判断是否需要行动：平台已经收卷的作业要回写成本地完成。
     if (existing !== null) {
       const patch = changedFields(existing, assignment, current);
       if (assignment.status === 'submitted' || assignment.status === 'completed') {
@@ -58,7 +63,7 @@ export function importChaoxingAssignments(
         skipped += 1;
         continue;
       }
-      const next = options.store.updateTodo(existing.id, patch);
+      const next = options.store.updateAssignment(existing.id, patch);
       if (next === null) {
         skipped += 1;
         continue;
@@ -76,13 +81,12 @@ export function importChaoxingAssignments(
       continue;
     }
 
-    const todo = buildNewTodo(assignment, current);
+    const created = buildNewAssignment(assignment, current);
     try {
-      inserted.push(options.store.insertTodo(todo));
+      inserted.push(options.store.insertAssignment(created));
     } catch (error) {
       // 唯一索引兜底：另一个同步（或另一个进程）恰好在查重与插入之间写入了同一作业。
-      // 这条路不是错误，确认它已存在就按跳过处理；否则把原始存储错误抛出去。
-      const raced = options.store.findBySourceExternalId('chaoxing', assignment.externalId);
+      const raced = options.store.findByExternalId(assignment.externalId);
       if (raced !== null) {
         skipped += 1;
         continue;
@@ -105,24 +109,23 @@ function isOverdue(assignment: ChaoxingAssignment, now: Date): boolean {
   return !Number.isNaN(dueMs) && dueMs < now.getTime();
 }
 
-function buildNewTodo(assignment: ChaoxingAssignment, now: Date): NewTodo {
+function buildNewAssignment(assignment: ChaoxingAssignment, now: Date): NewAssignment {
   return {
     title: assignment.title,
     detail: buildDetail(assignment),
     dueAt: assignment.dueAt,
     priority: priorityOf(assignment, now),
     needsReview: needsReviewFor(assignment),
-    sourceKind: 'chaoxing',
-    sourceExternalId: assignment.externalId,
-    sourceCourseId: assignment.courseId,
-    sourceCourseName: assignment.courseName,
-    sourceSnippet: buildSnippet(assignment),
-    sourceUrl: assignment.url,
+    externalId: assignment.externalId,
+    courseId: assignment.courseId,
+    courseName: assignment.courseName,
+    summary: buildSummary(assignment),
+    url: assignment.url,
   };
 }
 
 /**
- * 已有待办更新「平台可能改」的字段。
+ * 已有作业更新「平台可能改」的字段。
  *
  * - 平台不再给出可解析的截止时间时保留最后一次已知值，避免把已知信息抹掉；
  *   同时标 needsReview，提示用户核对。
@@ -130,15 +133,14 @@ function buildNewTodo(assignment: ChaoxingAssignment, now: Date): NewTodo {
  *   平台变成已提交/已完成时由调用方单独回写 pending → done。
  */
 function changedFields(
-  existing: Todo,
+  existing: Assignment,
   assignment: ChaoxingAssignment,
   now: Date,
-): TodoPatch {
-  const patch: TodoPatch = {};
+): AssignmentPatch {
+  const patch: AssignmentPatch = {};
   if (existing.title !== assignment.title) patch.title = assignment.title;
 
-  // 平台后来给出确定的状态/截止时间时，要撤掉之前的「待确认」，
-  // 否则一次解析失败会让这条待办永远带着标记。
+  // 平台后来给出确定的状态/截止时间时，要撤掉之前的「待确认」。
   const needsReview = needsReviewFor(assignment);
   if (existing.needsReview !== needsReview) patch.needsReview = needsReview;
 
@@ -155,12 +157,12 @@ function changedFields(
     patch.needsReview = true;
   }
 
-  const snippet = buildSnippet(assignment);
-  if (existing.sourceSnippet !== snippet) patch.sourceSnippet = snippet;
-  if (existing.sourceCourseName !== assignment.courseName) {
-    patch.sourceCourseName = assignment.courseName;
+  const summary = buildSummary(assignment);
+  if (existing.summary !== summary) patch.summary = summary;
+  if (existing.courseName !== assignment.courseName) {
+    patch.courseName = assignment.courseName;
   }
-  if (existing.sourceUrl !== assignment.url) patch.sourceUrl = assignment.url;
+  if (existing.url !== assignment.url) patch.url = assignment.url;
 
   return patch;
 }
@@ -182,14 +184,14 @@ function buildDetail(assignment: ChaoxingAssignment): string | null {
   return lines.length === 0 ? null : lines.join('\n');
 }
 
-function buildSnippet(assignment: ChaoxingAssignment): string | null {
+function buildSummary(assignment: ChaoxingAssignment): string | null {
   const parts = [assignment.statusLabel, assignment.deadlineLabel].filter(
     (part): part is string => part !== null && part !== '',
   );
-  return parts.length === 0 ? null : toSnippet(parts.join(' · '));
+  return parts.length === 0 ? null : toSummary(parts.join(' · '));
 }
 
-function priorityOf(assignment: ChaoxingAssignment, now: Date): TodoPriority {
+function priorityOf(assignment: ChaoxingAssignment, now: Date): AssignmentPriority {
   if (assignment.dueAt === null) return 'normal';
   const dueMs = Date.parse(assignment.dueAt);
   if (Number.isNaN(dueMs)) return 'normal';

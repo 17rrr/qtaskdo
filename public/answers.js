@@ -2,7 +2,7 @@
 //
 // 从 app.js 抽出来，原因有两个：
 // - app.js 已经接近单文件可维护上限；
-// - 答案草稿有自己的缓存/请求状态，和「待办列表怎么渲染」不是同一件事。
+// - 答案草稿有自己的缓存/请求状态，和「作业列表怎么渲染」不是同一件事。
 //
 // 仍然无构建、无框架；通过 list/api/setStatus 注入依赖，不读全局变量。
 
@@ -11,7 +11,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
   const answering = new Set();
   const saving = new Set();
   const submitting = new Set();
-  // 本次会话已成功正式提交的待办；列表 15 秒刷新后不能把提交按钮重新启用。
+  // 本次会话已成功正式提交的作业；列表 15 秒刷新后不能把提交按钮重新启用。
   const submitted = new Set();
   // 提交请求超时/302，结果未知；必须先到学习通网页确认，不能直接重试。
   const unknown = new Set();
@@ -118,7 +118,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
       submitNote.textContent = isUnknown
         ? '请先到学习通网页确认'
         : notSubmittable
-          ? '待办已忽略'
+          ? '作业已忽略'
           : isSubmitted
             ? '已提交过，可再次提交（会覆盖上一次）'
             : '正式提交不可撤回';
@@ -152,7 +152,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
     }
 
     try {
-      const data = await api(`/api/todos/${encodeURIComponent(String(todo.id))}/answers`, {
+      const data = await api(`/api/assignments/${encodeURIComponent(String(todo.id))}/answers`, {
         method: 'POST',
         body: JSON.stringify({}),
       });
@@ -191,7 +191,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
       return;
     }
     if ((statusById.get(todoId) ?? 'pending') !== 'pending') {
-      setStatus('待办已完成或已忽略，不能保存草稿', true);
+      setStatus('作业已完成或已忽略，不能保存草稿', true);
       return;
     }
     const data = cache.get(todoId);
@@ -212,7 +212,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
     saving.add(todoId);
     setSaveButtonState(todoId);
     try {
-      const result = await api(`/api/todos/${encodeURIComponent(String(todoId))}/draft`, {
+      const result = await api(`/api/assignments/${encodeURIComponent(String(todoId))}/draft`, {
         method: 'POST',
         body: JSON.stringify({ confirm: true, answers }),
       });
@@ -242,7 +242,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
       return;
     }
     if ((statusById.get(todoId) ?? 'pending') === 'dismissed') {
-      setStatus('待办已忽略，不能正式提交；如需提交请先恢复为待办状态', true);
+      setStatus('作业已忽略，不能正式提交；如需提交请先恢复为待办状态', true);
       return;
     }
     const data = cache.get(todoId);
@@ -272,13 +272,13 @@ export function createAnswerPanel({ list, api, setStatus }) {
     setButtonState(todoId);
     setSaveButtonState(todoId);
     try {
-      const result = await api(`/api/todos/${encodeURIComponent(String(todoId))}/submit`, {
+      const result = await api(`/api/assignments/${encodeURIComponent(String(todoId))}/submit`, {
         method: 'POST',
         body: JSON.stringify({ confirm: true, answers }),
       });
       submitted.add(todoId);
       unknown.delete(todoId);
-      // 服务端已把待办标完成；本地也同步，避免下一次刷新又把按钮恢复。
+      // 服务端已把作业标完成；本地也同步，避免下一次刷新又把按钮恢复。
       statusById.set(todoId, 'done');
       outcomes.set(todoId, { kind: 'result', result, mode: 'submit' });
       const container = containerFor(todoId);
@@ -307,7 +307,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
   }
 
   return {
-    /** 给学习通待办追加答案容器和按钮；缓存命中时直接恢复上次草稿。 */
+    /** 给学习通作业追加答案容器和按钮；缓存命中时直接恢复上次草稿。 */
     decorate(article, todo) {
       statusById.set(todo.id, todo.status);
       const answers = document.createElement('div');
@@ -483,7 +483,7 @@ function buildSaveBar(options) {
   submitNote.textContent = isUnknown
     ? '请先到学习通网页确认'
     : notSubmittable
-      ? '待办已忽略'
+      ? '作业已忽略'
       : isSubmitted
         ? '已提交过，可再次提交（会覆盖上一次）'
         : '正式提交不可撤回';

@@ -4,9 +4,16 @@ import { loadConfig } from './config.ts';
 
 const TEST_COOKIE = 'UID=1; _uid=2; fid=503';
 const TEST_PHONE = 'test-user';
+const VALID_ENV = { CHAOXING_COOKIE: TEST_COOKIE };
 
-test('空配置也能启动：只有本地面板，学习通与 AI 均关闭', () => {
+test('缺少学习通配置时拒绝启动', () => {
   const { config, errors } = loadConfig({});
+  assert.equal(config, null);
+  assert.ok(errors.some((e) => e.includes('学习通')));
+});
+
+test('合法配置返回 config 且无错误', () => {
+  const { config, errors } = loadConfig(VALID_ENV);
   assert.deepEqual(errors, []);
   assert.ok(config);
   assert.equal(config.httpPort, 8787);
@@ -15,42 +22,46 @@ test('空配置也能启动：只有本地面板，学习通与 AI 均关闭', (
   assert.equal(config.dataDir, 'data');
   assert.equal(config.timeZone, 'Asia/Shanghai');
   assert.equal(config.ai, null);
-  assert.equal(config.chaoxing, null);
+  assert.equal(config.chaoxing.auth.kind, 'cookie');
 });
 
 test('端口可覆盖，也允许 0 由系统分配', () => {
-  const { config, errors } = loadConfig({ HTTP_PORT: '0' });
+  const { config, errors } = loadConfig({ ...VALID_ENV, HTTP_PORT: '0' });
   assert.deepEqual(errors, []);
-  assert.ok(config);
-  assert.equal(config.httpPort, 0);
+  assert.equal(config?.httpPort, 0);
 });
 
 test('端口非法或超出范围时报错', () => {
   for (const value of ['abc', '70000', '-1']) {
-    const { config, errors } = loadConfig({ HTTP_PORT: value });
+    const { config, errors } = loadConfig({ ...VALID_ENV, HTTP_PORT: value });
     assert.equal(config, null);
     assert.ok(errors.some((e) => e.includes('HTTP_PORT')));
   }
 });
 
 test('非回环地址必须设置面板口令', () => {
-  const withoutPassword = loadConfig({ HTTP_HOST: '0.0.0.0' });
+  const withoutPassword = loadConfig({ ...VALID_ENV, HTTP_HOST: '0.0.0.0' });
   assert.equal(withoutPassword.config, null);
   assert.ok(withoutPassword.errors.some((e) => e.includes('HTTP_PASSWORD')));
 
-  const withPassword = loadConfig({ HTTP_HOST: '0.0.0.0', HTTP_PASSWORD: 'secret' });
+  const withPassword = loadConfig({
+    ...VALID_ENV,
+    HTTP_HOST: '0.0.0.0',
+    HTTP_PASSWORD: 'secret',
+  });
   assert.deepEqual(withPassword.errors, []);
   assert.equal(withPassword.config?.httpPassword, 'secret');
 });
 
 test('非法时区报错', () => {
-  const { config, errors } = loadConfig({ TZ: 'Mars/Olympus' });
+  const { config, errors } = loadConfig({ ...VALID_ENV, TZ: 'Mars/Olympus' });
   assert.equal(config, null);
   assert.ok(errors.some((e) => e.includes('TZ')));
 });
 
 test('AI 三项齐全时启用', () => {
   const { config, errors } = loadConfig({
+    ...VALID_ENV,
     AI_BASE_URL: 'https://api.example.com/v1',
     AI_API_KEY: 'sk-test',
     AI_MODEL: 'test-model',
@@ -62,7 +73,10 @@ test('AI 三项齐全时启用', () => {
 });
 
 test('AI 只配一半是配置错误而不是静默关闭', () => {
-  const { config, errors } = loadConfig({ AI_BASE_URL: 'https://api.example.com/v1' });
+  const { config, errors } = loadConfig({
+    ...VALID_ENV,
+    AI_BASE_URL: 'https://api.example.com/v1',
+  });
   assert.equal(config, null);
   assert.ok(errors.some((e) => e.includes('AI_API_KEY')), '应点名缺失项');
   assert.ok(errors.some((e) => e.includes('AI_MODEL')));
@@ -70,16 +84,10 @@ test('AI 只配一半是配置错误而不是静默关闭', () => {
 
 // ── 学习通作业同步 ─────────────────────────────────────────
 
-test('不配学习通时同步关闭', () => {
-  const { config, errors } = loadConfig({});
-  assert.deepEqual(errors, []);
-  assert.equal(config?.chaoxing, null);
-});
-
 test('学习通 Cookie 打开同步，默认 30 分钟轮询', () => {
   const { config, errors } = loadConfig({ CHAOXING_COOKIE: TEST_COOKIE });
   assert.deepEqual(errors, []);
-  assert.ok(config?.chaoxing);
+  assert.ok(config);
   assert.equal(config.chaoxing.auth.kind, 'cookie');
   if (config.chaoxing.auth.kind !== 'cookie') return;
   assert.equal(config.chaoxing.auth.cookie, TEST_COOKIE);
@@ -94,7 +102,7 @@ test('学习通基址去掉尾斜杠，轮询间隔可覆盖', () => {
     CHAOXING_POLL_MS: '120000',
   });
   assert.deepEqual(errors, []);
-  assert.ok(config?.chaoxing);
+  assert.ok(config);
   assert.equal(config.chaoxing.baseUrl, 'http://127.0.0.1:9999');
   assert.equal(config.chaoxing.pollMs, 120_000);
 });
@@ -156,7 +164,7 @@ test('学习通账号密码启用同步，账号 trim、密码保留原始空白
     CHAOXING_FID: '503',
   });
   assert.deepEqual(errors, []);
-  assert.ok(config?.chaoxing);
+  assert.ok(config);
   assert.equal(config.chaoxing.auth.kind, 'password');
   if (config.chaoxing.auth.kind !== 'password') return;
   assert.equal(config.chaoxing.auth.username, TEST_PHONE);

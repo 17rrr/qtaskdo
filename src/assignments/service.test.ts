@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Todo } from '../domain.ts';
+import type { Assignment } from '../domain.ts';
 import type { ChaoxingDesktopQuestionClient } from '../sources/chaoxing/desktop-question-client.ts';
 import type {
   ChaoxingQuestionClient,
@@ -18,7 +18,7 @@ const HTML = `
     </ul>
   </div>`;
 
-function todo(overrides: Partial<Todo> = {}): Todo {
+function assignment(overrides: Partial<Assignment> = {}): Assignment {
   return {
     id: 1,
     title: '作业',
@@ -27,12 +27,11 @@ function todo(overrides: Partial<Todo> = {}): Todo {
     status: 'pending',
     priority: null,
     needsReview: false,
-    sourceKind: 'chaoxing',
-    sourceExternalId: '42',
-    sourceCourseId: '7',
-    sourceCourseName: '课程',
-    sourceSnippet: null,
-    sourceUrl: 'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=7&classId=8&workId=42',
+    externalId: '42',
+    courseId: '7',
+    courseName: '课程',
+    summary: null,
+    url: 'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=7&classId=8&workId=42',
     createdAt: '2026-11-09T00:00:00.000Z',
     updatedAt: '2026-11-09T00:00:00.000Z',
     ...overrides,
@@ -70,8 +69,8 @@ function desktopClient(
   };
 }
 
-test('从待办还原 workId/courseId/classId，workId 可从链接兜底', () => {
-  assert.deepEqual(buildQuestionTarget(todo()), {
+test('从作业还原 workId/courseId/classId，workId 可从链接兜底', () => {
+  assert.deepEqual(buildQuestionTarget(assignment()), {
     workId: '42',
     courseId: '7',
     classId: '8',
@@ -80,9 +79,9 @@ test('从待办还原 workId/courseId/classId，workId 可从链接兜底', () =
   });
 
   const fromUrl = buildQuestionTarget(
-    todo({
-      sourceExternalId: 'not-a-number',
-      sourceUrl:
+    assignment({
+      externalId: 'not-a-number',
+      url:
         'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?workId=99&courseId=7&clazzId=10',
     }),
   );
@@ -92,16 +91,16 @@ test('从待办还原 workId/courseId/classId，workId 可从链接兜底', () =
   // taskrefId 不是 workId，不能拿它去查题目
   assert.equal(
     buildQuestionTarget(
-      todo({
-        sourceExternalId: '100',
-        sourceUrl:
+      assignment({
+        externalId: '100',
+        url:
           'https://mooc1.chaoxing.com/mooc-ans/mtaskmsgspecial?taskrefId=100&courseId=7',
       }),
     ),
     null,
   );
 
-  assert.equal(buildQuestionTarget(todo({ sourceCourseId: null })), null);
+  assert.equal(buildQuestionTarget(assignment({ courseId: null })), null);
 });
 
 test('抓题 + AI 答案成功，返回题目与草稿', async () => {
@@ -118,7 +117,7 @@ test('抓题 + AI 答案成功，返回题目与草稿', async () => {
     baseUrl: 'https://mooc1.chaoxing.com',
   });
 
-  const result = await service.answer(todo());
+  const result = await service.answer(assignment());
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.equal(result.questions.length, 1);
@@ -145,7 +144,7 @@ test('模式 B：只取题目，不调用服务端 AI', async () => {
     baseUrl: 'https://mooc1.chaoxing.com',
   });
 
-  const result = await service.questions(todo());
+  const result = await service.questions(assignment());
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.equal(result.questions.length, 1);
@@ -161,7 +160,7 @@ test('AI 未配置时仍返回题目，方便人工作答', async () => {
     baseUrl: 'https://mooc1.chaoxing.com',
   });
 
-  const result = await service.answer(todo());
+  const result = await service.answer(assignment());
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.equal(result.questions.length, 1);
@@ -187,7 +186,7 @@ test('AI 第一次格式错误时带 feedback 重试一次', async () => {
     baseUrl: 'https://mooc1.chaoxing.com',
   });
 
-  const result = await service.answer(todo());
+  const result = await service.answer(assignment());
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.equal(result.drafts.length, 1);
@@ -213,7 +212,7 @@ test('AI 两次都失败时保留题目并回报错误', async () => {
     onAiError: (message) => errors.push(message),
   });
 
-  const result = await service.answer(todo());
+  const result = await service.answer(assignment());
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.equal(result.questions.length, 1);
@@ -232,7 +231,7 @@ test('抓题失败与解析失败分别返回结构化错误', async () => {
     solver: null,
     baseUrl: 'https://mooc1.chaoxing.com',
   });
-  const fetchResult = await fetchFail.answer(todo());
+  const fetchResult = await fetchFail.answer(assignment());
   assert.equal(fetchResult.ok, false);
   if (!fetchResult.ok) {
     assert.equal(fetchResult.code, 'fetch');
@@ -244,7 +243,7 @@ test('抓题失败与解析失败分别返回结构化错误', async () => {
     solver: null,
     baseUrl: 'https://mooc1.chaoxing.com',
   });
-  const parseResult = await parseFail.answer(todo());
+  const parseResult = await parseFail.answer(assignment());
   assert.equal(parseResult.ok, false);
   if (!parseResult.ok) assert.equal(parseResult.code, 'parse');
 });
@@ -262,9 +261,9 @@ test('taskrefId 作业通过收件箱电脑端入口取题', async () => {
   });
 
   const result = await service.answer(
-    todo({
-      sourceExternalId: '100',
-      sourceUrl:
+    assignment({
+      externalId: '100',
+      url:
         'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=100&courseId=7&classId=8',
     }),
   );
@@ -288,7 +287,7 @@ test('普通作业的登录失败不会触发电脑端降级', async () => {
     baseUrl: 'https://mooc1.chaoxing.com',
   });
 
-  const result = await service.answer(todo());
+  const result = await service.answer(assignment());
   assert.equal(result.ok, false);
   if (!result.ok) {
     assert.equal(result.code, 'fetch');
@@ -304,31 +303,12 @@ test('没有电脑端题目源时 taskrefId 作业返回 missing_target', async 
     baseUrl: 'https://mooc1.chaoxing.com',
   });
   const result = await service.answer(
-    todo({
-      sourceExternalId: '100',
-      sourceUrl:
+    assignment({
+      externalId: '100',
+      url:
         'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=100&courseId=7',
     }),
   );
   assert.equal(result.ok, false);
   if (!result.ok) assert.equal(result.code, 'missing_target');
-});
-
-test('非学习通待办拒绝调用题目接口', async () => {
-  let called = false;
-  const service = createAssignmentAnswerService({
-    questionClient: {
-      async fetchQuestions() {
-        called = true;
-        return { ok: true, html: HTML, url: 'u' };
-      },
-    },
-    solver: null,
-    baseUrl: 'https://mooc1.chaoxing.com',
-  });
-
-  const result = await service.answer(todo({ sourceKind: 'manual' }));
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.code, 'not_chaoxing');
-  assert.equal(called, false);
 });

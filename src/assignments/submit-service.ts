@@ -1,4 +1,4 @@
-import type { Todo } from '../domain.ts';
+import type { Assignment } from '../domain.ts';
 import type { ChaoxingSubmitClient } from '../sources/chaoxing/homework-submit.ts';
 import type { SubmitMappingIssue } from '../sources/chaoxing/homework-submit-page.ts';
 import {
@@ -19,7 +19,6 @@ import { buildSubmissionTarget } from './service.ts';
 export type SubmitSubmissionAnswer = SubmissionAnswer;
 
 export type SubmitSubmissionErrorCode =
-  | 'not_chaoxing'
   | 'missing_target'
   | 'no_answers'
   | 'invalid_answers'
@@ -46,15 +45,18 @@ export type SubmitSubmissionResult =
     };
 
 export interface SubmitSubmissionService {
-  submit(todo: Todo, answers: SubmitSubmissionAnswer[]): Promise<SubmitSubmissionResult>;
+  submit(
+    assignment: Assignment,
+    answers: SubmitSubmissionAnswer[],
+  ): Promise<SubmitSubmissionResult>;
 }
 
 export interface SubmitSubmissionServiceOptions {
   submitClient: ChaoxingSubmitClient;
   /** 与草稿保存服务共用同一个锁；不传则本服务单独加锁 */
   lock?: SubmissionLock;
-  /** 学习通明确返回成功后调用；用于把本地待办标完成，避免重复提交 */
-  onSubmitted?: (todoId: number) => void;
+  /** 学习通明确返回成功后调用；用于把本地作业标完成，避免重复提交 */
+  onSubmitted?: (assignmentId: number) => void;
 }
 
 export function createSubmitSubmissionService(
@@ -63,22 +65,19 @@ export function createSubmitSubmissionService(
   const lock = options.lock ?? createSubmissionLock();
 
   return {
-    async submit(todo, answers): Promise<SubmitSubmissionResult> {
-      if (todo.sourceKind !== 'chaoxing') {
-        return { ok: false, code: 'not_chaoxing', message: '只有学习通作业支持正式提交' };
-      }
+    async submit(assignment, answers): Promise<SubmitSubmissionResult> {
       // 学习通允许多次提交；done 只代表上一次提交成功，不能因此禁止再次提交。
       // dismissed 是用户明确忽略，才拒绝。
-      if (todo.status === 'dismissed') {
+      if (assignment.status === 'dismissed') {
         return {
           ok: false,
           code: 'not_submittable',
-          message: '已忽略的作业不能正式提交；如需提交请先把待办恢复为待办状态',
+          message: '已忽略的作业不能正式提交；如需提交请先把作业恢复为待办状态',
         };
       }
 
-      const target = buildSubmissionTarget(todo);
-      if (target === null || todo.sourceUrl === null) {
+      const target = buildSubmissionTarget(assignment);
+      if (target === null || assignment.url === null) {
         return {
           ok: false,
           code: 'missing_target',
@@ -91,7 +90,7 @@ export function createSubmitSubmissionService(
         return { ok: false, code: cleaned.code, message: cleaned.message };
       }
 
-      if (!lock.tryAcquire(todo.id)) {
+      if (!lock.tryAcquire(assignment.id)) {
         return { ok: false, code: 'busy', message: '正在保存草稿或提交，请稍候再试' };
       }
       try {
@@ -112,12 +111,12 @@ export function createSubmitSubmissionService(
         }
         const warnings = [...result.warnings];
         try {
-          options.onSubmitted?.(todo.id);
+          options.onSubmitted?.(assignment.id);
         } catch (error) {
           // 学习通已经接受了提交；本地状态回写失败只能警告，不能伪装成提交失败
           // 让用户重试。
           warnings.push(
-            `提交成功，但本地待办状态更新失败：${error instanceof Error ? error.message : String(error)}`,
+            `提交成功，但本地作业状态更新失败：${error instanceof Error ? error.message : String(error)}`,
           );
         }
         return {
@@ -129,7 +128,7 @@ export function createSubmitSubmissionService(
           message: `已正式提交 ${String(result.submitted)} 道题`,
         };
       } finally {
-        lock.release(todo.id);
+        lock.release(assignment.id);
       }
     },
   };

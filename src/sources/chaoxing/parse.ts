@@ -202,7 +202,7 @@ function toIsoIfValid(
 }
 
 /**
- * 只接受 chaoxing.com 或配置基址所在主机的链接，避免把 javascript:/外部域写进待办。
+ * 只接受 chaoxing.com 或配置基址所在主机的链接，避免把 javascript:/外部域写进作业。
  *
  * 允许配置基址是为了校园镜像/测试端点；基址是 https 时链接也必须是 https，
  * 基址是 http（仅回环测试）时才允许 http，避免 Cookie 来源页面把链接降级。

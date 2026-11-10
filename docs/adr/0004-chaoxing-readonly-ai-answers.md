@@ -24,7 +24,7 @@
    `{question_id, answer, explanation, confidence}`。答案格式按题型校验；
    格式错误带 feedback 重试一次；仍失败时保留题目、返回可读错误。
 4. **面板人工核对**：学习通待办上增加「AI 答题」按钮，调用
-   `POST /api/todos/:id/answers`，把题目、草稿、置信度和警告渲染在待办下方。
+   `POST /api/assignments/:id/answers`，把题目、草稿、置信度和警告渲染在作业下方。
    明确标注「请人工核对 · 不会自动提交」。
 5. **AI 未配置也返回题目**：没有 `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL`
    时，接口仍返回题目，`aiEnabled=false`，面板提示人工作答；不把「AI 没配」

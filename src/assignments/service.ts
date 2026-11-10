@@ -1,4 +1,4 @@
-import type { Todo } from '../domain.ts';
+import type { Assignment } from '../domain.ts';
 import type { ChaoxingDesktopQuestionClient } from '../sources/chaoxing/desktop-question-client.ts';
 import type {
   ChaoxingQuestionClient,
@@ -19,11 +19,11 @@ import {
 } from './validate.ts';
 
 /**
- * 「作业 → 抓题 → AI 草稿」的编排层。
+ * 「学习通作业 → 抓题 → AI 草稿」的编排层。
  *
  * 它只依赖两个接缝：题目客户端（学习通）与答案生成器（AI）。HTTP、HTML 解析、
  * AI 传输分别在各自模块里；这一层负责：
- * - 从 Todo 里还原 workId/courseId/classId
+ * - 从 Assignment 里还原 externalId / courseId / classId
  * - 题目抓取失败/解析失败时返回结构化错误
  * - AI 未配置时仍返回题目，方便人工作答
  * - AI 返回格式错误时带 feedback 重试一次，之后保留题目并给出错误
@@ -32,12 +32,12 @@ import {
  */
 
 export interface AssignmentAnswerService {
-  answer(todo: Todo): Promise<AnswerAssignmentResult>;
+  answer(assignment: Assignment): Promise<AnswerAssignmentResult>;
   /**
    * 模式 B：只抓题、不调用服务端 AI。外部 agent 拿到题目后自己作答，
    * 再通过 `/draft` 或 `/submit` 把答案交回来。
    */
-  questions(todo: Todo): Promise<AssignmentQuestionsResult>;
+  questions(assignment: Assignment): Promise<AssignmentQuestionsResult>;
 }
 
 export interface AssignmentAnswerServiceOptions {
@@ -62,18 +62,10 @@ export function createAssignmentAnswerService(
    * 只抓题、解析；不调用 AI。`answer` 和 `questions` 共用这一段，
    * 避免外部 agent 取题时被迫消耗服务端 AI 额度。
    */
-  async function fetchQuestionsOnce(todo: Todo): Promise<AssignmentQuestionsResult> {
-    if (todo.sourceKind !== 'chaoxing') {
-      return {
-        ok: false,
-        code: 'not_chaoxing',
-        message: '只有学习通作业支持获取题目',
-      };
-    }
-
-    const target = buildQuestionTarget(todo);
+  async function fetchQuestionsOnce(assignment: Assignment): Promise<AssignmentQuestionsResult> {
+    const target = buildQuestionTarget(assignment);
     const desktop = options.desktopQuestionClient ?? null;
-    const desktopWorkId = desktop === null ? null : desktopWorkIdOf(todo);
+    const desktopWorkId = desktop === null ? null : desktopWorkIdOf(assignment);
 
     let html: string | null = null;
     let primaryError: ChaoxingError | null = null;
@@ -119,8 +111,8 @@ export function createAssignmentAnswerService(
     return { ok: true, questions: parsed.questions, warnings: parsed.warnings };
   }
 
-  async function answerOnce(todo: Todo): Promise<AnswerAssignmentResult> {
-    const fetched = await fetchQuestionsOnce(todo);
+  async function answerOnce(assignment: Assignment): Promise<AnswerAssignmentResult> {
+    const fetched = await fetchQuestionsOnce(assignment);
     if (!fetched.ok) return fetched;
     const { questions } = fetched;
     const warnings = [...fetched.warnings];
@@ -163,29 +155,29 @@ export function createAssignmentAnswerService(
   }
 
   async function runExclusive<T>(
-    todo: Todo,
+    assignment: Assignment,
     action: () => Promise<T>,
     busy: T,
   ): Promise<T> {
-    if (inFlight.has(todo.id)) return busy;
-    inFlight.add(todo.id);
+    if (inFlight.has(assignment.id)) return busy;
+    inFlight.add(assignment.id);
     try {
       return await action();
     } finally {
-      inFlight.delete(todo.id);
+      inFlight.delete(assignment.id);
     }
   }
 
   return {
-    answer(todo: Todo): Promise<AnswerAssignmentResult> {
-      return runExclusive(todo, () => answerOnce(todo), {
+    answer(assignment: Assignment): Promise<AnswerAssignmentResult> {
+      return runExclusive(assignment, () => answerOnce(assignment), {
         ok: false,
         code: 'busy',
         message: '正在获取题目/生成答案，请稍候再试',
       });
     },
-    questions(todo: Todo): Promise<AssignmentQuestionsResult> {
-      return runExclusive(todo, () => fetchQuestionsOnce(todo), {
+    questions(assignment: Assignment): Promise<AssignmentQuestionsResult> {
+      return runExclusive(assignment, () => fetchQuestionsOnce(assignment), {
         ok: false,
         code: 'busy',
         message: '正在获取题目/生成答案，请稍候再试',
@@ -195,24 +187,24 @@ export function createAssignmentAnswerService(
 }
 
 export function buildQuestionTarget(
-  todo: Pick<Todo, 'sourceCourseId' | 'sourceExternalId' | 'sourceUrl'>,
+  assignment: Pick<Assignment, 'courseId' | 'externalId' | 'url'>,
 ): ChaoxingQuestionTarget | null {
-  const courseId = digitsOf(todo.sourceCourseId);
-  const urlWorkId = queryValue(todo.sourceUrl, 'workId');
-  // 部分作业链接只有 taskrefId，没有 workId。sourceExternalId 此时存的是
+  const courseId = digitsOf(assignment.courseId);
+  const urlWorkId = queryValue(assignment.url, 'workId');
+  // 部分作业链接只有 taskrefId，没有 workId。externalId 此时存的是
   // taskrefId，不能当作 workId 去查题目，否则会拿到别的作业/空页面。
-  const taskrefId = queryValue(todo.sourceUrl, 'taskrefId');
-  const workId = urlWorkId ?? (taskrefId === null ? digitsOf(todo.sourceExternalId) : null);
+  const taskrefId = queryValue(assignment.url, 'taskrefId');
+  const workId = urlWorkId ?? (taskrefId === null ? digitsOf(assignment.externalId) : null);
   if (courseId === null || workId === null) return null;
 
   return {
     workId,
     courseId,
     classId:
-      queryValue(todo.sourceUrl, 'classId') ??
-      queryValue(todo.sourceUrl, 'clazzId') ??
-      queryValue(todo.sourceUrl, 'clazzid'),
-    referer: safeReferer(todo.sourceUrl),
+      queryValue(assignment.url, 'classId') ??
+      queryValue(assignment.url, 'clazzId') ??
+      queryValue(assignment.url, 'clazzid'),
+    referer: safeReferer(assignment.url),
   };
 }
 
@@ -225,32 +217,32 @@ export interface ChaoxingSubmissionTarget {
 
 /**
  * 正式提交需要的是「收件箱入口 ID」，不是 selectWorkQuestion 的 workId。
- * taskrefId 作业的 sourceExternalId 就是 taskrefId，普通作业优先用链接里的 workId。
+ * taskrefId 作业的 externalId 就是 taskrefId，普通作业优先用链接里的 workId。
  */
 export function buildSubmissionTarget(
-  todo: Pick<Todo, 'sourceCourseId' | 'sourceExternalId' | 'sourceUrl'>,
+  assignment: Pick<Assignment, 'courseId' | 'externalId' | 'url'>,
 ): ChaoxingSubmissionTarget | null {
-  const workId = desktopWorkIdOf(todo);
-  const courseId = digitsOf(todo.sourceCourseId);
+  const workId = desktopWorkIdOf(assignment);
+  const courseId = digitsOf(assignment.courseId);
   if (workId === null || courseId === null) return null;
   return {
     workId,
     courseId,
     classId:
-      queryValue(todo.sourceUrl, 'classId') ??
-      queryValue(todo.sourceUrl, 'clazzId') ??
-      queryValue(todo.sourceUrl, 'clazzid'),
+      queryValue(assignment.url, 'classId') ??
+      queryValue(assignment.url, 'clazzId') ??
+      queryValue(assignment.url, 'clazzid'),
   };
 }
 
 /** 电脑端收件箱用 taskrefId 找入口；普通作业退回 workId。 */
 function desktopWorkIdOf(
-  todo: Pick<Todo, 'sourceExternalId' | 'sourceUrl'>,
+  assignment: Pick<Assignment, 'externalId' | 'url'>,
 ): string | null {
   return (
-    queryValue(todo.sourceUrl, 'taskrefId') ??
-    queryValue(todo.sourceUrl, 'workId') ??
-    digitsOf(todo.sourceExternalId)
+    queryValue(assignment.url, 'taskrefId') ??
+    queryValue(assignment.url, 'workId') ??
+    digitsOf(assignment.externalId)
   );
 }
 

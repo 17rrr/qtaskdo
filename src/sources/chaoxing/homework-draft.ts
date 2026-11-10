@@ -119,7 +119,7 @@ export function createChaoxingDraftClient(
           ok: false,
           error: {
             kind: 'parse',
-            message: `答题页属于课程 ${session.courseId}，与待办 ${target.courseId} 不一致，拒绝保存`,
+            message: `答题页属于课程 ${session.courseId}，与本地作业 ${target.courseId} 不一致，拒绝保存`,
           },
         };
       }

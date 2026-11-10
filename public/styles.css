@@ -280,14 +280,6 @@ main {
 
 /* ── 表单 ───────────────────────────────────────────── */
 
-.field { display: grid; gap: 5px; }
-
-.field > label {
-  font-size: 11px;
-  color: var(--text-dim);
-  letter-spacing: 0.02em;
-}
-
 input, select, button {
   font: inherit;
   color: var(--text);
@@ -325,21 +317,11 @@ button.primary:hover {
   filter: brightness(1.12);
 }
 
-#createForm { display: grid; gap: 10px; }
-#createForm .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-
-.hint {
-  font-size: 11px;
-  color: var(--text-faint);
-  margin: 8px 0 0;
-  line-height: 1.5;
-}
-
 /* ── 筛选行 ─────────────────────────────────────────── */
 
 .filters {
   display: grid;
-  grid-template-columns: auto auto 1fr auto;
+  grid-template-columns: auto 1fr auto;
   gap: 8px;
   align-items: center;
 }
@@ -347,11 +329,11 @@ button.primary:hover {
 #filterKeyword { min-width: 0; }
 
 @media (max-width: 640px) {
-  .filters { grid-template-columns: 1fr 1fr; }
+  .filters { grid-template-columns: 1fr auto; }
   #filterKeyword { grid-column: 1 / -1; }
 }
 
-/* ── 待办列表 ───────────────────────────────────────── */
+/* ── 作业列表 ───────────────────────────────────────── */
 
 #list {
   display: grid;

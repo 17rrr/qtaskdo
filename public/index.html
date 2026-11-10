@@ -19,12 +19,12 @@
     </header>
 
     <main>
-      <!-- 左主区：待办 -->
+      <!-- 左主区：作业 -->
       <div class="col-main">
         <section class="panel">
           <div class="panel-head">
-            <h2>待办</h2>
-            <span class="count-chip" id="todoCount">0</span>
+            <h2>作业</h2>
+            <span class="count-chip" id="assignmentCount">0</span>
           </div>
 
           <div class="filters" role="search">
@@ -52,7 +52,7 @@
         </section>
       </div>
 
-      <!-- 右侧栏：状态 / 新增 -->
+      <!-- 右侧栏：状态 -->
       <div class="col-side">
         <section class="panel">
           <div class="panel-head">
@@ -64,10 +64,6 @@
               <span class="value off" id="aiState">未配置</span>
             </div>
             <div>
-              <span class="label">学习通</span>
-              <span class="value off" id="chaoxingState">未配置</span>
-            </div>
-            <div>
               <span class="label">服务时间</span>
               <span class="value" id="serverTime">—</span>
             </div>
@@ -77,38 +73,6 @@
             <summary>最近错误</summary>
             <ul id="errors"></ul>
           </details>
-        </section>
-
-        <section class="panel">
-          <div class="panel-head">
-            <h2>新增待办</h2>
-          </div>
-          <form id="createForm">
-            <div class="field">
-              <label for="newTitle">标题</label>
-              <input id="newTitle" name="title" placeholder="要做什么" required maxlength="100" />
-            </div>
-            <div class="field">
-              <label for="newDetail">详情（可选）</label>
-              <input id="newDetail" name="detail" placeholder="补充说明" />
-            </div>
-            <div class="row">
-              <div class="field">
-                <label for="newDue">截止时间</label>
-                <input id="newDue" name="dueAt" type="datetime-local" />
-              </div>
-              <div class="field">
-                <label for="newPriority">优先级</label>
-                <select id="newPriority" name="priority">
-                  <option value="">未设置</option>
-                  <option value="low">低</option>
-                  <option value="normal">普通</option>
-                  <option value="high">高</option>
-                </select>
-              </div>
-            </div>
-            <button class="primary" type="submit">添加待办</button>
-          </form>
         </section>
       </div>
     </main>

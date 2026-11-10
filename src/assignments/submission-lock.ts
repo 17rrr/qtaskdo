@@ -7,20 +7,20 @@
  */
 
 export interface SubmissionLock {
-  tryAcquire(todoId: number): boolean;
-  release(todoId: number): void;
+  tryAcquire(assignmentId: number): boolean;
+  release(assignmentId: number): void;
 }
 
 export function createSubmissionLock(): SubmissionLock {
   const active = new Set<number>();
   return {
-    tryAcquire(todoId) {
-      if (active.has(todoId)) return false;
-      active.add(todoId);
+    tryAcquire(assignmentId) {
+      if (active.has(assignmentId)) return false;
+      active.add(assignmentId);
       return true;
     },
-    release(todoId) {
-      active.delete(todoId);
+    release(assignmentId) {
+      active.delete(assignmentId);
     },
   };
 }

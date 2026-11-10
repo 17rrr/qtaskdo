@@ -35,8 +35,8 @@ export async function startServer(extraEnv: Record<string, string> = {}): Promis
       HTTP_PASSWORD: '',
       DATA_DIR: dataDir,
       TZ: 'Asia/Shanghai',
-      // 屏蔽开发者 .env 里的可选层：e2e 必须 hermetic，不能因为本机配了
-      // 学习通 Cookie / AI 就真的发外网请求。需要启用的用例通过 extraEnv 覆盖。
+      // 屏蔽开发者 .env：e2e 必须 hermetic，不能因为本机配了学习通 / AI
+      // 就真的发外网请求。学习通凭据由用例通过 extraEnv 显式提供。
       AI_BASE_URL: '',
       AI_API_KEY: '',
       AI_MODEL: '',
@@ -125,33 +125,31 @@ export async function waitForOutput(
   throw new Error(`等待输出超时。当前输出：\n${server.output()}`);
 }
 
-/** 直接打开该进程写过的库，读回待办 —— 断言外部可观察结果而非日志。 */
-export function readTodos(dataDir: string): Array<{
+/** 直接打开该进程写过的库，读回作业 —— 断言外部可观察结果而非日志。 */
+export function readAssignments(dataDir: string): Array<{
   id: number;
   title: string;
   detail: string | null;
   dueAt: string | null;
   needsReview: boolean;
-  sourceKind: string;
-  sourceExternalId: string | null;
-  sourceCourseId: string | null;
-  sourceCourseName: string | null;
-  sourceUrl: string | null;
+  externalId: string;
+  courseId: string | null;
+  courseName: string | null;
+  url: string | null;
 }> {
   const store = openStore({ dataDir });
   store.migrate();
-  const todos = store.listTodos().map((t) => ({
-    id: t.id,
-    title: t.title,
-    detail: t.detail,
-    dueAt: t.dueAt,
-    needsReview: t.needsReview,
-    sourceKind: t.sourceKind,
-    sourceExternalId: t.sourceExternalId,
-    sourceCourseId: t.sourceCourseId,
-    sourceCourseName: t.sourceCourseName,
-    sourceUrl: t.sourceUrl,
+  const assignments = store.listAssignments().map((a) => ({
+    id: a.id,
+    title: a.title,
+    detail: a.detail,
+    dueAt: a.dueAt,
+    needsReview: a.needsReview,
+    externalId: a.externalId,
+    courseId: a.courseId,
+    courseName: a.courseName,
+    url: a.url,
   }));
   store.close();
-  return todos;
+  return assignments;
 }

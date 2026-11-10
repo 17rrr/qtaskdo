@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Todo } from '../domain.ts';
+import type { Assignment } from '../domain.ts';
 import type { ChaoxingSubmitClient } from '../sources/chaoxing/homework-submit.ts';
 import { createSubmissionLock } from './submission-lock.ts';
 import { createSubmitSubmissionService } from './submit-service.ts';
 
-function todo(overrides: Partial<Todo> = {}): Todo {
+function assignment(overrides: Partial<Assignment> = {}): Assignment {
   return {
     id: 1,
     title: '实验二',
@@ -14,13 +14,11 @@ function todo(overrides: Partial<Todo> = {}): Todo {
     status: 'pending',
     priority: null,
     needsReview: false,
-    sourceKind: 'chaoxing',
-    sourceExternalId: '42',
-    sourceCourseId: '7',
-    sourceCourseName: '课程',
-    sourceSnippet: null,
-    sourceUrl:
-      'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=42&courseId=7&classId=8',
+    externalId: '42',
+    courseId: '7',
+    courseName: '课程',
+    summary: null,
+    url: 'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=42&courseId=7&classId=8',
     createdAt: '2026-11-09T00:00:00.000Z',
     updatedAt: '2026-11-09T00:00:00.000Z',
     ...overrides,
@@ -47,10 +45,10 @@ test('正式提交服务把 taskrefId 作业交给提交客户端，成功后回
   const marked: number[] = [];
   const service = createSubmitSubmissionService({
     submitClient: fake.client,
-    onSubmitted: (todoId) => marked.push(todoId),
+    onSubmitted: (assignmentId) => marked.push(assignmentId),
   });
 
-  const result = await service.submit(todo(), [
+  const result = await service.submit(assignment(), [
     { questionId: 'questionq1', index: 1, answer: '测试提交' },
   ]);
   assert.equal(result.ok, true);
@@ -61,33 +59,27 @@ test('正式提交服务把 taskrefId 作业交给提交客户端，成功后回
   assert.deepEqual(marked, [1]);
 });
 
-test('正式提交服务拒绝非学习通、缺目标和空答案', async () => {
+test('正式提交服务拒绝缺目标、已忽略和空答案', async () => {
   const fake = client({ ok: true, submitted: 1, warnings: [] });
   const service = createSubmitSubmissionService({ submitClient: fake.client });
 
-  const notChaoxing = await service.submit(todo({ sourceKind: 'manual' }), [
-    { questionId: 'q1', index: 1, answer: 'B' },
-  ]);
-  assert.equal(notChaoxing.ok, false);
-  if (!notChaoxing.ok) assert.equal(notChaoxing.code, 'not_chaoxing');
-
-  const missing = await service.submit(todo({ sourceUrl: null }), [
+  const missing = await service.submit(assignment({ url: null }), [
     { questionId: 'q1', index: 1, answer: 'B' },
   ]);
   assert.equal(missing.ok, false);
   if (!missing.ok) assert.equal(missing.code, 'missing_target');
 
-  const dismissed = await service.submit(todo({ status: 'dismissed' }), [
+  const dismissed = await service.submit(assignment({ status: 'dismissed' }), [
     { questionId: 'q1', index: 1, answer: 'B' },
   ]);
   assert.equal(dismissed.ok, false);
   if (!dismissed.ok) assert.equal(dismissed.code, 'not_submittable');
 
-  const empty = await service.submit(todo(), []);
+  const empty = await service.submit(assignment(), []);
   assert.equal(empty.ok, false);
   if (!empty.ok) assert.equal(empty.code, 'no_answers');
 
-  const invalid = await service.submit(todo(), [
+  const invalid = await service.submit(assignment(), [
     { questionId: 'q1', index: 1, answer: '' },
   ]);
   assert.equal(invalid.ok, false);
@@ -100,7 +92,7 @@ test('已提交成功（done）的作业仍允许再次提交，学习通允许�
   const fake = client({ ok: true, submitted: 1, warnings: [] });
   const service = createSubmitSubmissionService({ submitClient: fake.client });
 
-  const result = await service.submit(todo({ status: 'done' }), [
+  const result = await service.submit(assignment({ status: 'done' }), [
     { questionId: 'questionq1', index: 1, answer: 'B' },
   ]);
   assert.equal(result.ok, true);
@@ -115,7 +107,7 @@ test('题目没答完时返回 incomplete，不当作上游故障', async () => 
   });
   const service = createSubmitSubmissionService({ submitClient: fake.client });
 
-  const result = await service.submit(todo(), [
+  const result = await service.submit(assignment(), [
     { questionId: 'questionq1', index: 1, answer: 'B' },
   ]);
   assert.equal(result.ok, false);
@@ -130,7 +122,7 @@ test('与草稿保存共用锁时，对方持锁则返回 busy', async () => {
   const fake = client({ ok: true, submitted: 1, warnings: [] });
   const service = createSubmitSubmissionService({ submitClient: fake.client, lock });
 
-  const result = await service.submit(todo(), [
+  const result = await service.submit(assignment(), [
     { questionId: 'q1', index: 1, answer: 'B' },
   ]);
   assert.equal(result.ok, false);
@@ -142,7 +134,7 @@ test('与草稿保存共用锁时，对方持锁则返回 busy', async () => {
 test('上游失败与并发提交分别返回 upstream / busy', async () => {
   const upstream = client({ ok: false, error: { kind: 'auth', message: '登录失效' } });
   const service = createSubmitSubmissionService({ submitClient: upstream.client });
-  const failed = await service.submit(todo(), [
+  const failed = await service.submit(assignment(), [
     { questionId: 'q1', index: 1, answer: 'B' },
   ]);
   assert.equal(failed.ok, false);
@@ -155,7 +147,7 @@ test('上游失败与并发提交分别返回 upstream / busy', async () => {
   const ambiguousService = createSubmitSubmissionService({
     submitClient: ambiguous.client,
   });
-  const unknownResult = await ambiguousService.submit(todo(), [
+  const unknownResult = await ambiguousService.submit(assignment(), [
     { questionId: 'q1', index: 1, answer: 'B' },
   ]);
   assert.equal(unknownResult.ok, false);
@@ -172,10 +164,10 @@ test('上游失败与并发提交分别返回 upstream / busy', async () => {
     },
   };
   const busyService = createSubmitSubmissionService({ submitClient: slow });
-  const first = busyService.submit(todo(), [
+  const first = busyService.submit(assignment(), [
     { questionId: 'q1', index: 1, answer: 'B' },
   ]);
-  const second = await busyService.submit(todo(), [
+  const second = await busyService.submit(assignment(), [
     { questionId: 'q1', index: 1, answer: 'B' },
   ]);
   assert.equal(second.ok, false);

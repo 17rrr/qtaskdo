@@ -15,7 +15,7 @@ import type {
 import type { SubmitSubmissionService } from '../assignments/submit-service.ts';
 import type { AssignmentAnswerService } from '../assignments/service.ts';
 import type { AssignmentQuestion } from '../assignments/types.ts';
-import type { NewTodo } from '../domain.ts';
+import type { NewAssignment } from '../domain.ts';
 
 const TZ = 'Asia/Shanghai';
 
@@ -26,8 +26,7 @@ function deps(store?: Store): ApiDeps {
   return {
     store: s,
     timeZone: TZ,
-    status: () =>
-      tracker.snapshot({ aiEnabled: false, chaoxingEnabled: false, timeZone: TZ }),
+    status: () => tracker.snapshot({ aiEnabled: false, timeZone: TZ }),
   };
 }
 
@@ -56,19 +55,18 @@ function call(request: ApiRequest, d: ApiDeps): ApiResponse {
   return result;
 }
 
-function insertChaoxing(store: Store, overrides: Partial<NewTodo> = {}) {
-  return store.insertTodo({
+function insertAssignment(store: Store, overrides: Partial<NewAssignment> = {}) {
+  return store.insertAssignment({
     title: '学习通作业',
     detail: null,
     dueAt: null,
     priority: null,
     needsReview: false,
-    sourceKind: 'chaoxing',
-    sourceExternalId: '42',
-    sourceCourseId: '7',
-    sourceCourseName: '课程',
-    sourceSnippet: null,
-    sourceUrl: 'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=7&workId=42',
+    externalId: '42',
+    courseId: '7',
+    courseName: '课程',
+    summary: null,
+    url: 'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=7&workId=42',
     ...overrides,
   });
 }
@@ -88,142 +86,77 @@ const QUESTIONS: AssignmentQuestion[] = [
   },
 ];
 
-// ── 待办：读 ───────────────────────────────────────────────
+// ── 作业：读 ───────────────────────────────────────────────
 
-test('GET /api/todos 返回空列表', () => {
+test('GET /api/assignments 返回空列表', () => {
   const d = deps();
-  const response = call(req('GET', '/api/todos'), d);
+  const response = call(req('GET', '/api/assignments'), d);
   assert.equal(response.status, 200);
-  assert.deepEqual(response.json, { todos: [] });
+  assert.deepEqual(response.json, { assignments: [] });
   d.store.close();
 });
 
-test('GET /api/todos/:id 读取单条，不存在返回 404，非法 id 返回 400', () => {
+test('GET /api/assignments/:id 读取单条，不存在返回 404，非法 id 返回 400', () => {
   const d = deps();
-  const created = call(req('POST', '/api/todos', { body: { title: 'A' } }), d);
-  const id = (created.json as { id: number }).id;
+  const created = insertAssignment(d.store);
 
-  const found = call(req('GET', `/api/todos/${String(id)}`), d);
+  const found = call(req('GET', `/api/assignments/${String(created.id)}`), d);
   assert.equal(found.status, 200);
-  assert.equal((found.json as { title: string }).title, 'A');
+  assert.equal((found.json as { title: string }).title, '学习通作业');
 
-  assert.equal(call(req('GET', '/api/todos/9999'), d).status, 404);
-  assert.equal(call(req('GET', '/api/todos/abc'), d).status, 400);
+  assert.equal(call(req('GET', '/api/assignments/9999'), d).status, 404);
+  assert.equal(call(req('GET', '/api/assignments/abc'), d).status, 400);
   d.store.close();
 });
 
-// ── 待办：写 ───────────────────────────────────────────────
+// ── 作业：写 ───────────────────────────────────────────────
 
-test('POST /api/todos 手工新增并返回创建后的对象', () => {
+test('POST /api/assignments 不再支持手工创建', () => {
   const d = deps();
-  const response = call(
-    req('POST', '/api/todos', { body: { title: '写周报', priority: 'high' } }),
-    d,
-  );
-  assert.equal(response.status, 201);
-  const created = response.json as {
-    id: number;
-    title: string;
-    status: string;
-    priority: string;
-    needsReview: boolean;
-    sourceKind: string;
-  };
-  assert.equal(created.title, '写周报');
-  assert.equal(created.status, 'pending');
-  assert.equal(created.priority, 'high');
-  assert.equal(created.needsReview, false);
-  assert.equal(created.sourceKind, 'manual');
-  assert.ok(created.id > 0);
-  d.store.close();
-});
-
-test('POST 缺标题返回 400', () => {
-  const d = deps();
-  assert.equal(call(req('POST', '/api/todos', { body: {} }), d).status, 400);
-  assert.equal(call(req('POST', '/api/todos', { body: { title: '  ' } }), d).status, 400);
-  assert.equal(call(req('POST', '/api/todos'), d).status, 400);
-  d.store.close();
-});
-
-test('POST 的裸时间按配置时区解释并存成带偏移字符串', () => {
-  const d = deps();
-  const response = call(
-    req('POST', '/api/todos', { body: { title: '交报告', dueAt: '2025-10-28T15:00' } }),
-    d,
-  );
-  assert.equal(response.status, 201);
-  assert.equal((response.json as { dueAt: string }).dueAt, '2025-10-28T15:00:00+08:00');
-  d.store.close();
-});
-
-test('dueAt 缺省 / null / 空串都表示无截止时间', () => {
-  const d = deps();
-  for (const body of [{ title: 'a' }, { title: 'b', dueAt: null }, { title: 'c', dueAt: '' }]) {
-    const response = call(req('POST', '/api/todos', { body }), d);
-    assert.equal(response.status, 201, `${JSON.stringify(body)} 应被接受`);
-    assert.equal((response.json as { dueAt: string | null }).dueAt, null);
-  }
-  d.store.close();
-});
-
-test('非法截止时间返回 400 而不是存个假时间', () => {
-  const d = deps();
-  const response = call(req('POST', '/api/todos', { body: { title: 'x', dueAt: '明天下午' } }), d);
-  assert.equal(response.status, 400);
-  assert.deepEqual(response.json, { error: 'invalid_due_at' });
-  assert.equal(d.store.listTodos().length, 0, '不应写入任何东西');
-  d.store.close();
-});
-
-test('POST 的可选字段非法时返回 400，不静默存成 null', () => {
-  const d = deps();
-  assert.equal(call(req('POST', '/api/todos', { body: { title: 'a', detail: {} } }), d).status, 400);
-  assert.equal(
-    call(req('POST', '/api/todos', { body: { title: 'b', priority: 'URGENT' } }), d).status,
-    400,
-  );
-  assert.equal(d.store.listTodos().length, 0);
+  const response = call(req('POST', '/api/assignments', { body: { title: 'A' } }), d);
+  assert.equal(response.status, 405);
+  assert.equal(d.store.listAssignments().length, 0);
   d.store.close();
 });
 
 test('PATCH 局部更新只改点名字段并返回更新后对象', () => {
   const d = deps();
-  const created = call(req('POST', '/api/todos', { body: { title: 'A' } }), d);
-  const id = (created.json as { id: number }).id;
+  const created = insertAssignment(d.store);
 
-  const patched = call(req('PATCH', `/api/todos/${String(id)}`, { body: { status: 'done' } }), d);
+  const patched = call(
+    req('PATCH', `/api/assignments/${String(created.id)}`, { body: { status: 'done' } }),
+    d,
+  );
   assert.equal(patched.status, 200);
-  const todo = patched.json as { status: string; title: string };
-  assert.equal(todo.status, 'done');
-  assert.equal(todo.title, 'A', '未点名的字段不应变');
+  const assignment = patched.json as { status: string; title: string };
+  assert.equal(assignment.status, 'done');
+  assert.equal(assignment.title, '学习通作业', '未点名的字段不应变');
   d.store.close();
 });
 
 test('PATCH 可清空截止时间与优先级', () => {
   const d = deps();
-  const created = call(
-    req('POST', '/api/todos', {
-      body: { title: 'A', dueAt: '2025-10-28T15:00', priority: 'high' },
+  const created = insertAssignment(d.store, {
+    dueAt: '2025-10-28T15:00:00+08:00',
+    priority: 'high',
+  });
+
+  const patched = call(
+    req('PATCH', `/api/assignments/${String(created.id)}`, {
+      body: { dueAt: null, priority: null },
     }),
     d,
   );
-  const id = (created.json as { id: number }).id;
-
-  const patched = call(
-    req('PATCH', `/api/todos/${String(id)}`, { body: { dueAt: null, priority: null } }),
-    d,
-  );
-  const todo = patched.json as { dueAt: string | null; priority: string | null };
-  assert.equal(todo.dueAt, null);
-  assert.equal(todo.priority, null);
+  const assignment = patched.json as { dueAt: string | null; priority: string | null };
+  assert.equal(assignment.dueAt, null);
+  assert.equal(assignment.priority, null);
   d.store.close();
 });
 
 test('PATCH 各字段的校验策略一致：非法值一律 400', () => {
   const d = deps();
-  const created = call(req('POST', '/api/todos', { body: { title: 'A' } }), d);
-  const id = (created.json as { id: number }).id;
+  const created = insertAssignment(d.store);
+  const id = created.id;
 
   const bad = [
     { title: '  ' },
@@ -235,7 +168,7 @@ test('PATCH 各字段的校验策略一致：非法值一律 400', () => {
   ];
   for (const body of bad) {
     assert.equal(
-      call(req('PATCH', `/api/todos/${String(id)}`, { body }), d).status,
+      call(req('PATCH', `/api/assignments/${String(id)}`, { body }), d).status,
       400,
       `${JSON.stringify(body)} 应 400`,
     );
@@ -245,17 +178,20 @@ test('PATCH 各字段的校验策略一致：非法值一律 400', () => {
 
 test('PATCH 不存在的 id 返回 404（不是静默成功）', () => {
   const d = deps();
-  assert.equal(call(req('PATCH', '/api/todos/999', { body: { status: 'done' } }), d).status, 404);
+  assert.equal(
+    call(req('PATCH', '/api/assignments/999', { body: { status: 'done' } }), d).status,
+    404,
+  );
   d.store.close();
 });
 
 test('PATCH 空 body 或全是未知字段时返回 400，不是静默 200', () => {
   const d = deps();
-  const created = call(req('POST', '/api/todos', { body: { title: 'A' } }), d);
-  const id = (created.json as { id: number }).id;
+  const created = insertAssignment(d.store);
+  const id = created.id;
 
   for (const body of [{}, { totallyUnknownField: 123 }, { due_at: '2025-10-28T15:00' }]) {
-    const response = call(req('PATCH', `/api/todos/${String(id)}`, { body }), d);
+    const response = call(req('PATCH', `/api/assignments/${String(id)}`, { body }), d);
     assert.equal(response.status, 400, `${JSON.stringify(body)} 应 400`);
     const payload = response.json as { error: string; accepted?: string[] };
     assert.equal(payload.error, 'no_known_fields');
@@ -266,41 +202,41 @@ test('PATCH 空 body 或全是未知字段时返回 400，不是静默 200', () 
 
 test('DELETE 删除后返回 200，再删返回 404', () => {
   const d = deps();
-  const created = call(req('POST', '/api/todos', { body: { title: 'A' } }), d);
-  const id = (created.json as { id: number }).id;
+  const created = insertAssignment(d.store);
+  const id = created.id;
 
-  assert.equal(call(req('DELETE', `/api/todos/${String(id)}`), d).status, 200);
-  assert.equal(call(req('DELETE', `/api/todos/${String(id)}`), d).status, 404);
+  assert.equal(call(req('DELETE', `/api/assignments/${String(id)}`), d).status, 200);
+  assert.equal(call(req('DELETE', `/api/assignments/${String(id)}`), d).status, 404);
   d.store.close();
 });
 
-// ── 待办：筛选 ─────────────────────────────────────────────
+// ── 作业：筛选 ─────────────────────────────────────────────
 
 test('按状态、课程与关键字筛选', () => {
   const d = deps();
-  insertChaoxing(d.store, { title: '课程作业', sourceCourseId: 'course-1' });
-  const second = insertChaoxing(d.store, {
+  insertAssignment(d.store, { title: '课程作业', courseId: 'course-1' });
+  const second = insertAssignment(d.store, {
     title: '另一门课',
-    sourceExternalId: 'work-2',
-    sourceCourseId: 'course-2',
+    externalId: 'work-2',
+    courseId: 'course-2',
   });
-  call(req('PATCH', `/api/todos/${String(second.id)}`, { body: { status: 'done' } }), d);
+  call(req('PATCH', `/api/assignments/${String(second.id)}`, { body: { status: 'done' } }), d);
 
-  const pending = call(req('GET', '/api/todos', { query: { status: 'pending' } }), d);
+  const pending = call(req('GET', '/api/assignments', { query: { status: 'pending' } }), d);
   assert.deepEqual(
-    (pending.json as { todos: Array<{ title: string }> }).todos.map((t) => t.title),
+    (pending.json as { assignments: Array<{ title: string }> }).assignments.map((a) => a.title),
     ['课程作业'],
   );
 
-  const course = call(req('GET', '/api/todos', { query: { courseId: 'course-2' } }), d);
+  const course = call(req('GET', '/api/assignments', { query: { courseId: 'course-2' } }), d);
   assert.deepEqual(
-    (course.json as { todos: Array<{ title: string }> }).todos.map((t) => t.title),
+    (course.json as { assignments: Array<{ title: string }> }).assignments.map((a) => a.title),
     ['另一门课'],
   );
 
-  const keyword = call(req('GET', '/api/todos', { query: { keyword: '课程' } }), d);
+  const keyword = call(req('GET', '/api/assignments', { query: { keyword: '课程' } }), d);
   assert.deepEqual(
-    (keyword.json as { todos: Array<{ title: string }> }).todos.map((t) => t.title),
+    (keyword.json as { assignments: Array<{ title: string }> }).assignments.map((a) => a.title),
     ['课程作业'],
   );
   d.store.close();
@@ -308,17 +244,17 @@ test('按状态、课程与关键字筛选', () => {
 
 test('status=all 表示不过滤', () => {
   const d = deps();
-  call(req('POST', '/api/todos', { body: { title: 'A' } }), d);
-  const response = call(req('GET', '/api/todos', { query: { status: 'all' } }), d);
-  assert.equal((response.json as { todos: unknown[] }).todos.length, 1);
+  insertAssignment(d.store);
+  const response = call(req('GET', '/api/assignments', { query: { status: 'all' } }), d);
+  assert.equal((response.json as { assignments: unknown[] }).assignments.length, 1);
   d.store.close();
 });
 
 test('非法 limit 返回 400，过大 limit 被夹紧', () => {
   const d = deps();
-  assert.equal(call(req('GET', '/api/todos', { query: { limit: 'abc' } }), d).status, 400);
-  assert.equal(call(req('GET', '/api/todos', { query: { limit: '0' } }), d).status, 400);
-  assert.equal(call(req('GET', '/api/todos', { query: { limit: '99999' } }), d).status, 200);
+  assert.equal(call(req('GET', '/api/assignments', { query: { limit: 'abc' } }), d).status, 400);
+  assert.equal(call(req('GET', '/api/assignments', { query: { limit: '0' } }), d).status, 400);
+  assert.equal(call(req('GET', '/api/assignments', { query: { limit: '99999' } }), d).status, 200);
   d.store.close();
 });
 
@@ -331,7 +267,6 @@ test('GET /api/status 返回运行状态快照', () => {
   const status = response.json as Record<string, unknown>;
   assert.deepEqual(status.recentErrors, []);
   assert.equal(status.aiEnabled, false);
-  assert.equal(status.chaoxingEnabled, false);
   assert.equal(status.now, '2025-10-27T18:00:00+08:00');
   d.store.close();
 });
@@ -340,35 +275,35 @@ test('状态收集器只保留最近若干条错误，且最新的在前', () =>
   const tracker = createStatusTracker(() => new Date('2025-10-27T10:00:00Z'));
   for (let i = 0; i < 30; i += 1) tracker.recordError('chaoxing', `错误 ${String(i)}`);
 
-  const snapshot = tracker.snapshot({ aiEnabled: false, chaoxingEnabled: true, timeZone: TZ });
+  const snapshot = tracker.snapshot({ aiEnabled: true, timeZone: TZ });
   assert.equal(snapshot.recentErrors.length, 20, '应截断到上限');
   assert.equal(snapshot.recentErrors[0]?.message, '错误 29', '最新的排在最前');
-  assert.equal(snapshot.chaoxingEnabled, true);
+  assert.equal(snapshot.aiEnabled, true);
 });
 
 test('未知路径与方法返回 404 / 405', () => {
   const d = deps();
   assert.equal(call(req('GET', '/api/nope'), d).status, 404);
-  assert.equal(call(req('PUT', '/api/todos'), d).status, 405);
+  assert.equal(call(req('PUT', '/api/assignments'), d).status, 405);
   assert.equal(call(req('GET', '/other'), d).status, 404);
   d.store.close();
 });
 
 // ── 学习通答题 ─────────────────────────────────────────────
 
-test('POST /api/todos/:id/answers 抓题并返回 AI 草稿，不存在的服务返回 503', async () => {
+test('POST /api/assignments/:id/answers 抓题并返回 AI 草稿，不存在的服务返回 503', async () => {
   const d = deps();
-  const todo = insertChaoxing(d.store);
+  const assignment = insertAssignment(d.store);
 
   const withoutService = await handleApiRequest(
-    req('POST', `/api/todos/${String(todo.id)}/answers`),
+    req('POST', `/api/assignments/${String(assignment.id)}/answers`),
     d,
   );
   assert.equal(withoutService.status, 503);
 
   const assignments: AssignmentAnswerService = {
     async answer(target) {
-      assert.equal(target.id, todo.id);
+      assert.equal(target.id, assignment.id);
       return {
         ok: true,
         questions: QUESTIONS,
@@ -394,7 +329,7 @@ test('POST /api/todos/:id/answers 抓题并返回 AI 草稿，不存在的服务
   d.assignments = assignments;
 
   const response = await handleApiRequest(
-    req('POST', `/api/todos/${String(todo.id)}/answers`),
+    req('POST', `/api/assignments/${String(assignment.id)}/answers`),
     d,
   );
   assert.equal(response.status, 200);
@@ -403,13 +338,13 @@ test('POST /api/todos/:id/answers 抓题并返回 AI 草稿，不存在的服务
   assert.equal(body.drafts[0]?.answer, 'B');
 
   const wrongMethod = await handleApiRequest(
-    req('GET', `/api/todos/${String(todo.id)}/answers`),
+    req('GET', `/api/assignments/${String(assignment.id)}/answers`),
     d,
   );
   assert.equal(wrongMethod.status, 405);
 
   const wrongType = await handleApiRequest(
-    req('POST', `/api/todos/${String(todo.id)}/answers`, {
+    req('POST', `/api/assignments/${String(assignment.id)}/answers`, {
       contentType: 'application/x-www-form-urlencoded',
     }),
     d,
@@ -418,10 +353,10 @@ test('POST /api/todos/:id/answers 抓题并返回 AI 草稿，不存在的服务
   d.store.close();
 });
 
-test('GET /api/todos/:id/questions 只返回题目，不调用 AI 草稿', async () => {
+test('GET /api/assignments/:id/questions 只返回题目，不调用 AI 草稿', async () => {
   const d = deps();
-  const todo = insertChaoxing(d.store);
-  const path = `/api/todos/${String(todo.id)}/questions`;
+  const assignment = insertAssignment(d.store);
+  const path = `/api/assignments/${String(assignment.id)}/questions`;
 
   const withoutService = await handleApiRequest(req('GET', path), d);
   assert.equal(withoutService.status, 503);
@@ -433,7 +368,7 @@ test('GET /api/todos/:id/questions 只返回题目，不调用 AI 草稿', async
       return { ok: false, code: 'fetch', message: '不应调用 AI 草稿' };
     },
     async questions(target) {
-      assert.equal(target.id, todo.id);
+      assert.equal(target.id, assignment.id);
       return { ok: true, questions: QUESTIONS, warnings: ['模式 B'] };
     },
   };
@@ -457,7 +392,7 @@ test('GET /api/todos/:id/questions 只返回题目，不调用 AI 草稿', async
 
 test('AI 答题路由把抓题失败映射成 502，把非法目标映射成 400', async () => {
   const d = deps();
-  const todo = insertChaoxing(d.store);
+  const assignment = insertAssignment(d.store);
 
   d.assignments = {
     async answer() {
@@ -468,12 +403,12 @@ test('AI 答题路由把抓题失败映射成 502，把非法目标映射成 400
     },
   };
   const upstream = await handleApiRequest(
-    req('POST', `/api/todos/${String(todo.id)}/answers`),
+    req('POST', `/api/assignments/${String(assignment.id)}/answers`),
     d,
   );
   assert.equal(upstream.status, 502);
   const upstreamQuestions = await handleApiRequest(
-    req('GET', `/api/todos/${String(todo.id)}/questions`),
+    req('GET', `/api/assignments/${String(assignment.id)}/questions`),
     d,
   );
   assert.equal(upstreamQuestions.status, 502);
@@ -487,17 +422,17 @@ test('AI 答题路由把抓题失败映射成 502，把非法目标映射成 400
     },
   };
   const badTarget = await handleApiRequest(
-    req('POST', `/api/todos/${String(todo.id)}/answers`),
+    req('POST', `/api/assignments/${String(assignment.id)}/answers`),
     d,
   );
   assert.equal(badTarget.status, 400);
   d.store.close();
 });
 
-test('POST /api/todos/:id/draft 需要显式确认，并调用草稿保存服务', async () => {
+test('POST /api/assignments/:id/draft 需要显式确认，并调用草稿保存服务', async () => {
   const d = deps();
-  const todo = insertChaoxing(d.store);
-  const path = `/api/todos/${String(todo.id)}/draft`;
+  const assignment = insertAssignment(d.store);
+  const path = `/api/assignments/${String(assignment.id)}/draft`;
 
   const withoutService = await handleApiRequest(
     req('POST', path, { body: { confirm: true, answers: [] } }),
@@ -538,7 +473,7 @@ test('POST /api/todos/:id/draft 需要显式确认，并调用草稿保存服务
   );
   assert.equal(response.status, 200);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0]?.id, todo.id);
+  assert.equal(calls[0]?.id, assignment.id);
   assert.deepEqual(calls[0]?.answers, [{ questionId: 'q1', index: 1, answer: 'B' }]);
 
   const wrongType = await handleApiRequest(
@@ -552,14 +487,13 @@ test('POST /api/todos/:id/draft 需要显式确认，并调用草稿保存服务
   d.store.close();
 });
 
-test('POST /api/todos/:id/submit 需要显式确认，并调用正式提交服务', async () => {
+test('POST /api/assignments/:id/submit 需要显式确认，并调用正式提交服务', async () => {
   const d = deps();
-  const todo = insertChaoxing(d.store, {
+  const assignment = insertAssignment(d.store, {
     title: '学习通实验',
-    sourceUrl:
-      'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=42&courseId=7',
+    url: 'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=42&courseId=7',
   });
-  const path = `/api/todos/${String(todo.id)}/submit`;
+  const path = `/api/assignments/${String(assignment.id)}/submit`;
 
   const withoutService = await handleApiRequest(
     req('POST', path, { body: { confirm: true, answers: [] } }),
@@ -610,16 +544,14 @@ test('POST /api/todos/:id/submit 需要显式确认，并调用正式提交服�
   );
   assert.equal(response.status, 200);
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0]?.answers, [
-    { questionId: 'q1', index: 1, answer: '测试提交' },
-  ]);
+  assert.deepEqual(calls[0]?.answers, [{ questionId: 'q1', index: 1, answer: '测试提交' }]);
   d.store.close();
 });
 
 test('正式提交的 incomplete / busy / upstream / unknown 映射为 400 / 409 / 502', async () => {
   const d = deps();
-  const todo = insertChaoxing(d.store, { title: '学习通实验' });
-  const path = `/api/todos/${String(todo.id)}/submit`;
+  const assignment = insertAssignment(d.store, { title: '学习通实验' });
+  const path = `/api/assignments/${String(assignment.id)}/submit`;
   const body = { confirm: true, answers: [{ questionId: 'q1', answer: 'B' }] };
 
   d.assignmentsSubmit = {
@@ -665,8 +597,8 @@ test('正式提交的 incomplete / busy / upstream / unknown 映射为 400 / 409
 
 test('草稿保存的 busy / upstream / invalid_answers 映射为 409 / 502 / 400', async () => {
   const d = deps();
-  const todo = insertChaoxing(d.store);
-  const path = `/api/todos/${String(todo.id)}/draft`;
+  const assignment = insertAssignment(d.store);
+  const path = `/api/assignments/${String(assignment.id)}/draft`;
   const body = { confirm: true, answers: [{ questionId: 'q1', answer: 'B' }] };
 
   d.assignmentsDraft = {
