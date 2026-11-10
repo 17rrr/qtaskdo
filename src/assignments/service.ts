@@ -1,9 +1,11 @@
 import type { Todo } from '../domain.ts';
+import type { ChaoxingDesktopQuestionClient } from '../sources/chaoxing/desktop-question-client.ts';
 import type {
   ChaoxingQuestionClient,
   ChaoxingQuestionTarget,
 } from '../sources/chaoxing/question-client.ts';
 import { parseQuestionPage } from '../sources/chaoxing/question-parse.ts';
+import type { ChaoxingError } from '../sources/chaoxing/types.ts';
 import type { AnswerSolver } from './solver.ts';
 import type {
   AnswerAssignmentResult,
@@ -34,6 +36,11 @@ export interface AssignmentAnswerService {
 
 export interface AssignmentAnswerServiceOptions {
   questionClient: ChaoxingQuestionClient;
+  /**
+   * taskrefId 作业的电脑端题目源。`selectWorkQuestion` 不认 taskrefId；
+   * 传 null 时这类作业返回 missing_target。
+   */
+  desktopQuestionClient?: ChaoxingDesktopQuestionClient | null;
   solver: AnswerSolver | null;
   baseUrl: string;
   /** 最终 AI 失败时通知状态栏；题目抓取失败由调用方根据返回值处理 */
@@ -55,20 +62,47 @@ export function createAssignmentAnswerService(
     }
 
     const target = buildQuestionTarget(todo);
-    if (target === null) {
+    const desktop = options.desktopQuestionClient ?? null;
+    const desktopWorkId = desktop === null ? null : desktopWorkIdOf(todo);
+
+    let html: string | null = null;
+    let primaryError: ChaoxingError | null = null;
+
+    if (target !== null) {
+      const fetched = await options.questionClient.fetchQuestions(target);
+      if (fetched.ok) html = fetched.html;
+      else primaryError = fetched.error;
+    }
+
+    // selectWorkQuestion 不认 taskrefId；这类作业走收件箱里的电脑端入口。
+    // 普通作业只在题目接口明确返回解析错误时降级，避免网络抖动触发双请求。
+    if (
+      html === null &&
+      desktop !== null &&
+      desktopWorkId !== null &&
+      (target === null || primaryError?.kind === 'parse')
+    ) {
+      const fetched = await desktop.fetchWorkHtml(desktopWorkId);
+      if (fetched.ok) html = fetched.html;
+      else primaryError = fetched.error;
+    }
+
+    if (html === null) {
+      if (target === null && (desktop === null || desktopWorkId === null)) {
+        return {
+          ok: false,
+          code: 'missing_target',
+          message: '这条作业缺少 workId / taskrefId，无法定位题目',
+        };
+      }
       return {
         ok: false,
-        code: 'missing_target',
-        message: '这条作业缺少 workId / courseId，无法定位题目',
+        code: 'fetch',
+        message: primaryError?.message ?? '无法获取学习通题目',
       };
     }
 
-    const fetched = await options.questionClient.fetchQuestions(target);
-    if (!fetched.ok) {
-      return { ok: false, code: 'fetch', message: fetched.error.message };
-    }
-
-    const parsed = parseQuestionPage(fetched.html, { baseUrl: options.baseUrl });
+    const parsed = parseQuestionPage(html, { baseUrl: options.baseUrl });
     if (!parsed.ok) {
       return { ok: false, code: 'parse', message: parsed.error.message };
     }
@@ -146,6 +180,17 @@ export function buildQuestionTarget(
       queryValue(todo.sourceUrl, 'clazzid'),
     referer: safeReferer(todo.sourceUrl),
   };
+}
+
+/** 电脑端收件箱用 taskrefId 找入口；普通作业退回 workId。 */
+function desktopWorkIdOf(
+  todo: Pick<Todo, 'sourceMessageId' | 'sourceUrl'>,
+): string | null {
+  return (
+    queryValue(todo.sourceUrl, 'taskrefId') ??
+    queryValue(todo.sourceUrl, 'workId') ??
+    digitsOf(todo.sourceMessageId)
+  );
 }
 
 async function solveWithRetry(

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Todo } from '../domain.ts';
+import type { ChaoxingDesktopQuestionClient } from '../sources/chaoxing/desktop-question-client.ts';
 import type {
   ChaoxingQuestionClient,
   ChaoxingQuestionTarget,
@@ -52,6 +53,21 @@ function questionClient(result: Awaited<ReturnType<ChaoxingQuestionClient['fetch
     client: {
       async fetchQuestions(target) {
         targets.push(target);
+        return result;
+      },
+    },
+  };
+}
+
+function desktopClient(
+  result: Awaited<ReturnType<ChaoxingDesktopQuestionClient['fetchWorkHtml']>>,
+): { client: ChaoxingDesktopQuestionClient; workIds: string[] } {
+  const workIds: string[] = [];
+  return {
+    workIds,
+    client: {
+      async fetchWorkHtml(workId) {
+        workIds.push(workId);
         return result;
       },
     },
@@ -211,6 +227,71 @@ test('抓题失败与解析失败分别返回结构化错误', async () => {
   const parseResult = await parseFail.answer(todo());
   assert.equal(parseResult.ok, false);
   if (!parseResult.ok) assert.equal(parseResult.code, 'parse');
+});
+
+test('taskrefId 作业通过收件箱电脑端入口取题', async () => {
+  const desktop = desktopClient({ ok: true, html: HTML, url: 'dowork' });
+  const service = createAssignmentAnswerService({
+    questionClient: questionClient({
+      ok: false,
+      error: { kind: 'parse', message: '此作业已被老师删除' },
+    }).client,
+    desktopQuestionClient: desktop.client,
+    solver: null,
+    baseUrl: 'https://mooc1.chaoxing.com',
+  });
+
+  const result = await service.answer(
+    todo({
+      sourceMessageId: '100',
+      sourceUrl:
+        'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=100&courseId=7&classId=8',
+    }),
+  );
+
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.questions.length, 1);
+  assert.equal(result.aiEnabled, false);
+  assert.deepEqual(desktop.workIds, ['100']);
+});
+
+test('普通作业的登录失败不会触发电脑端降级', async () => {
+  const desktop = desktopClient({ ok: true, html: HTML, url: 'dowork' });
+  const service = createAssignmentAnswerService({
+    questionClient: questionClient({
+      ok: false,
+      error: { kind: 'auth', message: '登录失效' },
+    }).client,
+    desktopQuestionClient: desktop.client,
+    solver: null,
+    baseUrl: 'https://mooc1.chaoxing.com',
+  });
+
+  const result = await service.answer(todo());
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.code, 'fetch');
+    assert.match(result.message, /登录失效/);
+  }
+  assert.deepEqual(desktop.workIds, []);
+});
+
+test('没有电脑端题目源时 taskrefId 作业返回 missing_target', async () => {
+  const service = createAssignmentAnswerService({
+    questionClient: questionClient({ ok: true, html: HTML, url: 'u' }).client,
+    solver: null,
+    baseUrl: 'https://mooc1.chaoxing.com',
+  });
+  const result = await service.answer(
+    todo({
+      sourceMessageId: '100',
+      sourceUrl:
+        'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=100&courseId=7',
+    }),
+  );
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.code, 'missing_target');
 });
 
 test('非学习通待办拒绝调用题目接口', async () => {

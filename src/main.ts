@@ -25,7 +25,9 @@ import {
   type ChaoxingSession,
 } from './sources/chaoxing/auth.ts';
 import { createChaoxingClient } from './sources/chaoxing/client.ts';
+import { createChaoxingDesktopQuestionClient } from './sources/chaoxing/desktop-question-client.ts';
 import { createChaoxingDraftClient } from './sources/chaoxing/homework-draft.ts';
+import { createChaoxingInboxClient } from './sources/chaoxing/inbox.ts';
 import { createChaoxingPoller, type ChaoxingPoller } from './sources/chaoxing/poller.ts';
 import { createChaoxingQuestionClient } from './sources/chaoxing/question-client.ts';
 import { createChaoxingRequestGate } from './sources/chaoxing/request.ts';
@@ -160,6 +162,12 @@ async function main(): Promise<void> {
         baseUrl: config.chaoxing.baseUrl,
         session,
         gate,
+      }),
+      // taskrefId 作业的题目接口不认；用收件箱里的电脑端入口一次取全部题目。
+      desktopQuestionClient: createChaoxingDesktopQuestionClient({
+        session,
+        gate,
+        inbox: createChaoxingInboxClient({ session, gate }),
       }),
       solver:
         config.ai === null
