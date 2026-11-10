@@ -61,7 +61,7 @@ test('正式提交服务把 taskrefId 作业交给提交客户端，成功后回
   if (!result.ok) return;
   assert.equal(result.submitted, 1);
   assert.match(result.message, /已正式提交 1 道题/);
-  assert.deepEqual(fake.calls, [{ workId: '42', courseId: '7' }]);
+  assert.deepEqual(fake.calls, [{ workId: '42', courseId: '7', classId: '8' }]);
   assert.deepEqual(marked, [1]);
 });
 
@@ -108,7 +108,7 @@ test('已提交成功（done）的作业仍允许再次提交，学习通允许�
     { questionId: 'questionq1', index: 1, answer: 'B' },
   ]);
   assert.equal(result.ok, true);
-  assert.deepEqual(fake.calls, [{ workId: '42', courseId: '7' }]);
+  assert.deepEqual(fake.calls, [{ workId: '42', courseId: '7', classId: '8' }]);
 });
 
 test('题目没答完时返回 incomplete，不当作上游故障', async () => {

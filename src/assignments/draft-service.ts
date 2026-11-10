@@ -9,7 +9,7 @@ import {
   type SubmissionAnswer,
 } from './submission-answers.ts';
 import { createSubmissionLock, type SubmissionLock } from './submission-lock.ts';
-import { buildQuestionTarget } from './service.ts';
+import { buildSubmissionTarget } from './service.ts';
 
 /**
  * 「人工确认后保存到学习通草稿」的编排层。
@@ -68,7 +68,8 @@ export function createDraftSubmissionService(
         };
       }
 
-      const target = buildQuestionTarget(todo);
+      // taskrefId 作业没有 workId；草稿客户端需要的是收件箱入口 ID。
+      const target = buildSubmissionTarget(todo);
       if (target === null || todo.sourceUrl === null) {
         return {
           ok: false,

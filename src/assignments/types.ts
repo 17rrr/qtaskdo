@@ -59,3 +59,8 @@ export type AssignmentAnswerErrorCode =
 export type AnswerAssignmentResult =
   | ({ ok: true } & AssignmentAnswerView)
   | { ok: false; code: AssignmentAnswerErrorCode; message: string };
+
+/** 模式 B：只取题目，不调用服务端 AI；答案由外部 agent 自己生成。 */
+export type AssignmentQuestionsResult =
+  | { ok: true; questions: AssignmentQuestion[]; warnings: string[] }
+  | { ok: false; code: AssignmentAnswerErrorCode; message: string };

@@ -213,6 +213,54 @@ NapCat（你的 QQ 大号）
   程序不做定时提交、后台重试或批量提交。
 - 每次点击都会重新抓题并调用 AI，草稿不落库；刷新页面后需要重新生成。
 
+### 外部 AI / Agent 接入（模式 B）
+
+不想让本程序调用 AI 时，可以让外部 agent 自己答题：
+
+1. `GET /api/todos/:id/questions`：只抓题、只解析，**不调用服务端 AI、不写学习通**。
+2. 外部 AI 按返回的 `questions` 自己生成答案。
+3. 把答案交回现有接口：
+   - `POST /api/todos/:id/draft`：保存草稿（手机端，按题号兜底）
+   - `POST /api/todos/:id/submit`：人工确认后正式提交（电脑端，要求题目 ID 精确匹配）
+
+```bash
+curl -s http://127.0.0.1:8787/api/todos/12/questions
+```
+
+返回：
+
+```json
+{
+  "ok": true,
+  "questions": [
+    {
+      "externalId": "question215368060",
+      "index": 1,
+      "type": "single_choice",
+      "typeLabel": "单选题",
+      "stem": "操作系统作业管理的主要功能是（ ）。",
+      "options": [{ "label": "A", "text": "作业调度与控制" }],
+      "images": []
+    }
+  ],
+  "warnings": []
+}
+```
+
+提交答案的请求体与面板一致：
+
+```json
+{
+  "confirm": true,
+  "answers": [{ "questionId": "question215368060", "index": 1, "answer": "A" }]
+}
+```
+
+- `questions` 与 `/answers` 共用同一道待办的并发锁；正在取题/生成答案时返回 409。
+- `draft` 的 `questionId` 对不上手机端题目时会按 `index` 兜底并返回 warning；
+  `submit` 不做题号兜底，ID 必须与电脑端答题页一致。
+- 未配置学习通账号时返回 503；不需要配置 `AI_*` 也能用模式 B。
+
 ### 保存到学习通草稿（人工确认）
 
 AI 草稿生成后，待办下方会出现「保存到学习通草稿」：

@@ -10,6 +10,7 @@ import type { AnswerSolver } from './solver.ts';
 import type {
   AnswerAssignmentResult,
   AssignmentQuestion,
+  AssignmentQuestionsResult,
 } from './types.ts';
 import {
   AnswerValidationError,
@@ -32,6 +33,11 @@ import {
 
 export interface AssignmentAnswerService {
   answer(todo: Todo): Promise<AnswerAssignmentResult>;
+  /**
+   * 模式 B：只抓题、不调用服务端 AI。外部 agent 拿到题目后自己作答，
+   * 再通过 `/draft` 或 `/submit` 把答案交回来。
+   */
+  questions(todo: Todo): Promise<AssignmentQuestionsResult>;
 }
 
 export interface AssignmentAnswerServiceOptions {
@@ -52,12 +58,16 @@ export function createAssignmentAnswerService(
 ): AssignmentAnswerService {
   const inFlight = new Set<number>();
 
-  async function answerOnce(todo: Todo): Promise<AnswerAssignmentResult> {
+  /**
+   * 只抓题、解析；不调用 AI。`answer` 和 `questions` 共用这一段，
+   * 避免外部 agent 取题时被迫消耗服务端 AI 额度。
+   */
+  async function fetchQuestionsOnce(todo: Todo): Promise<AssignmentQuestionsResult> {
     if (todo.sourceKind !== 'chaoxing') {
       return {
         ok: false,
         code: 'not_chaoxing',
-        message: '只有学习通作业支持 AI 答题',
+        message: '只有学习通作业支持获取题目',
       };
     }
 
@@ -106,12 +116,19 @@ export function createAssignmentAnswerService(
     if (!parsed.ok) {
       return { ok: false, code: 'parse', message: parsed.error.message };
     }
+    return { ok: true, questions: parsed.questions, warnings: parsed.warnings };
+  }
 
-    const warnings = [...parsed.warnings];
+  async function answerOnce(todo: Todo): Promise<AnswerAssignmentResult> {
+    const fetched = await fetchQuestionsOnce(todo);
+    if (!fetched.ok) return fetched;
+    const { questions } = fetched;
+    const warnings = [...fetched.warnings];
+
     if (options.solver === null) {
       return {
         ok: true,
-        questions: parsed.questions,
+        questions,
         drafts: [],
         warnings,
         aiEnabled: false,
@@ -120,12 +137,12 @@ export function createAssignmentAnswerService(
       };
     }
 
-    const solved = await solveWithRetry(options.solver, parsed.questions);
+    const solved = await solveWithRetry(options.solver, questions);
     if (!solved.ok) {
       options.onAiError?.(solved.message);
       return {
         ok: true,
-        questions: parsed.questions,
+        questions,
         drafts: [],
         warnings,
         aiEnabled: true,
@@ -136,7 +153,7 @@ export function createAssignmentAnswerService(
 
     return {
       ok: true,
-      questions: parsed.questions,
+      questions,
       drafts: solved.drafts,
       warnings: [...warnings, ...solved.warnings],
       aiEnabled: true,
@@ -145,17 +162,34 @@ export function createAssignmentAnswerService(
     };
   }
 
+  async function runExclusive<T>(
+    todo: Todo,
+    action: () => Promise<T>,
+    busy: T,
+  ): Promise<T> {
+    if (inFlight.has(todo.id)) return busy;
+    inFlight.add(todo.id);
+    try {
+      return await action();
+    } finally {
+      inFlight.delete(todo.id);
+    }
+  }
+
   return {
-    async answer(todo: Todo): Promise<AnswerAssignmentResult> {
-      if (inFlight.has(todo.id)) {
-        return { ok: false, code: 'busy', message: '正在生成答案，请稍候再试' };
-      }
-      inFlight.add(todo.id);
-      try {
-        return await answerOnce(todo);
-      } finally {
-        inFlight.delete(todo.id);
-      }
+    answer(todo: Todo): Promise<AnswerAssignmentResult> {
+      return runExclusive(todo, () => answerOnce(todo), {
+        ok: false,
+        code: 'busy',
+        message: '正在获取题目/生成答案，请稍候再试',
+      });
+    },
+    questions(todo: Todo): Promise<AssignmentQuestionsResult> {
+      return runExclusive(todo, () => fetchQuestionsOnce(todo), {
+        ok: false,
+        code: 'busy',
+        message: '正在获取题目/生成答案，请稍候再试',
+      });
     },
   };
 }
@@ -186,6 +220,7 @@ export interface ChaoxingSubmissionTarget {
   /** 收件箱里的作业入口 ID（taskrefId 或 workId） */
   workId: string;
   courseId: string;
+  classId: string | null;
 }
 
 /**
@@ -198,7 +233,14 @@ export function buildSubmissionTarget(
   const workId = desktopWorkIdOf(todo);
   const courseId = digitsOf(todo.sourceGroupId);
   if (workId === null || courseId === null) return null;
-  return { workId, courseId };
+  return {
+    workId,
+    courseId,
+    classId:
+      queryValue(todo.sourceUrl, 'classId') ??
+      queryValue(todo.sourceUrl, 'clazzId') ??
+      queryValue(todo.sourceUrl, 'clazzid'),
+  };
 }
 
 /** 电脑端收件箱用 taskrefId 找入口；普通作业退回 workId。 */

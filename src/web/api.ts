@@ -25,6 +25,7 @@ import type {
  *   GET    /api/todos/:id        读取单条
  *   PATCH  /api/todos/:id        局部更新（标题/详情/截止/优先级/状态）
  *   DELETE /api/todos/:id        删除
+ *   GET    /api/todos/:id/questions 只取题目，不调用服务端 AI（模式 B）
  *   POST   /api/todos/:id/answers 学习通抓题 + AI 答案草稿（只读，不提交）
  *   POST   /api/todos/:id/draft   人工确认后保存学习通草稿（tempSave=true，不正式提交）
  *   POST   /api/todos/:id/submit  人工确认后正式提交学习通作业（pyFlag=3，不可撤回）
@@ -234,6 +235,13 @@ export function handleApiRequest(
     const id = Number(idPart);
     if (!Number.isInteger(id) || id <= 0) return json(400, { error: 'invalid_id' });
 
+    // GET /api/todos/:id/questions：只取题目，答案由外部 AI/agent 自己生成
+    if (segments[3] === 'questions') {
+      if (segments.length > 4) return json(404, { error: 'not_found' });
+      if (method !== 'GET') return json(405, { error: 'method_not_allowed' });
+      return questionTodo(id, deps);
+    }
+
     // POST /api/todos/:id/answers：抓题并生成 AI 答案草稿（只读，不提交）
     if (segments[3] === 'answers') {
       if (segments.length > 4) return json(404, { error: 'not_found' });
@@ -289,6 +297,29 @@ export function handleApiRequest(
   }
 
   return json(404, { error: 'not_found' });
+}
+
+async function questionTodo(id: number, deps: ApiDeps): Promise<ApiResponse> {
+  const todo = deps.store.getTodo(id);
+  if (todo === null) return json(404, { error: 'not_found' });
+
+  if (deps.assignments === undefined || deps.assignments === null) {
+    return json(503, {
+      error: 'chaoxing_not_configured',
+      message: '未配置学习通账号，无法获取题目；请先配置 CHAOXING_USERNAME / CHAOXING_PASSWORD。',
+    });
+  }
+
+  const result = await deps.assignments.questions(todo);
+  if (result.ok) return json(200, result);
+
+  const status =
+    result.code === 'busy'
+      ? 409
+      : result.code === 'not_chaoxing' || result.code === 'missing_target'
+        ? 400
+        : 502;
+  return json(status, { error: result.code, message: result.message });
 }
 
 async function answerTodo(id: number, deps: ApiDeps): Promise<ApiResponse> {

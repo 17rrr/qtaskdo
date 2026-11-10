@@ -133,6 +133,30 @@ test('抓题 + AI 答案成功，返回题目与草稿', async () => {
   assert.equal(targets[0]?.workId, '42');
 });
 
+test('模式 B：只取题目，不调用服务端 AI', async () => {
+  const { client } = questionClient({ ok: true, html: HTML, url: 'u' });
+  let solved = false;
+  const solver: AnswerSolver = {
+    model: 'test-model',
+    async solve() {
+      solved = true;
+      return [];
+    },
+  };
+  const service = createAssignmentAnswerService({
+    questionClient: client,
+    solver,
+    baseUrl: 'https://mooc1.chaoxing.com',
+  });
+
+  const result = await service.questions(todo());
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.questions.length, 1);
+  assert.equal(result.questions[0]?.externalId, 'q1');
+  assert.equal(solved, false, 'questions() 不应调用 AI');
+});
+
 test('AI 未配置时仍返回题目，方便人工作答', async () => {
   const { client } = questionClient({ ok: true, html: HTML, url: 'u' });
   const service = createAssignmentAnswerService({

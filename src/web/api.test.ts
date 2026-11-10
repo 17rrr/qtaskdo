@@ -955,25 +955,26 @@ test('POST /api/todos/:id/answers 抓题并返回 AI 草稿，不存在的服务
   const withoutService = await handleApiRequest(req('POST', `/api/todos/${String(todo.id)}/answers`), d);
   assert.equal(withoutService.status, 503);
 
+  const questions = [
+    {
+      externalId: 'q1',
+      index: 1,
+      type: 'single_choice' as const,
+      typeLabel: '单选题',
+      stem: '1+1=?',
+      options: [
+        { label: 'A', text: '1' },
+        { label: 'B', text: '2' },
+      ],
+      images: [],
+    },
+  ];
   const assignments: AssignmentAnswerService = {
     async answer(target) {
       assert.equal(target.id, todo.id);
       return {
         ok: true,
-        questions: [
-          {
-            externalId: 'q1',
-            index: 1,
-            type: 'single_choice',
-            typeLabel: '单选题',
-            stem: '1+1=?',
-            options: [
-              { label: 'A', text: '1' },
-              { label: 'B', text: '2' },
-            ],
-            images: [],
-          },
-        ],
+        questions,
         drafts: [
           {
             questionExternalId: 'q1',
@@ -988,6 +989,10 @@ test('POST /api/todos/:id/answers 抓题并返回 AI 草稿，不存在的服务
         model: 'm',
         aiError: null,
       };
+    },
+    async questions(target) {
+      assert.equal(target.id, todo.id);
+      return { ok: true, questions, warnings: ['模式 B 测试'] };
     },
   };
   d.assignments = assignments;
@@ -1008,6 +1013,71 @@ test('POST /api/todos/:id/answers 抓题并返回 AI 草稿，不存在的服务
     d,
   );
   assert.equal(wrongType.status, 415);
+
+  d.store.close();
+});
+
+test('GET /api/todos/:id/questions 只返回题目，不调用 AI 草稿', async () => {
+  const d = deps();
+  const todo = d.store.insertTodo({
+    title: '学习通作业',
+    detail: null,
+    dueAt: null,
+    priority: null,
+    needsReview: false,
+    sourceGroupId: '7',
+    sourceSenderId: null,
+    sourceSenderName: null,
+    sourceMessageId: '42',
+    sourceSnippet: null,
+    sourceKind: 'chaoxing',
+    sourceUrl: 'https://mooc1.chaoxing.com/task?workId=42&courseId=7',
+    aiConfidence: null,
+  });
+  const path = `/api/todos/${String(todo.id)}/questions`;
+
+  const withoutService = await handleApiRequest(req('GET', path), d);
+  assert.equal(withoutService.status, 503);
+
+  let answered = false;
+  d.assignments = {
+    async answer() {
+      answered = true;
+      return { ok: false, code: 'fetch', message: '不应调用 AI 草稿' };
+    },
+    async questions(target) {
+      assert.equal(target.id, todo.id);
+      return {
+        ok: true,
+        questions: [
+          {
+            externalId: 'q1',
+            index: 1,
+            type: 'single_choice',
+            typeLabel: '单选题',
+            stem: '1+1=?',
+            options: [
+              { label: 'A', text: '1' },
+              { label: 'B', text: '2' },
+            ],
+            images: [],
+          },
+        ],
+        warnings: ['模式 B'],
+      };
+    },
+  };
+
+  const response = await handleApiRequest(req('GET', path), d);
+  assert.equal(response.status, 200);
+  const body = response.json as { ok: boolean; questions: Array<{ externalId: string }>; warnings: string[] };
+  assert.equal(body.ok, true);
+  assert.equal(body.questions[0]?.externalId, 'q1');
+  assert.deepEqual(body.warnings, ['模式 B']);
+  assert.equal(answered, false, '取题接口不应触发服务端 AI');
+
+  const wrongMethod = await handleApiRequest(req('POST', path), d);
+  assert.equal(wrongMethod.status, 405);
 
   d.store.close();
 });
@@ -1034,12 +1104,23 @@ test('AI 答题路由把抓题失败映射成 502，把非法目标映射成 400
     async answer() {
       return { ok: false, code: 'fetch', message: '登录失效' };
     },
+    async questions() {
+      return { ok: false, code: 'fetch', message: '登录失效' };
+    },
   };
   const upstream = await handleApiRequest(req('POST', `/api/todos/${String(todo.id)}/answers`), d);
   assert.equal(upstream.status, 502);
+  const upstreamQuestions = await handleApiRequest(
+    req('GET', `/api/todos/${String(todo.id)}/questions`),
+    d,
+  );
+  assert.equal(upstreamQuestions.status, 502);
 
   d.assignments = {
     async answer() {
+      return { ok: false, code: 'missing_target', message: '缺少 workId' };
+    },
+    async questions() {
       return { ok: false, code: 'missing_target', message: '缺少 workId' };
     },
   };
