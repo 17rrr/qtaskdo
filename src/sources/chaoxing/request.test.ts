@@ -163,6 +163,27 @@ test('默认不跟随 3xx，仍把重定向当会话失效', async () => {
   if (!result.ok) assert.equal(result.error.kind, 'auth');
 });
 
+test('登录标记只在可见文本里判断，正常答题页脚本不误报', async () => {
+  const { session } = fakeSession();
+  const page = `<html><head><script>
+    var loginUrl = 'https://passport2.chaoxing.com/login';
+    var tip = '请先登录';
+  </script></head><body><div class="TiMu">题目</div></body></html>`;
+
+  const ok = await requestChaoxingHtml('https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork', {
+    session,
+    fetchImpl: async () => new Response(page),
+  });
+  assert.equal(ok.ok, true);
+
+  const login = await requestChaoxingHtml('https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork', {
+    session,
+    fetchImpl: async () => new Response('<html><body><div>请先登录</div></body></html>'),
+  });
+  assert.equal(login.ok, false);
+  if (!login.ok) assert.equal(login.error.kind, 'auth');
+});
+
 test('表单 POST 遇到 302 只重登一次再重试，并保留表单体', async () => {
   const { session, state } = fakeSession();
   const calls: Array<{ cookie: string; body: string }> = [];

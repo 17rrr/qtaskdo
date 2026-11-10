@@ -142,6 +142,55 @@ test('混合 TiMu 与 questionLi 结构时两题都保留', () => {
   assert.match(result.questions[1]?.stem ?? '', /第二题/);
 });
 
+test('解析电脑端 dowork：typeName 题型 + answerBg 选项', () => {
+  const html = `
+    <div class="fanyaMarking TiMu">
+      <div class="padBom50 questionLi fontLabel" typeName="单选题" id="question1" data="1">
+        <h3 class="mark_name colorDeep"><span class="colorShallow">(单选题, 2分)</span>操作系统作业管理的主要功能是（ ）。</h3>
+        <input type="hidden" id="answer1" name="answer1" value="B" />
+        <div class="stem_answer qtDetail">
+          <div class="answerBg workTextWrap" role="radio" aria-label="A 作业调度与控制选择">
+            <span data="A" class="choice1 num_option">A</span><div class="answer_p">作业调度与控制</div>
+          </div>
+          <div class="answerBg workTextWrap" role="radio" aria-label="B 作业提交选择">
+            <span data="B" class="choice1 num_option">B</span><div class="answer_p">作业提交</div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+  const result = parseQuestionPage(html, { baseUrl: BASE });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.questions.length, 1);
+  const question = result.questions[0];
+  assert.ok(question);
+  assert.equal(question.type, 'single_choice');
+  assert.equal(question.typeLabel, '单选题');
+  assert.equal(question.stem, '操作系统作业管理的主要功能是（ ）。');
+  assert.deepEqual(question.options, [
+    { label: 'A', text: '作业调度与控制' },
+    { label: 'B', text: '作业提交' },
+  ]);
+});
+
+test('外层 TiMu 容器包住多个 questionLi 时保留每个子题', () => {
+  const html = `
+    <div class="fanyaMarking TiMu">
+      <div class="questionLi" data="q1"><div class="Zy_TItle">第一题</div></div>
+      <div class="questionLi" data="q2"><div class="Zy_TItle">第二题</div></div>
+    </div>`;
+
+  const result = parseQuestionPage(html, { baseUrl: BASE });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.questions.length, 2);
+  assert.deepEqual(
+    result.questions.map((question) => question.externalId),
+    ['q1', 'q2'],
+  );
+});
+
 test('加密字体页面明确报错，不把乱码当题目', () => {
   const html = '<style>@font-face{font-family:font-cxsecret}</style><div class="TiMu"></div>';
   const result = parseQuestionPage(html, { baseUrl: BASE });

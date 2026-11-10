@@ -207,11 +207,12 @@ async function performForm(
       return formFail('network', `读取学习通表单响应失败：${messageOf(error)}`);
     }
     // 学习通有时用 200 返回登录页/验证页；不先判这两个，会把「没保存成功」
-    // 当成草稿已保存。
-    if (LOGIN_MARKERS.some((marker) => body.includes(marker))) {
+    // 当成草稿已保存。只在可见文本里找标记，避免脚本里的 login URL 误报。
+    const visible = visibleHtml(body);
+    if (LOGIN_MARKERS.some((marker) => visible.includes(marker))) {
       return formFail('auth', '学习通返回登录页，登录状态已失效');
     }
-    if (VERIFICATION_MARKERS.some((marker) => body.includes(marker))) {
+    if (VERIFICATION_MARKERS.some((marker) => visible.includes(marker))) {
       return formFail(
         'verification',
         '学习通触发访问验证（验证码）；本程序不会绕过验证码，请稍后再试',
@@ -313,11 +314,13 @@ async function performRequest(
       }
 
       // 先判登录页：登录页本身也可能带验证码，误判成「访问验证」会让用户
-      // 去处理一个不存在的验证码流程。
-      if (LOGIN_MARKERS.some((marker) => html.includes(marker))) {
+      // 去处理一个不存在的验证码流程。只在可见文本里找标记：正常答题页的
+      // 脚本里也可能出现 login URL / 登录超时提示。
+      const visible = visibleHtml(html);
+      if (LOGIN_MARKERS.some((marker) => visible.includes(marker))) {
         return fail('auth', '学习通返回登录页，登录状态已失效');
       }
-      if (VERIFICATION_MARKERS.some((marker) => html.includes(marker))) {
+      if (VERIFICATION_MARKERS.some((marker) => visible.includes(marker))) {
         return fail(
           'verification',
           '学习通触发访问验证（验证码）；本程序不会绕过验证码，请稍后再试或检查账号/IP 是否被风控',
@@ -348,6 +351,13 @@ async function performRequest(
     return loginFail(error);
   }
   return request(refreshed);
+}
+
+/** 去掉脚本/样式后再找登录/验证标记，避免正常页面的 JS 误报。 */
+function visibleHtml(html: string): string {
+  return html
+    .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[\s\S]*?<\/style>/gi, ' ');
 }
 
 function fail(kind: ChaoxingError['kind'], message: string): ChaoxingFetchResult {

@@ -32,6 +32,7 @@ const STEM_CLASSES = [
   'q_content',
   'stem_wrap',
   'mark_question',
+  'mark_name',
   'question-title',
   'question-stem',
 ] as const;
@@ -142,14 +143,23 @@ function firstNonEmptyBlocks(html: string): Block[] {
   const collected: Block[] = [];
   for (const className of QUESTION_CLASSES) {
     for (const block of extractBlocksByClass(html, className)) {
-      // 容器和子块可能同时命中不同 class：保留细粒度块，跳过包住它的容器；
-      // 同一位置的重复命中直接忽略。混合结构的页面也能拿到全部题目。
-      if (collected.some((existing) => contains(existing, block))) continue;
-      if (collected.some((existing) => contains(block, existing))) continue;
+      // 同一位置的重复命中直接忽略（不同 class 可能落在同一个标签上）。
+      if (
+        collected.some(
+          (existing) => existing.start === block.start && existing.end === block.end,
+        )
+      ) {
+        continue;
+      }
       collected.push(block);
     }
   }
-  return collected.sort((a, b) => a.start - b.start);
+
+  // 容器和子块可能同时命中不同 class：保留最细粒度的块，跳过包住它的容器。
+  // 电脑端 dowork 页就是这种情况：外层 TiMu 包住 30 个 questionLi。
+  return collected
+    .filter((block) => !collected.some((other) => other !== block && contains(block, other)))
+    .sort((a, b) => a.start - b.start);
 }
 
 function contains(outer: Block, inner: Block): boolean {
@@ -241,6 +251,12 @@ function detectTypeLabel(opening: string, fullText: string): string | null {
     if (TYPE_LABELS.some((entry) => entry.pattern.test(label))) return label;
   }
 
+  // 电脑端 dowork 页把题型写在题目块的 typeName 属性上。
+  const typeName = readAttribute(opening, 'typeName');
+  if (typeName !== null && TYPE_LABELS.some((entry) => entry.pattern.test(typeName))) {
+    return typeName;
+  }
+
   const classes = (readAttribute(opening, 'class') ?? '').toLowerCase();
   if (classes.includes('singlechoice')) return '单选题';
   if (classes.includes('multiplechoice')) return '多选题';
@@ -293,6 +309,14 @@ function extractStem(
     }
   }
 
+  // 去掉题号和「(单选题, 2分)」这类排版信息，别让它们干扰 AI。
+  stem = stem
+    .replace(/^\s*\d+\s*[.、．]\s*/, '')
+    .replace(
+      /^\(\s*(?:单选题|多选题|判断题|填空题|简答题|计算题|论述题|分析题)[^)]*\)\s*/,
+      '',
+    );
+
   if (typeLabel !== null) {
     stem = stem.replace(`【${typeLabel}】`, ' ').replace(/\s+/g, ' ').trim();
   }
@@ -300,6 +324,9 @@ function extractStem(
 }
 
 function extractOptions(inner: string): QuestionOption[] {
+  const desktop = extractDesktopOptions(inner);
+  if (desktop.length >= 2) return desktop;
+
   for (const className of OPTION_CLASSES) {
     const html = innerHtmlOfFirstElementByClass(inner, className);
     if (html === null) continue;
@@ -315,6 +342,33 @@ function extractOptions(inner: string): QuestionOption[] {
     if (options.length >= 2) return options;
   }
   return [];
+}
+
+/**
+ * 电脑端 dowork 页的选项：
+ * <div class="answerBg" aria-label="A 作业调度与控制选择">
+ *   <span data="A">A</span>
+ *   <div class="answer_p">作业调度与控制</div>
+ * </div>
+ */
+function extractDesktopOptions(inner: string): QuestionOption[] {
+  const blocks = extractBlocksByClass(inner, 'answerBg');
+  if (blocks.length < 2) return [];
+  return blocks.map((block, index) => {
+    const label = desktopOptionLabel(block.opening, block.inner, index);
+    const textHtml = innerHtmlOfFirstElementByClass(block.inner, 'answer_p');
+    const text = cleanHtmlText(textHtml ?? block.inner);
+    return { label, text: text === '' ? '[图片]' : text };
+  });
+}
+
+function desktopOptionLabel(opening: string, inner: string, index: number): string {
+  const aria = readAttribute(opening, 'aria-label') ?? '';
+  const ariaMatch = /^\s*([A-Z])\b/i.exec(aria);
+  if (ariaMatch?.[1] !== undefined) return ariaMatch[1].toUpperCase();
+  const span = /<span\b[^>]*\bdata=["']([A-Z])["'][^>]*>/i.exec(inner);
+  if (span?.[1] !== undefined) return span[1].toUpperCase();
+  return String.fromCharCode(65 + index);
 }
 
 function parseListItems(html: string): QuestionOption[] {
