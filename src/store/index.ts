@@ -98,7 +98,11 @@ const CREATE_LEGACY_TODOS_SQL = `
     priority      TEXT,
     needs_review  INTEGER NOT NULL DEFAULT 0,
     source_kind   TEXT,
+    external_id   TEXT,
+    course_id     TEXT,
+    course_name   TEXT,
     summary       TEXT,
+    url           TEXT,
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
   )
@@ -239,7 +243,7 @@ export function openStore(options: OpenStoreOptions): Store {
    * - 其余行（旧 QQ 群待办、手工待办、缺少作业 ID 的脏数据）归档到 legacy_todos，
    *   不删除数据，但不再出现在作业列表里。
    */
-  function migrateTodosTable(columns: Set<string>): void {
+  function migrateTodosTable(columns: Set<string>, importAssignments: boolean): void {
     db.exec('BEGIN IMMEDIATE');
     try {
       const rows = db
@@ -247,13 +251,14 @@ export function openStore(options: OpenStoreOptions): Store {
         .all() as unknown as Array<Record<string, unknown>>;
 
       db.exec(CREATE_LEGACY_TODOS_SQL);
-      db.exec(CREATE_ASSIGNMENTS_SQL);
+      if (importAssignments) db.exec(CREATE_ASSIGNMENTS_SQL);
 
       const archive = db.prepare(`
         INSERT OR IGNORE INTO legacy_todos (
           id, title, detail, due_at, status, priority, needs_review,
-          source_kind, summary, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          source_kind, external_id, course_id, course_name, summary, url,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const insert = db.prepare(`
         INSERT INTO assignments (
@@ -267,11 +272,9 @@ export function openStore(options: OpenStoreOptions): Store {
       const archived: Array<Record<string, unknown>> = [];
 
       for (const row of rows) {
-        const externalId =
-          columns.has('source_kind') && row.source_kind === 'chaoxing'
-            ? textOrNull(row.source_message_id)
-            : null;
-        if (externalId === null || externalId === '') {
+        const externalId = legacyText(columns, row, 'source_external_id', 'source_message_id');
+        const isChaoxing = columns.has('source_kind') && row.source_kind === 'chaoxing';
+        if (!importAssignments || !isChaoxing || externalId === null || externalId === '') {
           archived.push(row);
           continue;
         }
@@ -291,7 +294,11 @@ export function openStore(options: OpenStoreOptions): Store {
           textOrNull(row.priority),
           numberValue(row.needs_review),
           columns.has('source_kind') ? textOrNull(row.source_kind) : null,
+          legacyText(columns, row, 'source_external_id', 'source_message_id'),
+          legacyText(columns, row, 'source_course_id', 'source_group_id'),
+          legacyText(columns, row, 'source_course_name', 'source_sender_name'),
           textOrNull(row.source_snippet),
+          columns.has('source_url') ? textOrNull(row.source_url) : null,
           textValue(row.created_at),
           textValue(row.updated_at),
         );
@@ -309,8 +316,8 @@ export function openStore(options: OpenStoreOptions): Store {
           textOrNull(row.priority),
           numberValue(row.needs_review),
           externalId,
-          textOrNull(row.source_group_id),
-          textOrNull(row.source_sender_name),
+          legacyText(columns, row, 'source_course_id', 'source_group_id'),
+          legacyText(columns, row, 'source_course_name', 'source_sender_name'),
           textOrNull(row.source_snippet),
           columns.has('source_url') ? textOrNull(row.source_url) : null,
           textValue(row.created_at),
@@ -372,9 +379,12 @@ export function openStore(options: OpenStoreOptions): Store {
 
   const store: Store = {
     migrate(): void {
-      if (!tableExists('assignments') && tableExists('todos')) {
-        migrateTodosTable(tableColumns('todos'));
-      } else if (!tableExists('assignments')) {
+      const hasAssignments = tableExists('assignments');
+      if (tableExists('todos')) {
+        // 正常升级时导入学习通作业；若 v5 表已存在（例如回滚后又升级），
+        // 只归档旧表，避免主键/外部 ID 冲突。
+        migrateTodosTable(tableColumns('todos'), !hasAssignments);
+      } else if (!hasAssignments) {
         db.exec(
           CREATE_ASSIGNMENTS_SQL.replace(
             'CREATE TABLE assignments',
@@ -547,6 +557,21 @@ export function openStore(options: OpenStoreOptions): Store {
 
 function textValue(value: unknown): string {
   return typeof value === 'string' ? value : String(value ?? '');
+}
+
+/** v4 使用 source_external_id 等列名，v3 及更早使用 source_message_id 等。 */
+function legacyText(
+  columns: Set<string>,
+  row: Record<string, unknown>,
+  currentName: string,
+  legacyName: string,
+): string | null {
+  const name = columns.has(currentName)
+    ? currentName
+    : columns.has(legacyName)
+      ? legacyName
+      : null;
+  return name === null ? null : textOrNull(row[name]);
 }
 
 function textOrNull(value: unknown): string | null {

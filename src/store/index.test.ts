@@ -216,6 +216,50 @@ test('从旧版 todos 迁移：只导入学习通作业，其他待办归档不�
   }
 });
 
+test('从 schema v4 迁移：source_external_id 等新列名也能正确导入', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qtaskdo-migrate-v4-'));
+  try {
+    const db = new DatabaseSync(join(dir, 'qtaskdo.db'));
+    db.exec(`
+      CREATE TABLE todos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL, detail TEXT, due_at TEXT, due_at_ms INTEGER,
+        status TEXT NOT NULL, priority TEXT,
+        needs_review INTEGER NOT NULL DEFAULT 0,
+        source_kind TEXT NOT NULL DEFAULT 'manual',
+        source_external_id TEXT, source_course_id TEXT, source_course_name TEXT,
+        source_snippet TEXT, source_url TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      INSERT INTO todos (
+        title, status, source_kind, source_external_id, source_course_id,
+        source_course_name, source_snippet, source_url, created_at, updated_at
+      ) VALUES
+        ('v4 作业', 'pending', 'chaoxing', 'work-v4', 'course-v4', '操作系统',
+         '未交', 'https://mooc1.chaoxing.com/work?workId=v4',
+         '2026-11-09T00:00:00.000Z', '2026-11-09T00:00:00.000Z');
+    `);
+    db.close();
+
+    const store = openStore({ dataDir: dir });
+    store.migrate();
+
+    const assignments = store.listAssignments();
+    assert.equal(assignments.length, 1);
+    assert.equal(assignments[0]?.externalId, 'work-v4');
+    assert.equal(assignments[0]?.courseId, 'course-v4');
+    assert.equal(assignments[0]?.courseName, '操作系统');
+    assert.equal(assignments[0]?.url, 'https://mooc1.chaoxing.com/work?workId=v4');
+    store.close();
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // 临时目录留给系统清理。
+    }
+  }
+});
+
 test('旧库里重复的学习通作业只保留最新一条', () => {
   const dir = mkdtempSync(join(tmpdir(), 'qtaskdo-migrate-dup-'));
   try {

@@ -190,7 +190,7 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
     errors.push(`AI 配置不完整，缺少 ${missing.join(', ')}（三项都填才启用 AI，否则请全部留空）`);
   }
 
-  // 学习通是可选来源：账号密码是产品默认，Cookie 保留为兼容/调试模式。
+  // 学习通是唯一来源：账号密码是产品默认，Cookie 保留为兼容/调试模式。
   // 两者互斥，避免「Cookie 已过期但账号密码可用」时行为取决于实现细节。
   const chaoxingUsername = optional('CHAOXING_USERNAME');
   const chaoxingPassword = optionalRaw('CHAOXING_PASSWORD');
@@ -261,8 +261,15 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
     };
   }
 
-  if (chaoxing === null) {
-    errors.push('必须配置学习通账号密码（CHAOXING_USERNAME / CHAOXING_PASSWORD）或 CHAOXING_COOKIE');
+  // 已经有具体的 Chaoxing 配置错误时，不再补一条「必须配置」，否则会给用户
+  // 一个与真实修复动作相矛盾的提示（例如「账号密码与 Cookie 只能留一种」）。
+  if (
+    chaoxing === null &&
+    !errors.some((error) => error.includes('学习通') || error.includes('CHAOXING_'))
+  ) {
+    errors.push(
+      '必须配置学习通账号密码（CHAOXING_USERNAME / CHAOXING_PASSWORD）或 CHAOXING_COOKIE',
+    );
   }
 
   if (errors.length > 0 || chaoxing === null) return { config: null, errors };

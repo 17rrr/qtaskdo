@@ -304,19 +304,6 @@ button:hover { border-color: var(--accent); background: var(--accent-glow); }
 button:active { transform: translateY(1px); }
 button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
 
-/* 主按钮：强调色底 + 深色字，对比度足够 */
-button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #08120f;
-  font-weight: 650;
-}
-
-button.primary:hover {
-  background: var(--accent);
-  filter: brightness(1.12);
-}
-
 /* ── 筛选行 ─────────────────────────────────────────── */
 
 .filters {

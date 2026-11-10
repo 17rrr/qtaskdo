@@ -216,4 +216,5 @@ test('学习通账号与 Cookie 冲突优先于缺密码提示', () => {
   assert.equal(config, null);
   assert.ok(errors.some((e) => e.includes('只能配置一种')));
   assert.ok(!errors.some((e) => e.includes('不完整')));
+  assert.ok(!errors.some((e) => e.includes('必须配置学习通')), '不应再补一条矛盾提示');
 });
