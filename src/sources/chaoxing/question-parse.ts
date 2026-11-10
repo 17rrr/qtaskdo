@@ -3,7 +3,14 @@ import type {
   QuestionOption,
   QuestionType,
 } from '../../assignments/types.ts';
+import { extractDesktopOptions } from './desktop-options.ts';
 import { cleanHtmlText, readAttribute } from './html.ts';
+import {
+  extractBlocksByClass,
+  findClosingTag,
+  innermostBlocks,
+  type HtmlBlock,
+} from './html-blocks.ts';
 import type { ChaoxingError } from './types.ts';
 
 /**
@@ -131,16 +138,8 @@ export function parseQuestionPage(
   return { ok: true, questions, warnings };
 }
 
-interface Block {
-  tag: string;
-  opening: string;
-  inner: string;
-  start: number;
-  end: number;
-}
-
-function firstNonEmptyBlocks(html: string): Block[] {
-  const collected: Block[] = [];
+function firstNonEmptyBlocks(html: string): HtmlBlock[] {
+  const collected: HtmlBlock[] = [];
   for (const className of QUESTION_CLASSES) {
     for (const block of extractBlocksByClass(html, className)) {
       // 同一位置的重复命中直接忽略（不同 class 可能落在同一个标签上）。
@@ -157,66 +156,11 @@ function firstNonEmptyBlocks(html: string): Block[] {
 
   // 容器和子块可能同时命中不同 class：保留最细粒度的块，跳过包住它的容器。
   // 电脑端 dowork 页就是这种情况：外层 TiMu 包住 30 个 questionLi。
-  return collected
-    .filter((block) => !collected.some((other) => other !== block && contains(block, other)))
-    .sort((a, b) => a.start - b.start);
-}
-
-function contains(outer: Block, inner: Block): boolean {
-  return outer.start <= inner.start && inner.end <= outer.end;
-}
-
-function extractBlocksByClass(html: string, className: string): Block[] {
-  const blocks: Block[] = [];
-  const openingRe = /<([a-z][a-z0-9]*)\b[^>]*>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = openingRe.exec(html)) !== null) {
-    const opening = match[0];
-    const classes = (readAttribute(opening, 'class') ?? '').split(/\s+/);
-    if (!classes.includes(className)) continue;
-
-    const tag = (match[1] ?? '').toLowerCase();
-    if (tag === '') continue;
-    const contentStart = match.index + opening.length;
-    const closing = findClosingTag(html, tag, contentStart);
-    if (closing === null) continue;
-
-    blocks.push({
-      tag,
-      opening,
-      inner: html.slice(contentStart, closing.start),
-      start: match.index,
-      end: closing.end,
-    });
-    // 跳过整个块，避免嵌套的同 class 元素被重复计入。
-    openingRe.lastIndex = closing.end;
-  }
-  return blocks;
-}
-
-function findClosingTag(
-  html: string,
-  tag: string,
-  from: number,
-): { start: number; end: number } | null {
-  const tagRe = new RegExp(`<(/?)${tag}\\b[^>]*>`, 'gi');
-  tagRe.lastIndex = from;
-  let depth = 1;
-  let match: RegExpExecArray | null;
-  while ((match = tagRe.exec(html)) !== null) {
-    if (match[0].endsWith('/>')) continue;
-    if (match[1] === '/') {
-      depth -= 1;
-      if (depth === 0) return { start: match.index, end: tagRe.lastIndex };
-    } else {
-      depth += 1;
-    }
-  }
-  return null;
+  return innermostBlocks(collected);
 }
 
 function parseQuestionBlock(
-  block: Block,
+  block: HtmlBlock,
   index: number,
   baseUrl: string,
 ): AssignmentQuestion | null {
@@ -325,7 +269,9 @@ function extractStem(
 
 function extractOptions(inner: string): QuestionOption[] {
   const desktop = extractDesktopOptions(inner);
-  if (desktop.length >= 2) return desktop;
+  if (desktop.length >= 2) {
+    return desktop.map((option) => ({ label: option.label, text: option.text }));
+  }
 
   for (const className of OPTION_CLASSES) {
     const html = innerHtmlOfFirstElementByClass(inner, className);
@@ -342,33 +288,6 @@ function extractOptions(inner: string): QuestionOption[] {
     if (options.length >= 2) return options;
   }
   return [];
-}
-
-/**
- * 电脑端 dowork 页的选项：
- * <div class="answerBg" aria-label="A 作业调度与控制选择">
- *   <span data="A">A</span>
- *   <div class="answer_p">作业调度与控制</div>
- * </div>
- */
-function extractDesktopOptions(inner: string): QuestionOption[] {
-  const blocks = extractBlocksByClass(inner, 'answerBg');
-  if (blocks.length < 2) return [];
-  return blocks.map((block, index) => {
-    const label = desktopOptionLabel(block.opening, block.inner, index);
-    const textHtml = innerHtmlOfFirstElementByClass(block.inner, 'answer_p');
-    const text = cleanHtmlText(textHtml ?? block.inner);
-    return { label, text: text === '' ? '[图片]' : text };
-  });
-}
-
-function desktopOptionLabel(opening: string, inner: string, index: number): string {
-  const aria = readAttribute(opening, 'aria-label') ?? '';
-  const ariaMatch = /^\s*([A-Z])\b/i.exec(aria);
-  if (ariaMatch?.[1] !== undefined) return ariaMatch[1].toUpperCase();
-  const span = /<span\b[^>]*\bdata=["']([A-Z])["'][^>]*>/i.exec(inner);
-  if (span?.[1] !== undefined) return span[1].toUpperCase();
-  return String.fromCharCode(65 + index);
 }
 
 function parseListItems(html: string): QuestionOption[] {
