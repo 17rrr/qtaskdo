@@ -67,11 +67,13 @@ export function createSubmitSubmissionService(
       if (todo.sourceKind !== 'chaoxing') {
         return { ok: false, code: 'not_chaoxing', message: '只有学习通作业支持正式提交' };
       }
-      if (todo.status !== 'pending') {
+      // 学习通允许多次提交；done 只代表上一次提交成功，不能因此禁止再次提交。
+      // dismissed 是用户明确忽略，才拒绝。
+      if (todo.status === 'dismissed') {
         return {
           ok: false,
           code: 'not_submittable',
-          message: '只有待办状态的作业可以正式提交；已完成/已忽略的作业请到学习通网页处理',
+          message: '已忽略的作业不能正式提交；如需提交请先把待办恢复为待办状态',
         };
       }
 

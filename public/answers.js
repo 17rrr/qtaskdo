@@ -67,7 +67,8 @@ export function createAnswerPanel({ list, api, setStatus }) {
       saving: saving.has(todoId),
       submitting: submitting.has(todoId),
       submitted: submitted.has(todoId),
-      submittable: (statusById.get(todoId) ?? 'pending') === 'pending',
+      // 学习通允许多次提交；只有用户明确忽略的作业才禁止。
+      submittable: (statusById.get(todoId) ?? 'pending') !== 'dismissed',
       unknown: unknown.has(todoId),
       onSaveDraft: () => void saveDraft(todoId),
       onSubmit: () => void submitAll(todoId),
@@ -81,12 +82,14 @@ export function createAnswerPanel({ list, api, setStatus }) {
     const busy = saving.has(todoId) || submitting.has(todoId);
     const isSubmitted = submitted.has(todoId);
     const isUnknown = unknown.has(todoId);
-    const notSubmittable = (statusById.get(todoId) ?? 'pending') !== 'pending';
-    const blocked = busy || isSubmitted || isUnknown || notSubmittable;
+    const notSubmittable = (statusById.get(todoId) ?? 'pending') === 'dismissed';
+    // 正式提交成功后仍可再次提交；草稿保存则会覆盖已提交的答案，继续禁用。
+    const saveBlocked = busy || isSubmitted || isUnknown || notSubmittable;
+    const submitBlocked = busy || isUnknown || notSubmittable;
 
     const saveButton = container.querySelector('.answer-save');
     if (saveButton !== null) {
-      saveButton.disabled = blocked;
+      saveButton.disabled = saveBlocked;
       saveButton.textContent = saving.has(todoId)
         ? '保存中…'
         : isSubmitted
@@ -98,15 +101,15 @@ export function createAnswerPanel({ list, api, setStatus }) {
 
     const submitButton = container.querySelector('.answer-submit');
     if (submitButton !== null) {
-      submitButton.disabled = blocked;
+      submitButton.disabled = submitBlocked;
       submitButton.textContent = submitting.has(todoId)
         ? '提交中…'
         : isUnknown
           ? '结果未知'
-          : isSubmitted
-            ? '已提交'
-            : notSubmittable
-              ? '不可提交'
+          : notSubmittable
+            ? '不可提交'
+            : isSubmitted
+              ? '再次提交'
               : '正式提交到学习通';
     }
 
@@ -114,10 +117,10 @@ export function createAnswerPanel({ list, api, setStatus }) {
     if (submitNote !== null) {
       submitNote.textContent = isUnknown
         ? '请先到学习通网页确认'
-        : isSubmitted
-          ? '如需重交，请先重新生成答案'
-          : notSubmittable
-            ? '待办已完成或已忽略'
+        : notSubmittable
+          ? '待办已忽略'
+          : isSubmitted
+            ? '已提交过，可再次提交（会覆盖上一次）'
             : '正式提交不可撤回';
     }
   }
@@ -238,12 +241,8 @@ export function createAnswerPanel({ list, api, setStatus }) {
       setStatus('上次提交结果未知，请先到学习通网页确认，不能直接重试', true);
       return;
     }
-    if (submitted.has(todoId)) {
-      setStatus('这条作业已提交，不能重复提交；如需重交请先重新生成答案', true);
-      return;
-    }
-    if ((statusById.get(todoId) ?? 'pending') !== 'pending') {
-      setStatus('待办已完成或已忽略，不能正式提交', true);
+    if ((statusById.get(todoId) ?? 'pending') === 'dismissed') {
+      setStatus('待办已忽略，不能正式提交；如需提交请先恢复为待办状态', true);
       return;
     }
     const data = cache.get(todoId);
@@ -261,7 +260,9 @@ export function createAnswerPanel({ list, api, setStatus }) {
     }
 
     const confirmed = window.confirm(
-      `将把 ${String(answers.length)} 道题的答案正式提交到学习通。\n\n` +
+      (submitted.has(todoId)
+        ? '将再次正式提交到学习通，覆盖上一次提交。\n\n'
+        : `将把 ${String(answers.length)} 道题的答案正式提交到学习通。\n\n`) +
         '正式提交后不能撤回，本程序也不能撤销。\n' +
         '请确认已经人工核对每一题。\n\n继续？',
     );
@@ -459,7 +460,7 @@ function buildSaveBar(options) {
   const submitGroup = document.createElement('span');
   submitGroup.className = 'answer-action-group';
 
-  const submitBlocked = busy || isSubmitted || isUnknown || notSubmittable;
+  const submitBlocked = busy || isUnknown || notSubmittable;
 
   const submitButton = document.createElement('button');
   submitButton.type = 'button';
@@ -470,10 +471,10 @@ function buildSaveBar(options) {
       ? '提交中…'
       : isUnknown
         ? '结果未知'
-        : isSubmitted
-          ? '已提交'
-          : notSubmittable
-            ? '不可提交'
+        : notSubmittable
+          ? '不可提交'
+          : isSubmitted
+            ? '再次提交'
             : '正式提交到学习通';
   submitButton.addEventListener('click', () => options.onSubmit());
 
@@ -481,10 +482,10 @@ function buildSaveBar(options) {
   submitNote.className = 'answer-save-note answer-submit-note';
   submitNote.textContent = isUnknown
     ? '请先到学习通网页确认'
-    : isSubmitted
-      ? '如需重交，请先重新生成答案'
-      : notSubmittable
-        ? '待办已完成或已忽略'
+    : notSubmittable
+      ? '待办已忽略'
+      : isSubmitted
+        ? '已提交过，可再次提交（会覆盖上一次）'
         : '正式提交不可撤回';
   submitGroup.append(submitButton, submitNote);
 

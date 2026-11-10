@@ -81,11 +81,11 @@ test('正式提交服务拒绝非学习通、缺目标和空答案', async () =>
   assert.equal(missing.ok, false);
   if (!missing.ok) assert.equal(missing.code, 'missing_target');
 
-  const done = await service.submit(todo({ status: 'done' }), [
+  const dismissed = await service.submit(todo({ status: 'dismissed' }), [
     { questionId: 'q1', index: 1, answer: 'B' },
   ]);
-  assert.equal(done.ok, false);
-  if (!done.ok) assert.equal(done.code, 'not_submittable');
+  assert.equal(dismissed.ok, false);
+  if (!dismissed.ok) assert.equal(dismissed.code, 'not_submittable');
 
   const empty = await service.submit(todo(), []);
   assert.equal(empty.ok, false);
@@ -98,6 +98,17 @@ test('正式提交服务拒绝非学习通、缺目标和空答案', async () =>
   if (!invalid.ok) assert.equal(invalid.code, 'invalid_answers');
 
   assert.deepEqual(fake.calls, []);
+});
+
+test('已提交成功（done）的作业仍允许再次提交，学习通允许多次提交', async () => {
+  const fake = client({ ok: true, submitted: 1, warnings: [] });
+  const service = createSubmitSubmissionService({ submitClient: fake.client });
+
+  const result = await service.submit(todo({ status: 'done' }), [
+    { questionId: 'questionq1', index: 1, answer: 'B' },
+  ]);
+  assert.equal(result.ok, true);
+  assert.deepEqual(fake.calls, [{ workId: '42', courseId: '7' }]);
 });
 
 test('题目没答完时返回 incomplete，不当作上游故障', async () => {
