@@ -182,6 +182,25 @@ export function buildQuestionTarget(
   };
 }
 
+export interface ChaoxingSubmissionTarget {
+  /** 收件箱里的作业入口 ID（taskrefId 或 workId） */
+  workId: string;
+  courseId: string;
+}
+
+/**
+ * 正式提交需要的是「收件箱入口 ID」，不是 selectWorkQuestion 的 workId。
+ * taskrefId 作业的 sourceMessageId 就是 taskrefId，普通作业优先用链接里的 workId。
+ */
+export function buildSubmissionTarget(
+  todo: Pick<Todo, 'sourceGroupId' | 'sourceMessageId' | 'sourceUrl'>,
+): ChaoxingSubmissionTarget | null {
+  const workId = desktopWorkIdOf(todo);
+  const courseId = digitsOf(todo.sourceGroupId);
+  if (workId === null || courseId === null) return null;
+  return { workId, courseId };
+}
+
 /** 电脑端收件箱用 taskrefId 找入口；普通作业退回 workId。 */
 function desktopWorkIdOf(
   todo: Pick<Todo, 'sourceMessageId' | 'sourceUrl'>,

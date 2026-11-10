@@ -1,4 +1,13 @@
+import {
+  FALSE_OPTION_VALUES,
+  multipleChoiceLetters,
+  singleChoiceLetter,
+  splitBlankAnswer,
+  TRUE_OPTION_VALUES,
+  trueFalsePolarity,
+} from '../../assignments/answer-format.ts';
 import type { ChaoxingSession } from './auth.ts';
+import { parseFormStatus } from './form-response.ts';
 import {
   buildDraftSaveForm,
   DEFAULT_ORIGIN,
@@ -453,19 +462,6 @@ function mapAnswer(
   return { blanks: [answer] };
 }
 
-function singleChoiceLetter(answer: string): string | null {
-  const explicit = /选\s*([A-Z])/i.exec(answer);
-  if (explicit?.[1] !== undefined) return explicit[1].toUpperCase();
-  const match = /^\s*([A-Z])(?:\b|[.、．:：\s])/i.exec(answer);
-  return match?.[1] === undefined ? null : match[1].toUpperCase();
-}
-
-function multipleChoiceLetters(answer: string): string[] {
-  const match = /([A-Z](?:\s*[,，、;；/]?\s*[A-Z])*)/i.exec(answer.toUpperCase());
-  if (match?.[1] === undefined) return [];
-  return [...new Set(match[1].match(/[A-Z]/g) ?? [])].sort();
-}
-
 function valueOfChoice(question: PhoneHomeworkQuestion, letter: string): string | null {
   const index = letter.charCodeAt(0) - 'A'.charCodeAt(0);
   const option = question.choiceOptions[index];
@@ -473,71 +469,29 @@ function valueOfChoice(question: PhoneHomeworkQuestion, letter: string): string 
 }
 
 function trueFalseValue(question: PhoneHomeworkQuestion, answer: string): string | null {
-  const positive = /^(对|正确|是|true|t|√)$/i.test(answer);
-  const negative = /^(错|错误|否|false|f|×|x)$/i.test(answer);
-  if (!positive && !negative) return null;
+  const polarity = trueFalsePolarity(answer);
+  if (polarity === null) return null;
 
   // 先按选项值本身匹配，避免页面把「错」渲染在「对」前面时写反。
-  const wanted = positive ? TRUE_OPTION_VALUES : FALSE_OPTION_VALUES;
+  const wanted = polarity === 'positive' ? TRUE_OPTION_VALUES : FALSE_OPTION_VALUES;
   const matched = question.choiceOptions.find((option) =>
     wanted.has(option.value.trim().toLowerCase()),
   );
   if (matched !== undefined && matched.value !== '') return matched.value;
 
-  const index = positive ? 0 : 1;
+  const index = polarity === 'positive' ? 0 : 1;
   const option = question.choiceOptions[index];
-  return option === undefined || option.value === '' ? (positive ? 'true' : 'false') : option.value;
+  return option === undefined || option.value === ''
+    ? polarity === 'positive'
+      ? 'true'
+      : 'false'
+    : option.value;
 }
 
-const TRUE_OPTION_VALUES = new Set(['true', '1', '对', '正确', '是', '√']);
-const FALSE_OPTION_VALUES = new Set(['false', '0', '错', '错误', '否', '×', 'x']);
-
-function splitBlankAnswer(answer: string): string[] {
-  return answer
-    .split(/\n|；|;/)
-    .map((part) => part.trim())
-    .filter((part) => part !== '');
-}
-
-/**
- * 只有明确的成功应答才算保存成功。
- *
- * 学习通同一族接口出现过 `status: true | 'true' | 1` 等多种写法，因此正反两面
- * 都做兼容；空响应、HTML 错误页、无法识别的 JSON 一律按失败处理。写操作不能
- * 因为「没看到 false」就告诉用户已保存。
- */
+/** 只有明确的成功应答才算保存成功；判定规则在 form-response.ts 里共用。 */
 function responseError(body: string): string | null {
-  const text = body.trim();
-  if (text === '') return '学习通未返回保存结果，请到网页确认草稿是否已保存';
-  if (!text.startsWith('{')) {
-    return '学习通未返回可识别的保存结果，请到网页确认草稿是否已保存';
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return '学习通返回了无法解析的保存结果，请到网页确认草稿是否已保存';
-  }
-  if (typeof parsed !== 'object' || parsed === null || !('status' in parsed)) {
-    return '学习通未返回保存状态，请到网页确认草稿是否已保存';
-  }
-
-  const status = parsed.status;
-  if (status === true || status === 'true' || status === 1 || status === '1') return null;
-  if (
-    status === false ||
-    status === 'false' ||
-    status === 0 ||
-    status === '0'
-  ) {
-    const message =
-      'msg' in parsed && typeof parsed.msg === 'string' && parsed.msg.trim() !== ''
-        ? parsed.msg.trim()
-        : '学习通拒绝了草稿保存';
-    return message;
-  }
-  return '学习通返回了无法识别的保存状态，请到网页确认草稿是否已保存';
+  const result = parseFormStatus(body, '草稿保存');
+  return result.ok ? null : result.message;
 }
 
 function workIdOf(raw: string): string | null {

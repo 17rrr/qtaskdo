@@ -1,7 +1,6 @@
-import type {
-  DraftSubmissionAnswer,
-  DraftSubmissionService,
-} from '../assignments/draft-service.ts';
+import type { DraftSubmissionService } from '../assignments/draft-service.ts';
+import type { SubmissionAnswer } from '../assignments/submission-answers.ts';
+import type { SubmitSubmissionService } from '../assignments/submit-service.ts';
 import type { AssignmentAnswerService } from '../assignments/service.ts';
 import type { Store, TodoFilter } from '../store/index.ts';
 import { TODO_PRIORITIES, TODO_STATUSES, type TodoPriority, type TodoStatus } from '../domain.ts';
@@ -28,6 +27,7 @@ import type {
  *   DELETE /api/todos/:id        删除
  *   POST   /api/todos/:id/answers 学习通抓题 + AI 答案草稿（只读，不提交）
  *   POST   /api/todos/:id/draft   人工确认后保存学习通草稿（tempSave=true，不正式提交）
+ *   POST   /api/todos/:id/submit  人工确认后正式提交学习通作业（pyFlag=3，不可撤回）
  *   GET    /api/groups           关注群列表
  *   GET    /api/status           运行状态
  *
@@ -96,6 +96,8 @@ export interface ApiDeps {
   assignments?: AssignmentAnswerService | null;
   /** 人工确认后保存到学习通草稿；null 表示未配置学习通账号 */
   assignmentsDraft?: DraftSubmissionService | null;
+  /** 人工确认后正式提交到学习通；null 表示未配置学习通账号 */
+  assignmentsSubmit?: SubmitSubmissionService | null;
 }
 
 const MAX_LIMIT = 500;
@@ -259,6 +261,19 @@ export function handleApiRequest(
       }
       return saveDraft(id, request, deps);
     }
+
+    // POST /api/todos/:id/submit：人工确认后正式提交（pyFlag=3，不可撤回）
+    if (segments[3] === 'submit') {
+      if (segments.length > 4) return json(404, { error: 'not_found' });
+      if (method !== 'POST') return json(405, { error: 'method_not_allowed' });
+      if (!(request.contentType ?? '').toLowerCase().startsWith('application/json')) {
+        return json(415, {
+          error: 'unsupported_media_type',
+          message: '该接口只接受 application/json 请求',
+        });
+      }
+      return submitTodo(id, request, deps);
+    }
     if (segments.length > 3) return json(404, { error: 'not_found' });
 
     if (method === 'GET') {
@@ -322,31 +337,10 @@ async function saveDraft(
     });
   }
 
-  const rawAnswers = request.body.answers;
-  if (!Array.isArray(rawAnswers) || rawAnswers.length === 0) {
-    return json(400, { error: 'answers_required', message: 'answers 不能为空' });
-  }
+  const parsed = parseAnswersBody(request);
+  if (!parsed.ok) return parsed.response;
 
-  const answers: DraftSubmissionAnswer[] = [];
-  for (const raw of rawAnswers) {
-    if (!isRecord(raw)) return json(400, { error: 'invalid_answer' });
-    const questionId = asString(raw.questionId)?.trim() ?? '';
-    const answer = asString(raw.answer);
-    if (questionId === '' || answer === null) {
-      return json(400, { error: 'invalid_answer', message: '每项需要 questionId 与 answer' });
-    }
-    const rawIndex = raw.index;
-    if (rawIndex !== undefined && rawIndex !== null && typeof rawIndex !== 'number') {
-      return json(400, { error: 'invalid_answer', message: 'index 必须是数字或 null' });
-    }
-    answers.push({
-      questionId,
-      index: typeof rawIndex === 'number' ? rawIndex : null,
-      answer,
-    });
-  }
-
-  const result = await deps.assignmentsDraft.save(todo, answers);
+  const result = await deps.assignmentsDraft.save(todo, parsed.answers);
   if (result.ok) return json(200, result);
 
   const status =
@@ -355,10 +349,111 @@ async function saveDraft(
       : result.code === 'not_chaoxing' ||
           result.code === 'missing_target' ||
           result.code === 'no_answers' ||
-          result.code === 'invalid_answers'
+          result.code === 'invalid_answers' ||
+          result.code === 'not_savable'
         ? 400
         : 502;
   return json(status, { error: result.code, message: result.message });
+}
+
+async function submitTodo(
+  id: number,
+  request: ApiRequest,
+  deps: ApiDeps,
+): Promise<ApiResponse> {
+  const todo = deps.store.getTodo(id);
+  if (todo === null) return json(404, { error: 'not_found' });
+
+  if (deps.assignmentsSubmit === undefined || deps.assignmentsSubmit === null) {
+    return json(503, {
+      error: 'chaoxing_not_configured',
+      message: '未配置学习通账号，无法正式提交。',
+    });
+  }
+
+  if (!isRecord(request.body)) return json(400, { error: 'invalid_body' });
+  if (request.body.confirm !== true) {
+    return json(400, {
+      error: 'confirmation_required',
+      message: '正式提交需要显式确认（confirm=true）',
+    });
+  }
+
+  const parsed = parseAnswersBody(request);
+  if (!parsed.ok) return parsed.response;
+
+  const result = await deps.assignmentsSubmit.submit(todo, parsed.answers);
+  if (result.ok) return json(200, result);
+
+  const status =
+    result.code === 'busy'
+      ? 409
+      : result.code === 'not_chaoxing' ||
+          result.code === 'missing_target' ||
+          result.code === 'no_answers' ||
+          result.code === 'invalid_answers' ||
+          result.code === 'incomplete' ||
+          result.code === 'not_submittable'
+        ? 400
+        : 502;
+  return json(status, {
+    error: result.code,
+    message: result.message,
+    ...(result.issues === undefined ? {} : { issues: result.issues }),
+  });
+}
+
+type ParsedAnswers =
+  | { ok: true; answers: SubmissionAnswer[] }
+  | { ok: false; response: ApiResponse };
+
+/** 草稿保存与正式提交共用同一套 answers 请求体校验。 */
+function parseAnswersBody(request: ApiRequest): ParsedAnswers {
+  if (!isRecord(request.body)) {
+    return { ok: false, response: json(400, { error: 'invalid_body' }) };
+  }
+
+  const rawAnswers = request.body.answers;
+  if (!Array.isArray(rawAnswers) || rawAnswers.length === 0) {
+    return {
+      ok: false,
+      response: json(400, { error: 'answers_required', message: 'answers 不能为空' }),
+    };
+  }
+
+  const answers: SubmissionAnswer[] = [];
+  for (const raw of rawAnswers) {
+    if (!isRecord(raw)) {
+      return { ok: false, response: json(400, { error: 'invalid_answer' }) };
+    }
+    const questionId = asString(raw.questionId)?.trim() ?? '';
+    const answer = asString(raw.answer);
+    if (questionId === '' || answer === null) {
+      return {
+        ok: false,
+        response: json(400, {
+          error: 'invalid_answer',
+          message: '每项需要 questionId 与 answer',
+        }),
+      };
+    }
+    const rawIndex = raw.index;
+    if (rawIndex !== undefined && rawIndex !== null && typeof rawIndex !== 'number') {
+      return {
+        ok: false,
+        response: json(400, {
+          error: 'invalid_answer',
+          message: 'index 必须是数字或 null',
+        }),
+      };
+    }
+    answers.push({
+      questionId,
+      index: typeof rawIndex === 'number' ? rawIndex : null,
+      answer,
+    });
+  }
+  return { ok: true, answers };
 }
 
 // ── 临时兼容层（Task 5 删除）────────────────────────────────

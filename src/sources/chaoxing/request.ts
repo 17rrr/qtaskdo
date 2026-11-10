@@ -37,6 +37,20 @@ export interface ChaoxingRequestOptions {
    * 只跟随同一主机或 *.chaoxing.com 的 http(s) 地址，登录页/外部域一律拒绝。
    */
   followRedirects?: boolean;
+  /**
+   * 表单 POST 遇到 302/401 时是否自动重登并重发；默认 true。
+   *
+   * 正式提交必须设为 false：提交请求可能已经被服务端接受后返回 302，
+   * 自动重发会变成重复提交，且正式提交不可撤回。
+   */
+  retryOnAuth?: boolean;
+  /**
+   * 表单 POST 收到 3xx 时按「提交结果未知」而不是「登录失效」处理。
+   * 正式提交使用：服务端可能已经接受提交后返回跳转，不能让用户直接重试。
+   */
+  postRedirectAsUnknown?: boolean;
+  /** 表单 POST 的网络超时/中断按「提交结果未知」处理；正式提交使用 */
+  networkAsUnknown?: boolean;
 }
 
 export function createChaoxingRequestGate(): ChaoxingRequestGate {
@@ -188,12 +202,24 @@ async function performForm(
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
+      if (options.networkAsUnknown === true) {
+        return formFail(
+          'unknown',
+          `提交学习通表单超时或中断，提交结果未知；请先到学习通网页确认，不要直接重试（${messageOf(error)}）`,
+        );
+      }
       return formFail('network', `提交学习通表单失败：${messageOf(error)}`);
     }
 
     options.session.update(response.headers);
 
     if (response.status >= 300 && response.status < 400) {
+      if (options.postRedirectAsUnknown === true) {
+        return formFail(
+          'unknown',
+          `学习通返回 ${String(response.status)} 重定向，提交结果未知；请先到学习通网页确认是否已提交，不要直接重试`,
+        );
+      }
       return formFail('auth', `学习通返回 ${String(response.status)} 重定向，登录状态可能已失效`);
     }
     if (response.status === 401) {
@@ -216,6 +242,12 @@ async function performForm(
     try {
       body = await response.text();
     } catch (error) {
+      if (options.networkAsUnknown === true) {
+        return formFail(
+          'unknown',
+          `读取学习通提交响应失败，提交结果未知；请先到学习通网页确认，不要直接重试（${messageOf(error)}）`,
+        );
+      }
       return formFail('network', `读取学习通表单响应失败：${messageOf(error)}`);
     }
     // 学习通有时用 200 返回登录页/验证页；不先判这两个，会把「没保存成功」
@@ -244,6 +276,7 @@ async function performForm(
 
   const first = await send(cookie);
   if (first.ok || first.error.kind !== 'auth') return first;
+  if (options.retryOnAuth === false) return first;
 
   let refreshed: string;
   try {

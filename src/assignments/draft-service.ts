@@ -1,10 +1,14 @@
 import type { Todo } from '../domain.ts';
 import type {
-  ChaoxingDraftAnswer,
   ChaoxingDraftClient,
   ChaoxingDraftResult,
   DraftSaveIssue,
 } from '../sources/chaoxing/homework-draft.ts';
+import {
+  normalizeSubmissionAnswers,
+  type SubmissionAnswer,
+} from './submission-answers.ts';
+import { createSubmissionLock, type SubmissionLock } from './submission-lock.ts';
 import { buildQuestionTarget } from './service.ts';
 
 /**
@@ -14,17 +18,14 @@ import { buildQuestionTarget } from './service.ts';
  * API 层还要求 confirm=true；服务层只负责校验答案形状与调用客户端。
  */
 
-export interface DraftSubmissionAnswer {
-  questionId: string;
-  index: number | null;
-  answer: string;
-}
+export type DraftSubmissionAnswer = SubmissionAnswer;
 
 export type DraftSubmissionErrorCode =
   | 'not_chaoxing'
   | 'missing_target'
   | 'no_answers'
   | 'invalid_answers'
+  | 'not_savable'
   | 'busy'
   | 'upstream';
 
@@ -45,22 +46,26 @@ export interface DraftSubmissionService {
 
 export interface DraftSubmissionServiceOptions {
   draftClient: ChaoxingDraftClient;
+  /** 与正式提交服务共用同一个锁；不传则本服务单独加锁 */
+  lock?: SubmissionLock;
 }
-
-const MAX_ANSWER_LENGTH = 2000;
-const MAX_QUESTION_ID_LENGTH = 200;
-const MAX_ANSWERS = 100;
-const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 
 export function createDraftSubmissionService(
   options: DraftSubmissionServiceOptions,
 ): DraftSubmissionService {
-  const inFlight = new Set<number>();
+  const lock = options.lock ?? createSubmissionLock();
 
   return {
     async save(todo, answers): Promise<DraftSubmissionResult> {
       if (todo.sourceKind !== 'chaoxing') {
         return { ok: false, code: 'not_chaoxing', message: '只有学习通作业支持保存草稿' };
+      }
+      if (todo.status !== 'pending') {
+        return {
+          ok: false,
+          code: 'not_savable',
+          message: '只有待办状态的作业可以保存草稿；已完成/已忽略的作业请到学习通网页处理',
+        };
       }
 
       const target = buildQuestionTarget(todo);
@@ -72,15 +77,14 @@ export function createDraftSubmissionService(
         };
       }
 
-      const cleaned = normalizeAnswers(answers);
+      const cleaned = normalizeSubmissionAnswers(answers, '保存');
       if (!cleaned.ok) {
         return { ok: false, code: cleaned.code, message: cleaned.message };
       }
 
-      if (inFlight.has(todo.id)) {
-        return { ok: false, code: 'busy', message: '正在保存草稿，请稍候再试' };
+      if (!lock.tryAcquire(todo.id)) {
+        return { ok: false, code: 'busy', message: '正在保存草稿或提交，请稍候再试' };
       }
-      inFlight.add(todo.id);
       try {
         const result = await options.draftClient.save(
           {
@@ -103,70 +107,10 @@ export function createDraftSubmissionService(
           message: draftMessage(result),
         };
       } finally {
-        inFlight.delete(todo.id);
+        lock.release(todo.id);
       }
     },
   };
-}
-
-type NormalizedAnswers =
-  | { ok: true; answers: ChaoxingDraftAnswer[] }
-  | { ok: false; code: 'no_answers' | 'invalid_answers'; message: string };
-
-function normalizeAnswers(answers: DraftSubmissionAnswer[]): NormalizedAnswers {
-  if (answers.length === 0) return { ok: false, code: 'no_answers', message: '没有可保存的答案' };
-  if (answers.length > MAX_ANSWERS) {
-    return {
-      ok: false,
-      code: 'invalid_answers',
-      message: `一次最多保存 ${String(MAX_ANSWERS)} 道题`,
-    };
-  }
-
-  const cleaned: ChaoxingDraftAnswer[] = [];
-  for (const answer of answers) {
-    const questionId = answer.questionId.trim();
-    const value = answer.answer.trim();
-    if (questionId === '') {
-      return { ok: false, code: 'invalid_answers', message: '题目 ID 不能为空' };
-    }
-    if (questionId.length > MAX_QUESTION_ID_LENGTH) {
-      return {
-        ok: false,
-        code: 'invalid_answers',
-        message: `题目 ID 超过 ${String(MAX_QUESTION_ID_LENGTH)} 字`,
-      };
-    }
-    if (CONTROL_CHARS.test(questionId)) {
-      return { ok: false, code: 'invalid_answers', message: '题目 ID 包含控制字符' };
-    }
-    if (value === '') {
-      return { ok: false, code: 'invalid_answers', message: `题目 ${questionId} 的答案为空` };
-    }
-    if (value.length > MAX_ANSWER_LENGTH) {
-      return {
-        ok: false,
-        code: 'invalid_answers',
-        message: `题目 ${questionId} 的答案超过 ${String(MAX_ANSWER_LENGTH)} 字`,
-      };
-    }
-    if (CONTROL_CHARS.test(value)) {
-      return {
-        ok: false,
-        code: 'invalid_answers',
-        message: `题目 ${questionId} 的答案包含控制字符`,
-      };
-    }
-    if (answer.index !== null && (!Number.isInteger(answer.index) || answer.index <= 0)) {
-      return {
-        ok: false,
-        code: 'invalid_answers',
-        message: `题目 ${questionId} 的题号非法`,
-      };
-    }
-    cleaned.push({ questionId, index: answer.index, answer: value });
-  }
-  return { ok: true, answers: cleaned };
 }
 
 function draftMessage(result: Extract<ChaoxingDraftResult, { ok: true }>): string {

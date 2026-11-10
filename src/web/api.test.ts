@@ -12,6 +12,7 @@ import type {
   DraftSubmissionAnswer,
   DraftSubmissionService,
 } from '../assignments/draft-service.ts';
+import type { SubmitSubmissionService } from '../assignments/submit-service.ts';
 import type { AssignmentAnswerService } from '../assignments/service.ts';
 import type { AnswerAssignmentResult } from '../assignments/types.ts';
 import type { NapCatApi } from '../onebot/api.ts';
@@ -1117,6 +1118,151 @@ test('POST /api/todos/:id/draft 需要显式确认，并调用草稿保存服务
     d,
   );
   assert.equal(wrongType.status, 415);
+
+  d.store.close();
+});
+
+test('POST /api/todos/:id/submit 需要显式确认，并调用正式提交服务', async () => {
+  const d = deps();
+  const todo = d.store.insertTodo({
+    title: '学习通实验',
+    detail: null,
+    dueAt: null,
+    priority: null,
+    needsReview: false,
+    sourceGroupId: '7',
+    sourceSenderId: null,
+    sourceSenderName: null,
+    sourceMessageId: '42',
+    sourceSnippet: null,
+    sourceKind: 'chaoxing',
+    sourceUrl:
+      'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=42&courseId=7',
+    aiConfidence: null,
+  });
+  const path = `/api/todos/${String(todo.id)}/submit`;
+
+  const withoutService = await handleApiRequest(
+    req('POST', path, { body: { confirm: true, answers: [] } }),
+    d,
+  );
+  assert.equal(withoutService.status, 503);
+
+  const calls: Array<{ id: number; answers: DraftSubmissionAnswer[] }> = [];
+  const service: SubmitSubmissionService = {
+    async submit(target, answers) {
+      calls.push({ id: target.id, answers });
+      return {
+        ok: true,
+        submitted: answers.length,
+        failed: [],
+        rejected: [],
+        warnings: [],
+        message: `已正式提交 ${String(answers.length)} 道题`,
+      };
+    },
+  };
+  d.assignmentsSubmit = service;
+
+  const noConfirm = await handleApiRequest(
+    req('POST', path, { body: { answers: [{ questionId: 'q1', answer: 'B' }] } }),
+    d,
+  );
+  assert.equal(noConfirm.status, 400);
+  if (typeof noConfirm.json === 'object' && noConfirm.json !== null) {
+    assert.equal((noConfirm.json as { error: string }).error, 'confirmation_required');
+  }
+
+  const wrongType = await handleApiRequest(
+    req('POST', path, {
+      contentType: 'application/x-www-form-urlencoded',
+      body: { confirm: true, answers: [] },
+    }),
+    d,
+  );
+  assert.equal(wrongType.status, 415);
+
+  const response = await handleApiRequest(
+    req('POST', path, {
+      body: {
+        confirm: true,
+        answers: [{ questionId: 'q1', index: 1, answer: '测试提交' }],
+      },
+    }),
+    d,
+  );
+  assert.equal(response.status, 200);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0]?.answers, [
+    { questionId: 'q1', index: 1, answer: '测试提交' },
+  ]);
+
+  d.store.close();
+});
+
+test('正式提交的 incomplete / busy / upstream 映射成 400 / 409 / 502', async () => {
+  const d = deps();
+  const todo = d.store.insertTodo({
+    title: '学习通实验',
+    detail: null,
+    dueAt: null,
+    priority: null,
+    needsReview: false,
+    sourceGroupId: '7',
+    sourceSenderId: null,
+    sourceSenderName: null,
+    sourceMessageId: '42',
+    sourceSnippet: null,
+    sourceKind: 'chaoxing',
+    sourceUrl:
+      'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=42&courseId=7',
+    aiConfidence: null,
+  });
+  const path = `/api/todos/${String(todo.id)}/submit`;
+  const body = { confirm: true, answers: [{ questionId: 'q1', answer: 'B' }] };
+
+  d.assignmentsSubmit = {
+    async submit() {
+      return {
+        ok: false,
+        code: 'incomplete',
+        message: '有 1 道题没有可提交的答案',
+        issues: [{ questionId: 'q2', index: 2, message: '未作答' }],
+      };
+    },
+  };
+  const incomplete = await handleApiRequest(req('POST', path, { body }), d);
+  assert.equal(incomplete.status, 400);
+  if (typeof incomplete.json === 'object' && incomplete.json !== null) {
+    assert.deepEqual((incomplete.json as { issues: unknown }).issues, [
+      { questionId: 'q2', index: 2, message: '未作答' },
+    ]);
+  }
+
+  d.assignmentsSubmit = {
+    async submit() {
+      return { ok: false, code: 'busy', message: '正在提交' };
+    },
+  };
+  assert.equal((await handleApiRequest(req('POST', path, { body }), d)).status, 409);
+
+  d.assignmentsSubmit = {
+    async submit() {
+      return { ok: false, code: 'upstream', message: '登录失效' };
+    },
+  };
+  assert.equal((await handleApiRequest(req('POST', path, { body }), d)).status, 502);
+
+  d.assignmentsSubmit = {
+    async submit() {
+      return { ok: false, code: 'unknown', message: '提交结果未知' };
+    },
+  };
+  const ambiguous = await handleApiRequest(req('POST', path, { body }), d);
+  assert.equal(ambiguous.status, 502);
+  if (typeof ambiguous.json === 'object' && ambiguous.json !== null) {
+    assert.equal((ambiguous.json as { error: string }).error, 'unknown');
+  }
 
   d.store.close();
 });

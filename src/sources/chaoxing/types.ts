@@ -27,7 +27,14 @@ export interface ChaoxingAssignment {
   unread: boolean;
 }
 
-export type ChaoxingErrorKind = 'auth' | 'verification' | 'http' | 'network' | 'parse';
+export type ChaoxingErrorKind =
+  | 'auth'
+  | 'verification'
+  | 'http'
+  | 'network'
+  | 'parse'
+  /** 写操作已发出但没拿到明确结果（超时/中断/302）；必须让用户先去网页确认 */
+  | 'unknown';
 
 export interface ChaoxingError {
   kind: ChaoxingErrorKind;

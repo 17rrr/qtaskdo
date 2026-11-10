@@ -11,6 +11,11 @@ import {
   createDraftSubmissionService,
   type DraftSubmissionService,
 } from './assignments/draft-service.ts';
+import {
+  createSubmitSubmissionService,
+  type SubmitSubmissionService,
+} from './assignments/submit-service.ts';
+import { createSubmissionLock } from './assignments/submission-lock.ts';
 import { createAssignmentAnswerService, type AssignmentAnswerService } from './assignments/service.ts';
 import { createAiAnswerSolver } from './assignments/solver.ts';
 import { createQqBotClient } from './notify/qqbot.ts';
@@ -27,6 +32,7 @@ import {
 import { createChaoxingClient } from './sources/chaoxing/client.ts';
 import { createChaoxingDesktopQuestionClient } from './sources/chaoxing/desktop-question-client.ts';
 import { createChaoxingDraftClient } from './sources/chaoxing/homework-draft.ts';
+import { createChaoxingSubmitClient } from './sources/chaoxing/homework-submit.ts';
 import { createChaoxingInboxClient } from './sources/chaoxing/inbox.ts';
 import { createChaoxingPoller, type ChaoxingPoller } from './sources/chaoxing/poller.ts';
 import { createChaoxingQuestionClient } from './sources/chaoxing/question-client.ts';
@@ -129,11 +135,16 @@ async function main(): Promise<void> {
   let chaoxingPoller: ChaoxingPoller | null = null;
   let assignmentAnswerer: AssignmentAnswerService | null = null;
   let draftSubmitter: DraftSubmissionService | null = null;
+  let assignmentSubmitter: SubmitSubmissionService | null = null;
   if (config.chaoxing !== null) {
     const session = buildChaoxingSession(config.chaoxing);
     // 作业轮询和面板 AI 抓题共用一把门闩：同一时刻只发一个学习通请求，
     // 避免并发请求/会话刷新互相踩 Cookie。
     const gate = createChaoxingRequestGate();
+    // 收件箱入口同时用于电脑端抓题与正式提交，复用同一个客户端。
+    const inbox = createChaoxingInboxClient({ session, gate });
+    // 草稿保存与正式提交互斥：同一道作业不能一边走多页草稿、一边正式提交。
+    const submissionLock = createSubmissionLock();
     chaoxingPoller = createChaoxingPoller({
       client: createChaoxingClient({
         baseUrl: config.chaoxing.baseUrl,
@@ -167,7 +178,7 @@ async function main(): Promise<void> {
       desktopQuestionClient: createChaoxingDesktopQuestionClient({
         session,
         gate,
-        inbox: createChaoxingInboxClient({ session, gate }),
+        inbox,
       }),
       solver:
         config.ai === null
@@ -194,6 +205,22 @@ async function main(): Promise<void> {
         session,
         gate,
       }),
+      lock: submissionLock,
+    });
+
+    assignmentSubmitter = createSubmitSubmissionService({
+      submitClient: createChaoxingSubmitClient({
+        baseUrl: config.chaoxing.baseUrl,
+        session,
+        gate,
+        inbox,
+      }),
+      lock: submissionLock,
+      // 学习通明确返回成功后立即标完成：既让面板状态跟上，也阻止同一次运行
+      // 内刷新页面/换标签页后重复提交。平台后续状态仍由同步核对。
+      onSubmitted: (todoId) => {
+        store.updateTodo(todoId, { status: 'done' });
+      },
     });
   }
 
@@ -305,6 +332,7 @@ async function main(): Promise<void> {
         }),
       assignments: assignmentAnswerer,
       assignmentsDraft: draftSubmitter,
+      assignmentsSubmit: assignmentSubmitter,
       // NapCat 引导：只探测 + 写配置文件，不下载不打包。
       napcatSetup: createNapCatSetup({
         targetUrl: onebotUrl,
