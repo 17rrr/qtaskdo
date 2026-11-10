@@ -1,7 +1,7 @@
 # ADR 0005：学习通只保存草稿，不正式提交
 
 - 日期：2026-11-09
-- 状态：已接受（题目获取见 [ADR 0006](0006-chaoxing-inbox-desktop-questions.md)）
+- 状态：部分被 [ADR 0007](0007-chaoxing-formal-submit.md) 取代（草稿保存保留；正式提交另走人工确认路径）
 
 ## 背景
 
