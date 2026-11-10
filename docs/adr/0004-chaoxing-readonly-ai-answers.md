@@ -1,7 +1,7 @@
 # ADR 0004：学习通只读抓题与 AI 答案草稿
 
 - 日期：2026-11-09
-- 状态：已接受（后续草稿保存见 [ADR 0005](0005-chaoxing-draft-save-only.md)）
+- 状态：已接受（后续草稿保存见 [ADR 0005](0005-chaoxing-draft-save-only.md)，taskrefId 题目源见 [ADR 0006](0006-chaoxing-inbox-desktop-questions.md)）
 
 ## 背景
 

@@ -204,7 +204,8 @@ NapCat（你的 QQ 大号）
 
 在面板的学习通待办上点「AI 答题」：
 
-- 只请求 `GET /api/selectWorkQuestion` 的明文题目接口，不打开答题页、不提交作业。
+- 普通 `workId` 作业请求 `GET /api/selectWorkQuestion` 的明文题目接口，不打开答题页、不提交作业。
+- `taskrefId` 作业（`/mtaskmsgspecial?taskrefId=...`）会走收件箱里的电脑端入口：个人空间 → 收件箱 → `getNoticeList` → `intoexamorwork` → `/mooc-ans/mooc2/work/dowork`，**一次请求返回整份作业的题目**。这一步只发 GET，不提交。
 - 复用现有 `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL`；未配置 AI 时仍会显示题目，方便人工作答。
 - 单选/多选/判断/填空/简答分别生成选项字母、判断或文字答案，并给出置信度和解析。
 - 题目含图片时 AI 只能依据文字作答，面板会明确警告；加密字体页面当前不支持，会直接报错而不是猜。
@@ -233,8 +234,9 @@ AI 草稿生成后，待办下方会出现「保存到学习通草稿」：
 - 账号密码登录只实现 `passport2.chaoxing.com/fanyalogin`（个人手机号登录）。机构账号的 `/unitlogin`、短信验证码、二维码登录尚未实现。
 - 如果学习通返回验证码/访问验证页面，登录会明确报错并停止本轮同步；本程序不尝试绕过验证码。
 - 解析的是网页 HTML，学习通改版后可能需要更新 `src/sources/chaoxing/parse.ts`、`question-parse.ts` 与其 fixture。程序在「一个条目都认不出、页面也不像暂无作业」时会报错，不会静默当成「今天没作业」。
-- 作业同步只读作业列表；AI 答题只读题目接口；草稿保存会打开手机端答题页，但只写 `tempSave=true` 草稿，不正式提交。详情页里的绝对截止时间不会额外抓取。
-- `taskrefId` 形式的作业（入口为 `/mooc-ans/android/mtaskmsgspecial`）目前无法通过 `selectWorkQuestion` 取题，该接口会返回「此作业已被老师删除」；草稿保存不受影响。要让这类作业也支持 AI 答题，需要改为解析手机答题页。
+- 作业同步只读作业列表；AI 答题只读题目接口/电脑端作答页；草稿保存会打开手机端答题页，但只写 `tempSave=true` 草稿，不正式提交。详情页里的绝对截止时间不会额外抓取。
+- `taskrefId` 形式的作业依赖官方 `i.chaoxing.com` 收件箱与电脑端 `dowork` 页面；如果收件箱入口或通知列表结构变化，这类作业的 AI 答题会返回明确错误。打开电脑端作答页可能被学习通记为「开始作答」，但不会提交。
+- `selectWorkQuestion` 对 `taskrefId` 作业会返回「此作业已被老师删除」，这是走电脑端入口的原因，不是登录失效。
 
 ## 推送
 
