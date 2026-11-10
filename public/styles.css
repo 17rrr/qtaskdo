@@ -494,6 +494,26 @@ button.primary:hover {
   color: var(--text-faint);
 }
 
+.answer-action-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.answer-submit {
+  font-size: 12px;
+  padding: 6px 11px;
+  color: var(--danger);
+  border-color: var(--danger);
+  background: transparent;
+}
+
+.answer-submit:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: var(--danger);
+  background: rgb(255 122 122 / 0.10);
+}
+
 .answer-save-result {
   padding: 9px 11px;
   border-left: 2px solid var(--accent);

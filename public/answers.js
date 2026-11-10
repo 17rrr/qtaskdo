@@ -10,6 +10,14 @@ export function createAnswerPanel({ list, api, setStatus }) {
   const cache = new Map();
   const answering = new Set();
   const saving = new Set();
+  const submitting = new Set();
+  // 本次会话已成功正式提交的待办；列表 15 秒刷新后不能把提交按钮重新启用。
+  const submitted = new Set();
+  // 提交请求超时/302，结果未知；必须先到学习通网页确认，不能直接重试。
+  const unknown = new Set();
+  const statusById = new Map();
+  // 最近一次草稿/提交结果；列表 15 秒重绘后仍要能看到成功或逐题失败原因。
+  const outcomes = new Map();
 
   function containerFor(todoId) {
     const article = list.querySelector(`.todo[data-id="${String(todoId)}"]`);
@@ -20,13 +28,17 @@ export function createAnswerPanel({ list, api, setStatus }) {
     const article = list.querySelector(`.todo[data-id="${String(todoId)}"]`);
     const button = article === null ? null : article.querySelector('.act-answer');
     if (button === null) return;
-    const busy = answering.has(todoId);
+    const busy = answering.has(todoId) || saving.has(todoId) || submitting.has(todoId);
     button.disabled = busy;
-    button.textContent = busy
+    button.textContent = answering.has(todoId)
       ? '抓题中…'
-      : cache.has(todoId)
-        ? '重新生成'
-        : 'AI 答题';
+      : submitting.has(todoId)
+        ? '提交中…'
+        : saving.has(todoId)
+          ? '保存中…'
+          : cache.has(todoId)
+            ? '重新生成'
+            : 'AI 答题';
   }
 
   function renderForTodo(todoId, data) {
@@ -34,23 +46,80 @@ export function createAnswerPanel({ list, api, setStatus }) {
     if (container === null) return;
     container.hidden = false;
     renderAnswers(container, data, saveOptions(todoId));
+    applyOutcome(container, todoId);
+  }
+
+  function applyOutcome(container, todoId) {
+    const outcome = outcomes.get(todoId);
+    if (outcome === undefined) return;
+    if (outcome.kind === 'result') {
+      showSaveResult(container, outcome.result, outcome.mode);
+      return;
+    }
+    const error = document.createElement('p');
+    error.className = 'answer-warning answer-outcome-error';
+    error.textContent = outcome.message;
+    container.prepend(error);
   }
 
   function saveOptions(todoId) {
     return {
       saving: saving.has(todoId),
+      submitting: submitting.has(todoId),
+      submitted: submitted.has(todoId),
+      submittable: (statusById.get(todoId) ?? 'pending') === 'pending',
+      unknown: unknown.has(todoId),
       onSaveDraft: () => void saveDraft(todoId),
+      onSubmit: () => void submitAll(todoId),
     };
   }
 
   /** 列表重绘后原按钮可能已被替换，状态要按当前 DOM 重新设置。 */
   function setSaveButtonState(todoId) {
     const container = containerFor(todoId);
-    const button = container === null ? null : container.querySelector('.answer-save');
-    if (button === null) return;
-    const busy = saving.has(todoId);
-    button.disabled = busy;
-    button.textContent = busy ? '保存中…' : '保存到学习通草稿';
+    if (container === null) return;
+    const busy = saving.has(todoId) || submitting.has(todoId);
+    const isSubmitted = submitted.has(todoId);
+    const isUnknown = unknown.has(todoId);
+    const notSubmittable = (statusById.get(todoId) ?? 'pending') !== 'pending';
+    const blocked = busy || isSubmitted || isUnknown || notSubmittable;
+
+    const saveButton = container.querySelector('.answer-save');
+    if (saveButton !== null) {
+      saveButton.disabled = blocked;
+      saveButton.textContent = saving.has(todoId)
+        ? '保存中…'
+        : isSubmitted
+          ? '已提交'
+          : notSubmittable
+            ? '不可保存'
+            : '保存到学习通草稿';
+    }
+
+    const submitButton = container.querySelector('.answer-submit');
+    if (submitButton !== null) {
+      submitButton.disabled = blocked;
+      submitButton.textContent = submitting.has(todoId)
+        ? '提交中…'
+        : isUnknown
+          ? '结果未知'
+          : isSubmitted
+            ? '已提交'
+            : notSubmittable
+              ? '不可提交'
+              : '正式提交到学习通';
+    }
+
+    const submitNote = container.querySelector('.answer-submit-note');
+    if (submitNote !== null) {
+      submitNote.textContent = isUnknown
+        ? '请先到学习通网页确认'
+        : isSubmitted
+          ? '如需重交，请先重新生成答案'
+          : notSubmittable
+            ? '待办已完成或已忽略'
+            : '正式提交不可撤回';
+    }
   }
 
   function showError(todoId, message) {
@@ -64,7 +133,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
   }
 
   async function answer(todo) {
-    if (answering.has(todo.id)) return;
+    if (answering.has(todo.id) || saving.has(todo.id) || submitting.has(todo.id)) return;
     answering.add(todo.id);
     setButtonState(todo.id);
 
@@ -85,6 +154,10 @@ export function createAnswerPanel({ list, api, setStatus }) {
         body: JSON.stringify({}),
       });
       cache.set(todo.id, data);
+      // 重新生成后答案集变了，允许再次正式提交。
+      submitted.delete(todo.id);
+      unknown.delete(todo.id);
+      outcomes.delete(todo.id);
       renderForTodo(todo.id, data);
       setStatus('AI 草稿已生成，请人工核对');
     } catch (error) {
@@ -96,6 +169,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
         if (current !== null) current.textContent = '';
       }
       showError(todo.id, error.message);
+      outcomes.set(todo.id, { kind: 'error', message: error.message });
       setStatus(error.message, true);
     } finally {
       answering.delete(todo.id);
@@ -108,7 +182,15 @@ export function createAnswerPanel({ list, api, setStatus }) {
    * 服务端还要求 confirm=true，并且只构造 tempSave=true 的请求。
    */
   async function saveDraft(todoId) {
-    if (saving.has(todoId)) return;
+    if (saving.has(todoId) || submitting.has(todoId) || answering.has(todoId)) return;
+    if (submitted.has(todoId) || unknown.has(todoId)) {
+      setStatus('这条作业已正式提交或提交结果未知，不能再写草稿', true);
+      return;
+    }
+    if ((statusById.get(todoId) ?? 'pending') !== 'pending') {
+      setStatus('待办已完成或已忽略，不能保存草稿', true);
+      return;
+    }
     const data = cache.get(todoId);
     if (data === undefined) return;
 
@@ -131,11 +213,13 @@ export function createAnswerPanel({ list, api, setStatus }) {
         method: 'POST',
         body: JSON.stringify({ confirm: true, answers }),
       });
+      outcomes.set(todoId, { kind: 'result', result, mode: 'draft' });
       const container = containerFor(todoId);
       if (container !== null) showSaveResult(container, result);
       setStatus(result.message ?? '已保存到学习通草稿');
     } catch (error) {
       // 保存失败时保留已有 AI 草稿，只在容器顶部补一条错误说明。
+      outcomes.set(todoId, { kind: 'error', message: error.message });
       showError(todoId, error.message);
       setStatus(error.message, true);
     } finally {
@@ -144,9 +228,87 @@ export function createAnswerPanel({ list, api, setStatus }) {
     }
   }
 
+  /**
+   * 正式提交：不可撤回。要求每一题都有非空 AI 草稿，并由用户二次确认。
+   * 服务端还会再次要求 confirm=true，且只构造 pyFlag=3 的表单。
+   */
+  async function submitAll(todoId) {
+    if (submitting.has(todoId) || saving.has(todoId) || answering.has(todoId)) return;
+    if (unknown.has(todoId)) {
+      setStatus('上次提交结果未知，请先到学习通网页确认，不能直接重试', true);
+      return;
+    }
+    if (submitted.has(todoId)) {
+      setStatus('这条作业已提交，不能重复提交；如需重交请先重新生成答案', true);
+      return;
+    }
+    if ((statusById.get(todoId) ?? 'pending') !== 'pending') {
+      setStatus('待办已完成或已忽略，不能正式提交', true);
+      return;
+    }
+    const data = cache.get(todoId);
+    if (data === undefined) return;
+
+    const answers = draftAnswers(data);
+    if (answers.length === 0) {
+      setStatus('没有可提交的 AI 答案', true);
+      return;
+    }
+    const missing = data.questions.length - answers.length;
+    if (missing > 0) {
+      setStatus(`还有 ${String(missing)} 道题没有答案，不能正式提交`, true);
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `将把 ${String(answers.length)} 道题的答案正式提交到学习通。\n\n` +
+        '正式提交后不能撤回，本程序也不能撤销。\n' +
+        '请确认已经人工核对每一题。\n\n继续？',
+    );
+    if (!confirmed) return;
+
+    submitting.add(todoId);
+    setButtonState(todoId);
+    setSaveButtonState(todoId);
+    try {
+      const result = await api(`/api/todos/${encodeURIComponent(String(todoId))}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({ confirm: true, answers }),
+      });
+      submitted.add(todoId);
+      unknown.delete(todoId);
+      // 服务端已把待办标完成；本地也同步，避免下一次刷新又把按钮恢复。
+      statusById.set(todoId, 'done');
+      outcomes.set(todoId, { kind: 'result', result, mode: 'submit' });
+      const container = containerFor(todoId);
+      if (container !== null) showSaveResult(container, result, 'submit');
+      setStatus(result.message ?? '已正式提交到学习通');
+    } catch (error) {
+      // 正式提交失败时保留 AI 草稿和页面状态，只补一条错误说明。
+      if (error.code === 'unknown') {
+        unknown.add(todoId);
+        submitted.delete(todoId);
+      }
+      const issues = Array.isArray(error.issues) ? error.issues : [];
+      const detail = issues
+        .slice(0, 3)
+        .map((issue) => `${issue.questionId ?? '题目'}：${issue.message}`)
+        .join('；');
+      const message = detail === '' ? error.message : `${error.message}（${detail}）`;
+      outcomes.set(todoId, { kind: 'error', message });
+      showError(todoId, message);
+      setStatus(error.message, true);
+    } finally {
+      submitting.delete(todoId);
+      setButtonState(todoId);
+      setSaveButtonState(todoId);
+    }
+  }
+
   return {
     /** 给学习通待办追加答案容器和按钮；缓存命中时直接恢复上次草稿。 */
     decorate(article, todo) {
+      statusById.set(todo.id, todo.status);
       const answers = document.createElement('div');
       answers.className = 'todo-answers';
       answers.hidden = true;
@@ -156,6 +318,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
       if (cached !== undefined) {
         answers.hidden = false;
         renderAnswers(answers, cached, saveOptions(todo.id));
+        applyOutcome(answers, todo.id);
       }
 
       const button = document.createElement('button');
@@ -183,7 +346,7 @@ function renderAnswers(container, data, options = {}) {
     ? `AI 草稿${data.model === null ? '' : ` · ${data.model}`}`
     : '未配置 AI，仅显示题目';
   const disclaimer = document.createElement('span');
-  disclaimer.textContent = '请人工核对 · 不会自动提交';
+  disclaimer.textContent = '请人工核对 · 提交需二次确认';
   header.append(title, disclaimer);
   container.append(header);
 
@@ -267,19 +430,65 @@ function renderAnswers(container, data, options = {}) {
 function buildSaveBar(options) {
   const bar = document.createElement('div');
   bar.className = 'answer-actions';
+  const busy = options.saving === true || options.submitting === true;
+  const isSubmitted = options.submitted === true;
+  const isUnknown = options.unknown === true;
+  const notSubmittable = options.submittable === false;
 
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'answer-save';
-  button.disabled = options.saving === true;
-  button.textContent = options.saving === true ? '保存中…' : '保存到学习通草稿';
-  button.addEventListener('click', () => options.onSaveDraft());
+  const draftGroup = document.createElement('span');
+  draftGroup.className = 'answer-action-group';
 
-  const note = document.createElement('span');
-  note.className = 'answer-save-note';
-  note.textContent = '只保存草稿，不会正式提交';
+  const draftButton = document.createElement('button');
+  draftButton.type = 'button';
+  draftButton.className = 'answer-save';
+  draftButton.disabled = busy || isSubmitted || isUnknown || notSubmittable;
+  draftButton.textContent = options.saving === true
+    ? '保存中…'
+    : isSubmitted
+      ? '已提交'
+      : notSubmittable
+        ? '不可保存'
+        : '保存到学习通草稿';
+  draftButton.addEventListener('click', () => options.onSaveDraft());
 
-  bar.append(button, note);
+  const draftNote = document.createElement('span');
+  draftNote.className = 'answer-save-note';
+  draftNote.textContent = '只保存草稿，不会正式提交';
+  draftGroup.append(draftButton, draftNote);
+
+  const submitGroup = document.createElement('span');
+  submitGroup.className = 'answer-action-group';
+
+  const submitBlocked = busy || isSubmitted || isUnknown || notSubmittable;
+
+  const submitButton = document.createElement('button');
+  submitButton.type = 'button';
+  submitButton.className = 'answer-submit';
+  submitButton.disabled = submitBlocked;
+  submitButton.textContent =
+    options.submitting === true
+      ? '提交中…'
+      : isUnknown
+        ? '结果未知'
+        : isSubmitted
+          ? '已提交'
+          : notSubmittable
+            ? '不可提交'
+            : '正式提交到学习通';
+  submitButton.addEventListener('click', () => options.onSubmit());
+
+  const submitNote = document.createElement('span');
+  submitNote.className = 'answer-save-note answer-submit-note';
+  submitNote.textContent = isUnknown
+    ? '请先到学习通网页确认'
+    : isSubmitted
+      ? '如需重交，请先重新生成答案'
+      : notSubmittable
+        ? '待办已完成或已忽略'
+        : '正式提交不可撤回';
+  submitGroup.append(submitButton, submitNote);
+
+  bar.append(draftGroup, submitGroup);
   return bar;
 }
 
@@ -303,21 +512,26 @@ function draftAnswers(data) {
   return answers;
 }
 
-function showSaveResult(container, result) {
-  // 多次保存只保留最新结果，避免结果块越堆越多。
+function showSaveResult(container, result, mode = 'draft') {
+  // 多次操作只保留最新结果，避免结果块越堆越多。
   const previous = container.querySelector('.answer-save-result');
   if (previous !== null) previous.remove();
 
-  const savedAny = typeof result.saved === 'number' && result.saved > 0;
+  const count = mode === 'submit' ? result.submitted : result.saved;
+  const savedAny = typeof count === 'number' && count > 0;
 
   const box = document.createElement('section');
   box.className = savedAny ? 'answer-save-result' : 'answer-save-result answer-save-result-empty';
 
   const title = document.createElement('p');
   title.className = 'answer-save-title';
-  title.textContent = savedAny
-    ? '已写入学习通草稿（未正式提交）'
-    : '没有写入学习通草稿';
+  if (mode === 'submit') {
+    title.textContent = savedAny ? '已正式提交到学习通' : '没有正式提交';
+  } else {
+    title.textContent = savedAny
+      ? '已写入学习通草稿（未正式提交）'
+      : '没有写入学习通草稿';
+  }
   box.append(title);
 
   const summary = document.createElement('p');

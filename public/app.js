@@ -123,7 +123,13 @@ async function api(path, options = {}, retried = false) {
     const obj = data !== null && typeof data === 'object' ? data : {};
     const code = typeof obj.error === 'string' ? obj.error : 'unknown';
     const message = typeof obj.message === 'string' && obj.message !== '' ? obj.message : null;
-    throw new Error(message === null ? `请求失败（${response.status}）：${code}` : message);
+    const error = new Error(
+      message === null ? `请求失败（${response.status}）：${code}` : message,
+    );
+    // 正式提交的 incomplete 响应会带逐题原因，保留给面板展示。
+    if (Array.isArray(obj.issues)) error.issues = obj.issues;
+    error.code = code;
+    throw error;
   }
   return data;
 }
