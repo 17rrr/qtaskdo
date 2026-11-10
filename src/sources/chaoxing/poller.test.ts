@@ -33,10 +33,9 @@ function okClient(html = HTML): ChaoxingClient {
   };
 }
 
-test('tick 拉取、解析、入库，并回调 onImported', async () => {
+test('tick 拉取、解析并入库', async () => {
   const store = freshStore();
   const info: string[] = [];
-  let imported = 0;
   const poller = createChaoxingPoller({
     client: okClient(),
     store,
@@ -45,21 +44,16 @@ test('tick 拉取、解析、入库，并回调 onImported', async () => {
     intervalMs: 60_000,
     now: () => NOW,
     onInfo: (message) => info.push(message),
-    onImported: () => {
-      imported += 1;
-    },
   });
 
   const result = await poller.tick();
   assert.equal(result.ok, true);
   assert.equal(result.inserted, 1);
-  assert.equal(imported, 1);
   assert.ok(info.some((line) => line.includes('新增 1')));
 
   const second = await poller.tick();
   assert.equal(second.inserted, 0);
   assert.equal(second.skipped, 1);
-  assert.equal(imported, 1, '没有新待办时不应再触发推送');
   store.close();
 });
 
@@ -127,29 +121,5 @@ test('并发 tick 复用同一个 promise，只发一次请求', async () => {
   resolveFetch({ ok: true, html: HTML, url: 'https://mooc1.chaoxing.com/work/stu-work?ut=s' });
   await first;
   assert.equal(calls, 1);
-  store.close();
-});
-
-test('推送回调抛错时同步仍算成功，只上报推送失败', async () => {
-  const store = freshStore();
-  const errors: string[] = [];
-  const poller = createChaoxingPoller({
-    client: okClient(),
-    store,
-    timeZone: 'Asia/Shanghai',
-    baseUrl: 'https://mooc1.chaoxing.com',
-    intervalMs: 60_000,
-    now: () => NOW,
-    onImported: () => {
-      throw new Error('bot offline');
-    },
-    onError: (message) => errors.push(message),
-  });
-
-  const result = await poller.tick();
-  assert.equal(result.ok, true);
-  assert.equal(result.inserted, 1);
-  assert.ok(errors.some((line) => line.includes('推送失败')));
-  assert.equal(store.listTodos().length, 1);
   store.close();
 });

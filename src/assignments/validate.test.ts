@@ -59,6 +59,22 @@ test('规整单选、多选、判断题答案', () => {
   assert.deepEqual(result.warnings, []);
 });
 
+test('多选答案支持中文连接词，且不把括号里的解释当成选项', () => {
+  const withConjunction = validateAnswerDrafts(
+    [{ question_id: 'q2', answer: 'A和C', confidence: 0.8 }],
+    [QUESTIONS[1]!],
+    'm',
+  );
+  assert.equal(withConjunction.drafts[0]?.answer, 'A,C');
+
+  const withExplanation = validateAnswerDrafts(
+    [{ question_id: 'q2', answer: 'A,C（B不对）', confidence: 0.8 }],
+    [QUESTIONS[1]!],
+    'm',
+  );
+  assert.equal(withExplanation.drafts[0]?.answer, 'A,C');
+});
+
 test('未知题目 id 被忽略并给出警告，不串题', () => {
   const result = validateAnswerDrafts(
     [

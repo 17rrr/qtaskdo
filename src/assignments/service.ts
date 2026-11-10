@@ -195,14 +195,14 @@ export function createAssignmentAnswerService(
 }
 
 export function buildQuestionTarget(
-  todo: Pick<Todo, 'sourceGroupId' | 'sourceMessageId' | 'sourceUrl'>,
+  todo: Pick<Todo, 'sourceCourseId' | 'sourceExternalId' | 'sourceUrl'>,
 ): ChaoxingQuestionTarget | null {
-  const courseId = digitsOf(todo.sourceGroupId);
+  const courseId = digitsOf(todo.sourceCourseId);
   const urlWorkId = queryValue(todo.sourceUrl, 'workId');
-  // 部分作业链接只有 taskrefId，没有 workId。sourceMessageId 此时存的是
+  // 部分作业链接只有 taskrefId，没有 workId。sourceExternalId 此时存的是
   // taskrefId，不能当作 workId 去查题目，否则会拿到别的作业/空页面。
   const taskrefId = queryValue(todo.sourceUrl, 'taskrefId');
-  const workId = urlWorkId ?? (taskrefId === null ? digitsOf(todo.sourceMessageId) : null);
+  const workId = urlWorkId ?? (taskrefId === null ? digitsOf(todo.sourceExternalId) : null);
   if (courseId === null || workId === null) return null;
 
   return {
@@ -225,13 +225,13 @@ export interface ChaoxingSubmissionTarget {
 
 /**
  * 正式提交需要的是「收件箱入口 ID」，不是 selectWorkQuestion 的 workId。
- * taskrefId 作业的 sourceMessageId 就是 taskrefId，普通作业优先用链接里的 workId。
+ * taskrefId 作业的 sourceExternalId 就是 taskrefId，普通作业优先用链接里的 workId。
  */
 export function buildSubmissionTarget(
-  todo: Pick<Todo, 'sourceGroupId' | 'sourceMessageId' | 'sourceUrl'>,
+  todo: Pick<Todo, 'sourceCourseId' | 'sourceExternalId' | 'sourceUrl'>,
 ): ChaoxingSubmissionTarget | null {
   const workId = desktopWorkIdOf(todo);
-  const courseId = digitsOf(todo.sourceGroupId);
+  const courseId = digitsOf(todo.sourceCourseId);
   if (workId === null || courseId === null) return null;
   return {
     workId,
@@ -245,12 +245,12 @@ export function buildSubmissionTarget(
 
 /** 电脑端收件箱用 taskrefId 找入口；普通作业退回 workId。 */
 function desktopWorkIdOf(
-  todo: Pick<Todo, 'sourceMessageId' | 'sourceUrl'>,
+  todo: Pick<Todo, 'sourceExternalId' | 'sourceUrl'>,
 ): string | null {
   return (
     queryValue(todo.sourceUrl, 'taskrefId') ??
     queryValue(todo.sourceUrl, 'workId') ??
-    digitsOf(todo.sourceMessageId)
+    digitsOf(todo.sourceExternalId)
   );
 }
 

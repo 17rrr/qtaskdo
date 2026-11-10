@@ -1,60 +1,33 @@
 // qtaskdo 面板交互逻辑。
 //
-// 刻意保持无构建、无框架：这个项目的约束是「零构建步骤 + 运行时依赖只有 ws」，
+// 刻意保持无构建、无框架：这个项目的约束是「零构建步骤 + 零运行时依赖」，
 // 一个本地单人面板不值得为此引入几百个依赖。用原生 ES 模块 + fetch 已经够。
 
 import { createAnswerPanel } from './answers.js';
-import { createNapCatPanel } from './napcat.js';
 
 const STATUS_LABELS = { pending: '待办', done: '已完成', dismissed: '已忽略' };
 const PRIORITY_LABELS = { low: '低', normal: '普通', high: '高' };
 
 const els = {
   status: document.getElementById('status'),
-  conn: document.getElementById('conn'),
-  lastMsg: document.getElementById('lastMsg'),
-  buffers: document.getElementById('buffers'),
   aiState: document.getElementById('aiState'),
   chaoxingState: document.getElementById('chaoxingState'),
-  pushState: document.getElementById('pushState'),
   serverTime: document.getElementById('serverTime'),
   errorsBox: document.getElementById('errorsBox'),
   errors: document.getElementById('errors'),
   createForm: document.getElementById('createForm'),
   filterStatus: document.getElementById('filterStatus'),
-  filterGroup: document.getElementById('filterGroup'),
   filterKeyword: document.getElementById('filterKeyword'),
   refresh: document.getElementById('refresh'),
   list: document.getElementById('list'),
   todoCount: document.getElementById('todoCount'),
   template: document.getElementById('todoTemplate'),
-  groupList: document.getElementById('groupList'),
-  groupForm: document.getElementById('groupForm'),
-  groupHint: document.getElementById('groupHint'),
-  loadAvailable: document.getElementById('loadAvailable'),
-  napcatStage: document.getElementById('napcatStage'),
-  napcatHint: document.getElementById('napcatHint'),
-  napcatConfigure: document.getElementById('napcatConfigure'),
-  napcatRefresh: document.getElementById('napcatRefresh'),
-  napcatWebui: document.getElementById('napcatWebuiLink'),
-  napcatDetail: document.getElementById('napcatDetail'),
-  napcatTarget: document.getElementById('napcatTarget'),
-  napcatStart: document.getElementById('napcatStart'),
-  napcatStop: document.getElementById('napcatStop'),
-  napcatQrcode: document.getElementById('napcatQrcode'),
-  napcatQrcodeImg: document.getElementById('napcatQrcodeImg'),
-  napcatQrcodeTip: document.getElementById('napcatQrcodeTip'),
-  napcatLogBox: document.getElementById('napcatLogBox'),
-  napcatLog: document.getElementById('napcatLog'),
 };
 
 const answerPanel = createAnswerPanel({ list: els.list, api, setStatus });
-const napcatPanel = createNapCatPanel({ els, api, setStatus });
-napcatPanel.mount();
 
 /** 内存里的上次数据，用于渲染与避免不必要的重绘 */
 let todos = [];
-let groups = [];
 
 function setStatus(text, isError) {
   els.status.textContent = text;
@@ -106,7 +79,6 @@ async function api(path, options = {}, retried = false) {
       throw new Error('口令错误，请刷新页面重新输入');
     }
     // 口令缺失或错误：提示输入并重试一次。
-    // 这条路径是「配置了 HTTP_PASSWORD 的部署」的唯一入口，不能只报错不给入口。
     const entered = window.prompt('请输入面板访问口令（HTTP_PASSWORD）');
     if (entered !== null && entered !== '') {
       setPassword(entered);
@@ -118,8 +90,7 @@ async function api(path, options = {}, retried = false) {
   const text = await response.text();
   const data = text === '' ? null : JSON.parse(text);
   if (!response.ok) {
-    // 后端会在 message 里写人话（例如「无法解析配置，为避免覆盖你已有的配置，本次未做任何修改」）。
-    // 只用 error 的话用户看到的是 configure_failed / EPERM 这种裸标识，等于没说。
+    // 后端会在 message 里写人话，避免用户只看到裸错误码。
     const obj = data !== null && typeof data === 'object' ? data : {};
     const code = typeof obj.error === 'string' ? obj.error : 'unknown';
     const message = typeof obj.message === 'string' && obj.message !== '' ? obj.message : null;
@@ -141,11 +112,7 @@ function formatTime(iso) {
   return date.toLocaleString('zh-CN', { hour12: false });
 }
 
-/**
- * 只要时分秒。
- * 状态网格里的单元格很窄，完整日期会被 ellipsis 截成 `2026/10/27 13:28:...`，
- * 反而看不出时刻。日期对「服务时间」这一格没有意义。
- */
+/** 只要时分秒。服务时间这一格很窄，完整日期会被省略号截断。 */
 function formatClock(iso) {
   if (iso === null || iso === undefined || iso === '') return '—';
   const date = new Date(iso);
@@ -231,7 +198,7 @@ function renderTodos() {
     const title = document.createElement('strong');
     title.textContent = '这里还没有待办';
     empty.append(title);
-    empty.append('群消息进来后会自动出现在这里，也可以在右侧手动添加一条。');
+    empty.append('学习通同步的作业会出现在这里，也可以在右侧手动添加一条。');
     els.list.append(empty);
     return;
   }
@@ -285,19 +252,14 @@ function renderTodos() {
 
     if (todo.needsReview) addMeta('待确认', 'badge review');
 
-    // 来源：群消息 / 学习通作业 / 手工录入。按 sourceKind 渲染，
-    // 避免把学习通的课程 ID 误显示成「群」。
+    // 来源：学习通作业带课程与状态摘要；手工待办不显示来源行。
     const source = node.querySelector('.todo-source');
-    const kind = todo.sourceKind ?? 'qq_group';
+    const kind = todo.sourceKind;
     const bits = [];
     if (kind === 'chaoxing') {
       bits.push('学习通');
-      if (todo.sourceSenderName !== null) bits.push(todo.sourceSenderName);
+      if (todo.sourceCourseName !== null) bits.push(todo.sourceCourseName);
       if (todo.sourceSnippet !== null) bits.push(todo.sourceSnippet);
-    } else if (kind === 'qq_group') {
-      if (todo.sourceGroupId !== null) bits.push(`群 ${todo.sourceGroupId}`);
-      if (todo.sourceSenderName !== null) bits.push(todo.sourceSenderName);
-      if (todo.sourceSnippet !== null) bits.push(`「${todo.sourceSnippet}」`);
     }
 
     const sourceUrl = kind === 'chaoxing' ? safeChaoxingUrl(todo.sourceUrl) : null;
@@ -321,7 +283,7 @@ function renderTodos() {
     node.querySelector('.act-edit').addEventListener('click', () => editTodo(todo));
     node.querySelector('.act-delete').addEventListener('click', () => deleteTodo(todo.id));
 
-    // 学习通作业多一个「AI 答题」入口。只生成草稿供人工核对，不提交作业。
+    // 学习通作业多一个「AI 答题」入口。生成草稿供人工核对，不自动提交。
     if (kind === 'chaoxing') {
       answerPanel.decorate(article, todo);
     }
@@ -335,8 +297,6 @@ function currentFilter() {
   const params = new URLSearchParams();
   const status = els.filterStatus.value;
   if (status !== 'all') params.set('status', status);
-  const group = els.filterGroup.value;
-  if (group !== '') params.set('groupId', group);
   const keyword = els.filterKeyword.value.trim();
   if (keyword !== '') params.set('keyword', keyword);
   return params;
@@ -349,123 +309,14 @@ async function loadTodos() {
   renderTodos();
 }
 
-async function loadGroups() {
-  const data = await api('/api/groups');
-  groups = data.groups;
-  const previous = els.filterGroup.value;
-  els.filterGroup.textContent = '';
-  const all = document.createElement('option');
-  all.value = '';
-  all.textContent = '全部群';
-  els.filterGroup.append(all);
-  for (const group of groups) {
-    const option = document.createElement('option');
-    option.value = group.groupId;
-    option.textContent = group.name === null ? `群 ${group.groupId}` : group.name;
-    els.filterGroup.append(option);
-  }
-  els.filterGroup.value = previous;
-  renderGroupList();
-}
-
-/** 关注群列表：每个群一个「取消关注」按钮（用户故事 10） */
-function renderGroupList() {
-  els.groupList.textContent = '';
-  if (groups.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'empty';
-    empty.textContent = '还没有关注任何群';
-    els.groupList.append(empty);
-    return;
-  }
-  for (const group of groups) {
-    const item = document.createElement('span');
-    item.className = 'chip';
-    const label = document.createElement('span');
-    label.textContent = group.name === null ? `群 ${group.groupId}` : `${group.name}（${group.groupId}）`;
-    const remove = document.createElement('button');
-    remove.type = 'button';
-    remove.textContent = '×';
-    remove.title = '取消关注';
-    remove.addEventListener('click', () => void unwatchGroup(group.groupId));
-    item.append(label, remove);
-    els.groupList.append(item);
-  }
-}
-
-async function watchGroup(groupId, name) {
-  try {
-    await api('/api/groups', {
-      method: 'POST',
-      body: JSON.stringify(name === undefined ? { groupId } : { groupId, name }),
-    });
-    await loadGroups();
-    setStatus('已关注');
-  } catch (error) {
-    setStatus(error.message, true);
-  }
-}
-
-async function unwatchGroup(groupId) {
-  try {
-    await api(`/api/groups/${encodeURIComponent(groupId)}`, { method: 'DELETE' });
-    await loadGroups();
-    setStatus('已取消关注');
-  } catch (error) {
-    setStatus(error.message, true);
-  }
-}
-
-/** 从 NapCat 拉取群列表供勾选（用户故事 9） */
-async function loadAvailableGroups() {
-  els.groupHint.hidden = false;
-  els.groupHint.textContent = '正在从 NapCat 拉取群列表…';
-  try {
-    const data = await api('/api/groups/available');
-    els.groupList.textContent = '';
-
-    // 把可勾选的群列出来，已关注的不重复显示
-    const unwatched = data.groups.filter((g) => !g.watched);
-    if (unwatched.length === 0) {
-      els.groupHint.textContent = 'NapCat 返回的群都已关注。';
-      return;
-    }
-    els.groupHint.textContent = '点击群名即可关注：';
-    for (const group of unwatched) {
-      const item = document.createElement('span');
-      item.className = 'chip clickable';
-      item.textContent = group.groupName;
-      item.addEventListener('click', () => void watchGroup(group.groupId, group.groupName));
-      els.groupList.append(item);
-    }
-  } catch (error) {
-    // 未配置 NapCat 时后端返回 503，这里给出可执行提示而不是空白
-    els.groupHint.textContent = `${error.message}。可以手工输入群号。`;
-  }
-}
-
 async function loadStatus() {
   const status = await api('/api/status');
 
-  const connLabels = { connected: '已连接', connecting: '连接中', disconnected: '未连接' };
-  els.conn.textContent = connLabels[status.connection] ?? status.connection;
-  els.conn.className = `value ${status.connection === 'connected' ? 'ok' : 'off'}`;
-
-  els.lastMsg.textContent = status.lastMessageAt === null ? '无' : formatClock(status.lastMessageAt);
-
-  const buffers = Object.entries(status.bufferCounts);
-  els.buffers.textContent =
-    buffers.length === 0 ? '空闲' : buffers.map(([group, count]) => `群${group}:${count}`).join(' ');
-  els.buffers.className = `value ${buffers.length === 0 ? 'off' : 'ok'}`;
-
-  els.aiState.textContent = status.aiEnabled ? '已启用' : '规则抽取';
+  els.aiState.textContent = status.aiEnabled ? '已启用' : '未配置';
   els.aiState.className = `value ${status.aiEnabled ? 'ok' : 'off'}`;
 
   els.chaoxingState.textContent = status.chaoxingEnabled ? '已启用' : '未配置';
   els.chaoxingState.className = `value ${status.chaoxingEnabled ? 'ok' : 'off'}`;
-
-  els.pushState.textContent = status.pushEnabled ? '已启用' : '未配置';
-  els.pushState.className = `value ${status.pushEnabled ? 'ok' : 'off'}`;
 
   els.serverTime.textContent = formatClock(status.now);
 
@@ -490,7 +341,7 @@ async function patchTodo(id, patch) {
 }
 
 /**
- * 编辑待办（用户故事 58：标题、详情、截止时间、优先级四项都要能改）。
+ * 编辑待办：标题、详情、截止时间、优先级四项都要能改。
  *
  * 用 prompt 串联四次输入而不是做一个编辑弹窗：这一版优先保证「四项都能改」，
  * 交互形态后续可以换成表单。取消任意一步即放弃本次编辑，不做部分保存。
@@ -582,15 +433,6 @@ async function refreshAll() {
 els.createForm.addEventListener('submit', createTodo);
 els.refresh.addEventListener('click', refreshAll);
 els.filterStatus.addEventListener('change', () => void loadTodos());
-els.filterGroup.addEventListener('change', () => void loadTodos());
-els.loadAvailable.addEventListener('click', () => void loadAvailableGroups());
-els.groupForm.addEventListener('submit', (event) => {
-  event.preventDefault();
-  const form = new FormData(els.groupForm);
-  const groupId = String(form.get('groupId') ?? '').trim();
-  if (groupId === '') return;
-  void watchGroup(groupId).then(() => els.groupForm.reset());
-});
 
 // 搜索做防抖，避免每敲一个字都打一次请求
 let keywordTimer = null;
@@ -599,23 +441,17 @@ els.filterKeyword.addEventListener('input', () => {
   keywordTimer = setTimeout(() => void loadTodos(), 250);
 });
 
-// 初始加载 + 状态轮询（用户故事 63：发现管道静默）
+// 初始加载 + 状态轮询：发现同步/AI/HTTP 错误。
 void (async () => {
   renderSkeleton();
   try {
-    await loadGroups();
     await refreshAll();
-    await napcatPanel.load();
-    await napcatPanel.loadProcess();
   } catch (error) {
     els.list.setAttribute('aria-busy', 'false');
     setStatus(error.message, true);
   }
-  // 每 15 秒刷新状态与列表，随时看到新进来的待办。
-  // NapCat 状态也一起刷新：用户可能在 NapCat 那边登录/改配置，这里要跟着变。
+  // 每 15 秒刷新状态与列表，随时看到新同步进来的作业。
   setInterval(() => {
     void refreshAll();
-    void napcatPanel.load();
-    void napcatPanel.loadProcess();
   }, 15_000);
 })();

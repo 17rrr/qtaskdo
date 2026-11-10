@@ -1,12 +1,12 @@
 import type { ChatClient } from '../ai/chat.ts';
-import { extractJsonArray } from '../ai/validate.ts';
+import { extractJsonArray } from '../ai/json-array.ts';
 import type { AssignmentQuestion } from './types.ts';
 import { AnswerValidationError } from './validate.ts';
 
 /**
  * 答案生成器只负责「把题目发给模型，拿到原始结构」。
  * 结构校验、对回题目、置信度处理统一在 validate.ts；生产实现与测试假实现
- * 共用同一道闸门。和 AI 抽取器一样，`feedback` 只在重试时传入。
+ * 共用同一道闸门。`feedback` 只在重试时传入。
  */
 
 export interface AnswerSolver {

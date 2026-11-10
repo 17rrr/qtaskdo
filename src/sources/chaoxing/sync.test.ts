@@ -47,9 +47,9 @@ test('未交作业入库为 chaoxing 来源，带课程、状态、截止与链�
   assert.ok(todo);
   assert.equal(todo.title, '实验一');
   assert.equal(todo.sourceKind, 'chaoxing');
-  assert.equal(todo.sourceGroupId, 'course-1');
-  assert.equal(todo.sourceSenderName, '数据结构');
-  assert.equal(todo.sourceMessageId, 'work-1');
+  assert.equal(todo.sourceCourseId, 'course-1');
+  assert.equal(todo.sourceCourseName, '数据结构');
+  assert.equal(todo.sourceExternalId, 'work-1');
   assert.equal(todo.sourceUrl, assignment().url);
   assert.match(todo.sourceSnippet ?? '', /未交/);
   assert.match(todo.detail ?? '', /课程：数据结构/);
@@ -138,27 +138,25 @@ test('并发冲突（唯一索引报错）时按已存在跳过，不把错误�
     dueAt: null,
     priority: 'normal',
     needsReview: false,
-    sourceGroupId: 'course-1',
-    sourceSenderId: null,
-    sourceSenderName: '数据结构',
-    sourceMessageId: 'work-race',
-    sourceSnippet: null,
     sourceKind: 'chaoxing',
+    sourceExternalId: 'work-race',
+    sourceCourseId: 'course-1',
+    sourceCourseName: '数据结构',
+    sourceSnippet: null,
     sourceUrl: null,
-    aiConfidence: null,
   });
 
   let lookups = 0;
   const racingStore: Store = {
     ...store,
-    findBySourceMessageId(sourceKind, sourceMessageId) {
+    findBySourceExternalId(sourceKind, sourceExternalId) {
       lookups += 1;
       // 第一次查重看不到（模拟另一个同步刚好插在查重和插入之间），
       // 插入失败后第二次查重能看到。
-      return lookups === 1 ? null : store.findBySourceMessageId(sourceKind, sourceMessageId);
+      return lookups === 1 ? null : store.findBySourceExternalId(sourceKind, sourceExternalId);
     },
     insertTodo() {
-      throw new Error('UNIQUE constraint failed: todos.source_kind, todos.source_message_id');
+      throw new Error('UNIQUE constraint failed: todos.source_kind, todos.source_external_id');
     },
   };
 
@@ -193,19 +191,6 @@ test('平台已提交/已完成时，把本地 pending 待办回写为 done', ()
   store.close();
 });
 
-test('截止时间变化会清空 dueNotifiedAt，让新截止时间重新提醒', () => {
-  const store = freshStore();
-  const created = run(store, [assignment()]).inserted[0];
-  assert.ok(created);
-  store.updateTodo(created.id, { dueNotifiedAt: '2026-11-08T10:00:00+08:00' });
-
-  run(store, [assignment({ dueAt: '2026-11-10T09:00:00+08:00' })]);
-  const updated = store.getTodo(created.id);
-  assert.equal(updated?.dueAt, '2026-11-10T09:00:00+08:00');
-  assert.equal(updated?.dueNotifiedAt, null);
-  store.close();
-});
-
 test('平台不再给出截止时间时保留最后一次已知值，并标待确认', () => {
   const store = freshStore();
   const created = run(store, [assignment()]).inserted[0];
@@ -215,6 +200,19 @@ test('平台不再给出截止时间时保留最后一次已知值，并标待�
   const updated = store.getTodo(created.id);
   assert.equal(updated?.dueAt, '2026-11-09T09:00:00+08:00', '不能把旧截止时间抹掉');
   assert.equal(updated?.needsReview, true);
+  store.close();
+});
+
+test('平台后来给出确定状态与截止时间时清除待确认', () => {
+  const store = freshStore();
+  const created = run(store, [
+    assignment({ status: 'unknown', statusLabel: '奇怪状态', dueAt: null, deadlineLabel: '尽快' }),
+  ]).inserted[0];
+  assert.ok(created);
+  assert.equal(created.needsReview, true);
+
+  run(store, [assignment({ status: 'pending', statusLabel: '未交' })]);
+  assert.equal(store.getTodo(created.id)?.needsReview, false);
   store.close();
 });
 

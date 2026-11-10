@@ -4,16 +4,16 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark light" />
-    <title>qtaskdo · 待办面板</title>
+    <title>qtaskdo · 学习通作业面板</title>
     <!--
       无构建前端：原生 ES 模块 + fetch，直接由后端静态托管。
-      这样这个项目保持「零构建步骤、运行时依赖只有 ws」的既定约束。
+      这个项目保持「零构建步骤、零运行时依赖」。
     -->
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <header class="topbar">
-      <div class="brand">qtaskdo <small>待办面板</small></div>
+      <div class="brand">qtaskdo <small>学习通作业面板</small></div>
       <div class="topbar-spacer"></div>
       <div class="status" id="status" role="status" aria-live="polite">正在连接</div>
     </header>
@@ -36,9 +36,6 @@
               <option value="all">全部</option>
             </select>
 
-            <label class="sr-only" for="filterGroup">群</label>
-            <select id="filterGroup"><option value="">全部群</option></select>
-
             <label class="sr-only" for="filterKeyword">搜索</label>
             <input id="filterKeyword" placeholder="搜索标题或详情" />
 
@@ -55,78 +52,20 @@
         </section>
       </div>
 
-      <!-- 右侧栏：状态 / 新增 / 关注群 -->
+      <!-- 右侧栏：状态 / 新增 -->
       <div class="col-side">
-        <!-- NapCat 接入引导：四态（未安装 / 未登录 / 未配置 / 已连接）+ 一键写配置 + 进程控制 -->
-        <section class="panel" id="napcatPanel">
-          <div class="panel-head">
-            <h2>接入 QQ</h2>
-            <span class="stage-chip" id="napcatStage">检测中</span>
-          </div>
-          <p class="napcat-hint" id="napcatHint">正在检测本机 NapCat…</p>
-          <div class="napcat-actions">
-            <button id="napcatConfigure" type="button" hidden>一键写入配置</button>
-            <button id="napcatStart" type="button" hidden>启动 NapCat</button>
-            <button id="napcatStop" type="button" hidden>停止</button>
-            <button id="napcatRefresh" type="button">重新检测</button>
-          </div>
-
-          <!-- 兜底：面板读不到 qrcode.png 时，NapCat 自己的 WebUI 一定带扫码入口 -->
-          <a
-            class="napcat-webui"
-            id="napcatWebuiLink"
-            href="#"
-            target="_blank"
-            rel="noopener noreferrer"
-            hidden
-          >打开 NapCat WebUI</a>
-
-          <!-- 登录二维码：NapCat 启动后由它写到 cache/qrcode.png，这里直接显示 -->
-          <div class="napcat-qrcode" id="napcatQrcode" hidden>
-            <img id="napcatQrcodeImg" alt="QQ 登录二维码" />
-            <p class="napcat-qrcode-tip" id="napcatQrcodeTip">用手机 QQ 扫描上面的二维码</p>
-          </div>
-
-          <details id="napcatDetail" class="napcat-detail" hidden>
-            <summary>给 NapCat 连的地址</summary>
-            <p class="mono" id="napcatTarget">—</p>
-          </details>
-
-          <!-- 进程日志：排查「为什么没连上」时最有用 -->
-          <details id="napcatLogBox" class="napcat-detail" hidden>
-            <summary>NapCat 日志</summary>
-            <pre class="napcat-log" id="napcatLog">—</pre>
-          </details>
-        </section>
-
         <section class="panel">
           <div class="panel-head">
             <h2>运行状态</h2>
           </div>
           <div class="health-grid">
             <div>
-              <span class="label">NapCat</span>
-              <span class="value off" id="conn">未知</span>
-            </div>
-            <div>
-              <span class="label">最近消息</span>
-              <span class="value" id="lastMsg">无</span>
-            </div>
-            <div>
-              <span class="label">缓冲区</span>
-              <span class="value" id="buffers">空闲</span>
-            </div>
-            <div>
               <span class="label">AI</span>
-              <span class="value off" id="aiState">未启用</span>
+              <span class="value off" id="aiState">未配置</span>
             </div>
             <div>
               <span class="label">学习通</span>
               <span class="value off" id="chaoxingState">未配置</span>
-            </div>
-            <div>
-              <span class="label">推送</span>
-              <span class="value off" id="pushState">未配置</span>
             </div>
             <div>
               <span class="label">服务时间</span>
@@ -170,20 +109,6 @@
             </div>
             <button class="primary" type="submit">添加待办</button>
           </form>
-        </section>
-
-        <section class="panel">
-          <div class="panel-head">
-            <h2>关注群</h2>
-          </div>
-          <div id="groupList" class="group-list"></div>
-          <form id="groupForm">
-            <label class="sr-only" for="newGroupId">群号</label>
-            <input id="newGroupId" name="groupId" placeholder="输入群号关注" inputmode="numeric" pattern="\d+" />
-            <button type="submit">关注</button>
-            <button id="loadAvailable" type="button">从 NapCat 拉取群列表</button>
-          </form>
-          <p id="groupHint" class="hint" hidden></p>
         </section>
       </div>
     </main>

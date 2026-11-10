@@ -3,7 +3,7 @@
 
    设计取向：给单个技术用户的常驻本机工具，不是落地页。
    目标是「扫一眼就知道现在有多少事、哪件最急」，所以
-   信息密度优先、装饰从简，等宽字体承担数据排版（时间/群号/状态）。
+   信息密度优先、装饰从简，等宽字体承担数据排版（时间/课程/状态）。
 
    注意：CSS 注释只能用这种块注释。用 // 会让解析器把它和后续规则
    并成同一个选择器，整段变量定义随之失效，页面退化成无样式的纯文字。
@@ -164,7 +164,7 @@ main {
   gap: 14px;
 }
 
-/* 桌面两列：左侧主区放列表，右侧栏放状态/新增/关注群 */
+/* 桌面两列：左侧主区放列表，右侧栏放状态/新增 */
 @media (min-width: 900px) {
   main { grid-template-columns: minmax(0, 1.55fr) minmax(300px, 0.85fr); align-items: start; }
   .col-main { grid-column: 1; }
@@ -301,7 +301,7 @@ input, select, button {
 input::placeholder { color: var(--text-faint); }
 input:hover, select:hover { border-color: var(--accent-dim); }
 
-input:focus-visible, select:focus-visible, button:focus-visible, a.napcat-webui:focus-visible {
+input:focus-visible, select:focus-visible, button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
   border-color: var(--accent);
@@ -713,51 +713,6 @@ button.primary:hover {
   .skeleton-row::after { animation: none; }
 }
 
-/* ── 关注群 ─────────────────────────────────────────── */
-
-.group-list { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
-
-.chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font: 500 11px/1 var(--mono);
-  padding: 5px 4px 5px 9px;
-  border: 1px solid var(--border-strong);
-  border-radius: 999px;
-  background: var(--surface-2);
-  color: var(--text-dim);
-  max-width: 100%;
-}
-
-.chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-.chip.clickable { cursor: pointer; padding-right: 9px; }
-.chip.clickable:hover { border-color: var(--accent); color: var(--text); background: var(--accent-glow); }
-
-.chip button {
-  border: none;
-  background: transparent;
-  color: var(--text-faint);
-  font-size: 14px;
-  line-height: 1;
-  padding: 0 3px;
-  border-radius: 50%;
-}
-
-.chip button:hover { color: var(--danger); background: transparent; }
-
-#groupForm { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
-#groupForm button[type="button"] { grid-column: 1 / -1; }
-
-@media (max-width: 640px) {
-  #groupForm { grid-template-columns: 1fr; }
-  #groupForm button[type="button"] { grid-column: auto; min-height: 44px; }
-  #groupForm button[type="submit"] { min-height: 44px; }
-  #groupForm input { min-height: 44px; }
-  .chip { padding: 8px 10px; }
-  .chip button { min-height: 32px; min-width: 32px; }
-}
 
 /* ── 无障碍 ─────────────────────────────────────────── */
 
@@ -774,149 +729,3 @@ button.primary:hover {
 }
 
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
-
-/* ── NapCat 接入引导 ─────────────────────────────────── */
-
-.stage-chip {
-  font: 500 10px/1 var(--mono);
-  letter-spacing: 0.03em;
-  padding: 4px 8px;
-  border-radius: 4px;
-  border: 1px solid var(--border-strong);
-  color: var(--text-dim);
-  background: var(--surface-2);
-  white-space: nowrap;
-}
-
-.stage-chip.ok { color: var(--accent); border-color: var(--accent-dim); background: var(--accent-glow); }
-.stage-chip.warn { color: var(--warn); border-color: var(--warn); }
-.stage-chip.muted { color: var(--text-faint); }
-
-.napcat-hint {
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--text-dim);
-  margin: 0 0 10px;
-  overflow-wrap: anywhere;
-}
-
-.napcat-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.napcat-actions button { font-size: 12px; padding: 7px 11px; }
-.napcat-actions button.primary { color: #08120f; }
-
-.napcat-detail { margin-top: 10px; }
-.napcat-detail summary {
-  cursor: pointer;
-  font: 400 11px/1 var(--mono);
-  color: var(--text-faint);
-  list-style: none;
-  padding: 3px 0;
-}
-.napcat-detail summary::-webkit-details-marker { display: none; }
-.napcat-detail summary::before { content: "+ "; }
-.napcat-detail[open] summary::before { content: "- "; }
-.napcat-detail .mono {
-  font: 400 11px/1.5 var(--mono);
-  color: var(--accent);
-  margin: 6px 0 0;
-  padding: 7px 9px;
-  background: var(--surface-2);
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  overflow-wrap: anywhere;
-  user-select: all;
-}
-
-@media (max-width: 640px) {
-  .napcat-actions button { min-height: 44px; flex: 1; }
-}
-
-/* 兜底入口：NapCat 自带 WebUI（默认 127.0.0.1:6099）。
-   面板读不到 qrcode.png 时，这是唯一一定能扫码的地址。 */
-a.napcat-webui {
-  display: inline-flex;
-  align-items: center;
-  margin-top: 10px;
-  padding: 7px 12px;
-  font-size: 12px;
-  font-weight: 500;
-  font-family: inherit;
-  color: var(--text);
-  background: var(--surface-2);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  text-decoration: none;
-}
-
-/* `hidden` 的 display:none 只来自 UA 样式表，压不住上面这条 display:inline-flex：
-   不显式补一条，「未检测到 NapCat」时这条链接照样露出来，href 还是占位的 "#"。 */
-a.napcat-webui[hidden] {
-  display: none;
-}
-
-a.napcat-webui:hover {
-  color: var(--accent);
-  border-color: var(--accent-dim);
-}
-
-a.napcat-webui.primary {
-  color: var(--accent);
-  border-color: var(--accent-dim);
-  background: var(--accent-glow);
-}
-
-/* 同理：.napcat-qrcode img 设了 display:block，会盖掉 UA 的 [hidden]{display:none}。
-   不补这条，「还没拿到图」时 <img> 依旧占位显示一个破图框。 */
-.napcat-qrcode img[hidden] { display: none; }
-
-@media (max-width: 640px) {
-  /* 底部有手指，30px 高的链接点不准；跟同区块的按钮对齐成 44px */
-  a.napcat-webui { min-height: 44px; }
-}
-
-/* ── NapCat 登录二维码 ───────────────────────────────── */
-
-.napcat-qrcode {
-  margin-top: 12px;
-  padding: 12px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  text-align: center;
-}
-
-.napcat-qrcode img {
-  width: 168px;
-  height: 168px;
-  display: block;
-  margin: 0 auto;
-  /* 二维码必须保持黑白高对比，缩放时用 nearest 避免模糊 */
-  image-rendering: pixelated;
-  border-radius: 4px;
-  background: #fff;
-  padding: 6px;
-}
-
-.napcat-qrcode-tip {
-  margin: 9px 0 0;
-  font-size: 11px;
-  line-height: 1.5;
-  color: var(--text-dim);
-}
-
-/* ── NapCat 日志 ─────────────────────────────────────── */
-
-.napcat-log {
-  margin: 6px 0 0;
-  padding: 9px 10px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  font: 400 10.5px/1.6 var(--mono);
-  color: var(--text-dim);
-  max-height: 220px;
-  overflow: auto;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  user-select: text;
-}

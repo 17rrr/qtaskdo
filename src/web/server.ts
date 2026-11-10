@@ -76,7 +76,7 @@ async function readBody(request: IncomingMessage): Promise<unknown> {
  * 用 Authorization: Bearer 头而不是 cookie：面板是本地工具，
  * 不引入会话状态就没有「登录页 / 过期 / CSRF」这一整类问题。
  *
- * 比较逻辑与 OneBot 的 token 校验共用 `src/auth.ts`，避免两处实现分叉。
+ * 比较逻辑集中在 `src/auth.ts`，保持常数时间比较的语义不变。
  */
 function isAuthorized(request: IncomingMessage, password: string | null): boolean {
   if (password === null) return true;
@@ -172,7 +172,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
       }
     }
 
-    // 拉取 NapCat 群列表是唯一需要等待上游的路由，这里统一 await 一次。
+    // 学习通答题/草稿/提交需要等待上游，这里统一 await 一次。
     const result = await handleApiRequest(
       {
         method,

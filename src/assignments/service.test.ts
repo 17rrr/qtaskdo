@@ -27,16 +27,12 @@ function todo(overrides: Partial<Todo> = {}): Todo {
     status: 'pending',
     priority: null,
     needsReview: false,
-    sourceGroupId: '7',
-    sourceSenderId: null,
-    sourceSenderName: '课程',
-    sourceMessageId: '42',
-    sourceSnippet: null,
     sourceKind: 'chaoxing',
+    sourceExternalId: '42',
+    sourceCourseId: '7',
+    sourceCourseName: '课程',
+    sourceSnippet: null,
     sourceUrl: 'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=7&classId=8&workId=42',
-    aiConfidence: null,
-    notifiedAt: null,
-    dueNotifiedAt: null,
     createdAt: '2026-11-09T00:00:00.000Z',
     updatedAt: '2026-11-09T00:00:00.000Z',
     ...overrides,
@@ -85,7 +81,7 @@ test('从待办还原 workId/courseId/classId，workId 可从链接兜底', () =
 
   const fromUrl = buildQuestionTarget(
     todo({
-      sourceMessageId: 'not-a-number',
+      sourceExternalId: 'not-a-number',
       sourceUrl:
         'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?workId=99&courseId=7&clazzId=10',
     }),
@@ -97,7 +93,7 @@ test('从待办还原 workId/courseId/classId，workId 可从链接兜底', () =
   assert.equal(
     buildQuestionTarget(
       todo({
-        sourceMessageId: '100',
+        sourceExternalId: '100',
         sourceUrl:
           'https://mooc1.chaoxing.com/mooc-ans/mtaskmsgspecial?taskrefId=100&courseId=7',
       }),
@@ -105,7 +101,7 @@ test('从待办还原 workId/courseId/classId，workId 可从链接兜底', () =
     null,
   );
 
-  assert.equal(buildQuestionTarget(todo({ sourceGroupId: null })), null);
+  assert.equal(buildQuestionTarget(todo({ sourceCourseId: null })), null);
 });
 
 test('抓题 + AI 答案成功，返回题目与草稿', async () => {
@@ -267,7 +263,7 @@ test('taskrefId 作业通过收件箱电脑端入口取题', async () => {
 
   const result = await service.answer(
     todo({
-      sourceMessageId: '100',
+      sourceExternalId: '100',
       sourceUrl:
         'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=100&courseId=7&classId=8',
     }),
@@ -309,7 +305,7 @@ test('没有电脑端题目源时 taskrefId 作业返回 missing_target', async 
   });
   const result = await service.answer(
     todo({
-      sourceMessageId: '100',
+      sourceExternalId: '100',
       sourceUrl:
         'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=100&courseId=7',
     }),
@@ -331,7 +327,7 @@ test('非学习通待办拒绝调用题目接口', async () => {
     baseUrl: 'https://mooc1.chaoxing.com',
   });
 
-  const result = await service.answer(todo({ sourceKind: 'qq_group' }));
+  const result = await service.answer(todo({ sourceKind: 'manual' }));
   assert.equal(result.ok, false);
   if (!result.ok) assert.equal(result.code, 'not_chaoxing');
   assert.equal(called, false);

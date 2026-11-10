@@ -8,8 +8,8 @@ export type TodoStatus = (typeof TODO_STATUSES)[number];
 export const TODO_PRIORITIES = ['low', 'normal', 'high'] as const;
 export type TodoPriority = (typeof TODO_PRIORITIES)[number];
 
-/** 待办来源。新增来源时在这里加一项，面板按 kind 渲染。 */
-export const TODO_SOURCE_KINDS = ['qq_group', 'chaoxing', 'manual'] as const;
+/** 待办来源：学习通同步的作业，或用户手工录入。 */
+export const TODO_SOURCE_KINDS = ['chaoxing', 'manual'] as const;
 export type TodoSourceKind = (typeof TODO_SOURCE_KINDS)[number];
 
 /** 一条待办。时间字段一律为带偏移的 ISO8601 字符串，可空者用 null。 */
@@ -20,21 +20,19 @@ export interface Todo {
   dueAt: string | null;
   status: TodoStatus;
   priority: TodoPriority | null;
-  /** 1 表示未经 AI 确认，需要人工复核 */
+  /** 1 表示平台状态/截止时间不确定，需要人工复核 */
   needsReview: boolean;
-  sourceGroupId: string | null;
-  sourceSenderId: string | null;
-  sourceSenderName: string | null;
-  sourceMessageId: string | null;
-  /** 原话截断摘要，最多 200 字 —— 不长期保存他人消息正文 */
-  sourceSnippet: string | null;
-  /** 来源类型：群消息 / 学习通作业 / 手工录入 */
   sourceKind: TodoSourceKind;
-  /** 来源页面链接（学习通作业等），没有则为 null */
+  /** 学习通作业 ID（workId / taskrefId），用于同步去重与提交定位 */
+  sourceExternalId: string | null;
+  /** 学习通课程 ID */
+  sourceCourseId: string | null;
+  /** 学习通课程名 */
+  sourceCourseName: string | null;
+  /** 平台状态与截止文案的截断摘要 */
+  sourceSnippet: string | null;
+  /** 学习通作业页面链接 */
   sourceUrl: string | null;
-  aiConfidence: number | null;
-  notifiedAt: string | null;
-  dueNotifiedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -46,28 +44,12 @@ export interface NewTodo {
   dueAt: string | null;
   priority: TodoPriority | null;
   needsReview: boolean;
-  sourceGroupId: string | null;
-  sourceSenderId: string | null;
-  sourceSenderName: string | null;
-  sourceMessageId: string | null;
-  sourceSnippet: string | null;
   sourceKind: TodoSourceKind;
+  sourceExternalId: string | null;
+  sourceCourseId: string | null;
+  sourceCourseName: string | null;
+  sourceSnippet: string | null;
   sourceUrl: string | null;
-  aiConfidence: number | null;
-}
-
-/** 关注群。里程碑 2 由配置写入，watched 恒为 1。 */
-export interface WatchedGroup {
-  groupId: string;
-  name: string | null;
-  watched: boolean;
-  createdAt: string;
-}
-
-export interface BotContact {
-  openid: string;
-  userId: string | null;
-  lastSeenAt: string | null;
 }
 
 export const MAX_SNIPPET_LENGTH = 200;

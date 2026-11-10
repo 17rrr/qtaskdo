@@ -119,7 +119,7 @@ test('合法带偏移时间带小数秒也能解析', () => {
 
 test('Z 结尾的 UTC 时间必须能解析（库里所有时间戳都是这个格式）', () => {
   // 回归：OFFSET_DATE_TIME 曾只认 `+08:00`，把库里的 `Z` 串全判成非法，
-  // 连带让规则抽取的时间基准退回系统时钟。
+  // 连带让依赖库内时间的展示与排序退回系统时钟。
   const parsed = parseIso('2025-10-27T01:00:00.000Z', SHANGHAI);
   assert.ok(parsed, 'Z 结尾必须合法');
   assert.equal(parsed.toISOString(), '2025-10-27T01:00:00.000Z');

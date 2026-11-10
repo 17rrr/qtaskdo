@@ -1,9 +1,8 @@
 /**
  * OpenAI 兼容 Chat Completions 的最小客户端。
  *
- * 抽取待办和生成答案草稿是两个领域，但「POST /chat/completions、校验 HTTP、
- * 取 content、回报 token」是同一段传输逻辑。放在这里，避免第二个 AI 功能
- * 复制一份 fetch/错误处理。
+ * 「POST /chat/completions、校验 HTTP、取 content、回报 token」是通用的
+ * 传输逻辑。放在这里，避免每个 AI 功能各写一份 fetch/错误处理。
  */
 
 export interface ChatMessage {

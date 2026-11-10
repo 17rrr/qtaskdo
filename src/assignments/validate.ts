@@ -1,3 +1,4 @@
+import { multipleChoiceLetters } from './answer-format.ts';
 import type {
   AnswerDraft,
   AssignmentQuestion,
@@ -7,9 +8,9 @@ import type {
 /**
  * 把模型返回的答案草稿校验并规整成领域对象。
  *
- * 与待办抽取不同，答案允许部分成功：一道题格式不对不应该把整份作业的
- * 其他答案全扔掉。格式错误会进入警告；如果一条有效答案都没有，则抛
- * AnswerValidationError，让服务层带着 feedback 重试一次。
+ * 答案允许部分成功：一道题格式不对不应该把整份作业的其他答案全扔掉。
+ * 格式错误会进入警告；如果一条有效答案都没有，则抛 AnswerValidationError，
+ * 让服务层带着 feedback 重试一次。
  */
 
 export interface ValidateAnswersResult {
@@ -153,7 +154,7 @@ function normalizeMultipleChoice(
   raw: string,
   options: QuestionOption[],
 ): { answer: string; error: null } | { answer: ''; error: string } {
-  const letters = [...new Set(firstChoiceGroup(raw))].sort();
+  const letters = multipleChoiceLetters(raw);
   if (letters.length === 0) {
     return { answer: '', error: '多选题答案应包含至少一个选项字母' };
   }

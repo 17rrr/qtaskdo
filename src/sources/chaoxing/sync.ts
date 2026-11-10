@@ -9,8 +9,8 @@ import type { ChaoxingAssignment } from './types.ts';
  * 关键规则：
  * - 新作业只导入需要用户行动的 pending / unknown；已提交、已完成、已截止跳过。
  * - 已导入的作业如果平台变成已提交/已完成，会把本地 pending 待办回写为 done，
- *   否则平台已经交过的作业会一直被当成待办提醒。
- * - 默认跳过已过截止时间的作业，避免第一次同步把历史作业全部翻出来推送。
+ *   否则平台已经交过的作业会一直留在待办列表里。
+ * - 默认跳过已过截止时间的作业，避免第一次同步把历史作业全部翻出来。
  * - 以 `sourceKind='chaoxing' + externalId` 去重；重复同步更新标题/详情/截止/
  *   来源链接/优先级，但不把用户点过的 done / dismissed 重新打开。
  * - 状态未知或「有截止文案但解析不出绝对时间」标 needsReview。
@@ -46,10 +46,9 @@ export function importChaoxingAssignments(
 
   for (const assignment of assignments) {
     const current = now();
-    const existing = options.store.findBySourceMessageId('chaoxing', assignment.externalId);
+    const existing = options.store.findBySourceExternalId('chaoxing', assignment.externalId);
 
-    // 已有待办先对账，再判断是否需要行动：平台已经收卷的作业要回写成本地完成，
-    // 否则 scheduler 会继续为它发到期提醒。
+    // 已有待办先对账，再判断是否需要行动：平台已经收卷的作业要回写成本地完成。
     if (existing !== null) {
       const patch = changedFields(existing, assignment, current);
       if (assignment.status === 'submitted' || assignment.status === 'completed') {
@@ -83,7 +82,7 @@ export function importChaoxingAssignments(
     } catch (error) {
       // 唯一索引兜底：另一个同步（或另一个进程）恰好在查重与插入之间写入了同一作业。
       // 这条路不是错误，确认它已存在就按跳过处理；否则把原始存储错误抛出去。
-      const raced = options.store.findBySourceMessageId('chaoxing', assignment.externalId);
+      const raced = options.store.findBySourceExternalId('chaoxing', assignment.externalId);
       if (raced !== null) {
         skipped += 1;
         continue;
@@ -107,34 +106,25 @@ function isOverdue(assignment: ChaoxingAssignment, now: Date): boolean {
 }
 
 function buildNewTodo(assignment: ChaoxingAssignment, now: Date): NewTodo {
-  const dueUncertain =
-    assignment.dueAt === null &&
-    assignment.deadlineLabel !== null &&
-    !/已截止|已过期|已结束/.test(assignment.deadlineLabel);
-
   return {
     title: assignment.title,
     detail: buildDetail(assignment),
     dueAt: assignment.dueAt,
     priority: priorityOf(assignment, now),
-    // unknown 状态可能是平台改版；截止文案解析不出绝对时间也不猜。
-    needsReview: assignment.status === 'unknown' || dueUncertain,
-    sourceGroupId: assignment.courseId,
-    sourceSenderId: null,
-    sourceSenderName: assignment.courseName,
-    sourceMessageId: assignment.externalId,
-    sourceSnippet: buildSnippet(assignment),
+    needsReview: needsReviewFor(assignment),
     sourceKind: 'chaoxing',
+    sourceExternalId: assignment.externalId,
+    sourceCourseId: assignment.courseId,
+    sourceCourseName: assignment.courseName,
+    sourceSnippet: buildSnippet(assignment),
     sourceUrl: assignment.url,
-    aiConfidence: null,
   };
 }
 
 /**
  * 已有待办更新「平台可能改」的字段。
  *
- * - 截止时间变化时清空 due_notified_at，让新的截止时间重新触发到期提醒。
- * - 平台不再给出可解析的截止时间时保留最后一次已知值，避免把提醒抹掉；
+ * - 平台不再给出可解析的截止时间时保留最后一次已知值，避免把已知信息抹掉；
  *   同时标 needsReview，提示用户核对。
  * - 不更新 status：用户在面板上点了完成/忽略，下一轮同步不能把它重新打开。
  *   平台变成已提交/已完成时由调用方单独回写 pending → done。
@@ -147,14 +137,17 @@ function changedFields(
   const patch: TodoPatch = {};
   if (existing.title !== assignment.title) patch.title = assignment.title;
 
+  // 平台后来给出确定的状态/截止时间时，要撤掉之前的「待确认」，
+  // 否则一次解析失败会让这条待办永远带着标记。
+  const needsReview = needsReviewFor(assignment);
+  if (existing.needsReview !== needsReview) patch.needsReview = needsReview;
+
   const detail = buildDetail(assignment);
   if (existing.detail !== detail) patch.detail = detail;
 
   if (assignment.dueAt !== null) {
     if (existing.dueAt !== assignment.dueAt) {
       patch.dueAt = assignment.dueAt;
-      // 新的截止时间必须重新触发到期提醒；否则老师延期后永远不会再提醒。
-      patch.dueNotifiedAt = null;
       // 只在截止时间变化时重算优先级，避免覆盖用户手工调整过的优先级。
       patch.priority = priorityOf(assignment, now);
     }
@@ -164,12 +157,21 @@ function changedFields(
 
   const snippet = buildSnippet(assignment);
   if (existing.sourceSnippet !== snippet) patch.sourceSnippet = snippet;
-  if (existing.sourceSenderName !== assignment.courseName) {
-    patch.sourceSenderName = assignment.courseName;
+  if (existing.sourceCourseName !== assignment.courseName) {
+    patch.sourceCourseName = assignment.courseName;
   }
   if (existing.sourceUrl !== assignment.url) patch.sourceUrl = assignment.url;
 
   return patch;
+}
+
+function needsReviewFor(assignment: ChaoxingAssignment): boolean {
+  const dueUncertain =
+    assignment.dueAt === null &&
+    assignment.deadlineLabel !== null &&
+    !/已截止|已过期|已结束/.test(assignment.deadlineLabel);
+  // unknown 状态可能是平台改版；截止文案解析不出绝对时间也不猜。
+  return assignment.status === 'unknown' || dueUncertain;
 }
 
 function buildDetail(assignment: ChaoxingAssignment): string | null {
@@ -191,6 +193,6 @@ function priorityOf(assignment: ChaoxingAssignment, now: Date): TodoPriority {
   if (assignment.dueAt === null) return 'normal';
   const dueMs = Date.parse(assignment.dueAt);
   if (Number.isNaN(dueMs)) return 'normal';
-  // 24 小时内到期标 high；其余 normal。到期提醒仍由 scheduler 负责。
+  // 24 小时内到期标 high；其余 normal。
   return dueMs - now.getTime() <= ONE_DAY_MS ? 'high' : 'normal';
 }

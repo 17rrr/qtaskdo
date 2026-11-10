@@ -21,7 +21,6 @@ async function start(options: { password?: string | null; staticDir?: string } =
   const dataDir = mkdtempSync(join(tmpdir(), 'qtaskdo-web-'));
   const store = openStore({ dataDir });
   store.migrate();
-  store.syncWatchedGroups(['111']);
 
   // 静态目录：临时造两个文件即可，不依赖仓库里的 public/
   const staticDir = options.staticDir ?? mkdtempSync(join(tmpdir(), 'qtaskdo-static-'));
@@ -39,45 +38,7 @@ async function start(options: { password?: string | null; staticDir?: string } =
     api: {
       store,
       timeZone: TZ,
-      napcat: null,
-      napcatSetup: {
-        id: 'napcat',
-        label: 'NapCat',
-        capabilities: { configure: true, control: true, qrcode: true, webui: true },
-        detect: () => ({
-          stage: { key: 'not_installed', label: '未检测到', severity: 'muted' },
-          installDir: null,
-          configDir: null,
-          accounts: [],
-          hint: '没找到 NapCat',
-          targetUrl: 'ws://127.0.0.1:16700',
-          webui: null,
-        }),
-        configure: () => [],
-        process: () => ({
-          state: 'stopped',
-          pid: null,
-          startedAt: null,
-          exitCode: null,
-          loginPhase: { key: 'unknown', label: '未知' },
-          logTail: [],
-          hasQrcode: false,
-          spawnedAuxCount: 0,
-        }),
-        control: () =>
-          Promise.resolve({
-            state: 'stopped',
-            pid: null,
-            startedAt: null,
-            exitCode: null,
-            loginPhase: { key: 'unknown', label: '未知' },
-            logTail: [],
-            hasQrcode: false,
-            spawnedAuxCount: 0,
-          }),
-        qrcode: () => null,
-      },
-      status: () => tracker.snapshot({ aiEnabled: false, pushEnabled: false, timeZone: TZ }),
+      status: () => tracker.snapshot({ aiEnabled: false, chaoxingEnabled: false, timeZone: TZ }),
     },
   });
   const port = await server.start();
@@ -179,7 +140,7 @@ test('路径穿越被拒绝，读不到静态目录之外的文件', async () =>
 });
 
 test('配置口令后 /api/* 需要 Bearer，静态资源仍可加载', async () => {
-  const secret = 'secret123';
+  const secret = 'test-password';
   const h = await start({ password: secret });
   try {
     // 静态资源不需要口令，否则浏览器连面板壳都拿不到
@@ -237,26 +198,13 @@ test('/api/status 反映运行状态', async () => {
   try {
     const response = await fetch(`${h.baseUrl}/api/status`);
     const status = (await response.json()) as {
-      connection: string;
       aiEnabled: boolean;
-      pushEnabled: boolean;
+      chaoxingEnabled: boolean;
       now: string;
     };
-    assert.equal(status.connection, 'connecting');
     assert.equal(status.aiEnabled, false);
-    assert.equal(status.pushEnabled, false);
+    assert.equal(status.chaoxingEnabled, false);
     assert.match(status.now, /\+08:00$/, '时间应带本时区偏移');
-  } finally {
-    await h.stop();
-  }
-});
-
-test('/api/groups 返回已同步的关注群', async () => {
-  const h = await start();
-  try {
-    const response = await fetch(`${h.baseUrl}/api/groups`);
-    const data = (await response.json()) as { groups: Array<{ groupId: string }> };
-    assert.deepEqual(data.groups.map((g) => g.groupId), ['111']);
   } finally {
     await h.stop();
   }

@@ -14,17 +14,13 @@ function todo(overrides: Partial<Todo> = {}): Todo {
     status: 'pending',
     priority: null,
     needsReview: false,
-    sourceGroupId: '7',
-    sourceSenderId: null,
-    sourceSenderName: '课程',
-    sourceMessageId: '42',
-    sourceSnippet: null,
     sourceKind: 'chaoxing',
+    sourceExternalId: '42',
+    sourceCourseId: '7',
+    sourceCourseName: '课程',
+    sourceSnippet: null,
     sourceUrl:
       'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefId=42&courseId=7&classId=8',
-    aiConfidence: null,
-    notifiedAt: null,
-    dueNotifiedAt: null,
     createdAt: '2026-11-09T00:00:00.000Z',
     updatedAt: '2026-11-09T00:00:00.000Z',
     ...overrides,
@@ -69,7 +65,7 @@ test('正式提交服务拒绝非学习通、缺目标和空答案', async () =>
   const fake = client({ ok: true, submitted: 1, warnings: [] });
   const service = createSubmitSubmissionService({ submitClient: fake.client });
 
-  const notChaoxing = await service.submit(todo({ sourceKind: 'qq_group' }), [
+  const notChaoxing = await service.submit(todo({ sourceKind: 'manual' }), [
     { questionId: 'q1', index: 1, answer: 'B' },
   ]);
   assert.equal(notChaoxing.ok, false);

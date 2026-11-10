@@ -23,7 +23,8 @@ export function singleChoiceLetter(answer: string): string | null {
  * 不能只取第一段连续字母：`A和C` 会被截成 `A`，正式提交就会漏选。
  */
 export function multipleChoiceLetters(answer: string): string[] {
-  const upper = answer.toUpperCase();
+  // 括号里通常是解释（「A,C（B不对）」），不能把解释里的字母当成选项。
+  const upper = answer.toUpperCase().replace(/[（(][^）)]*[）)]/g, ' ');
 
   // 先找被分隔符包围的单个字母：A、C / A,C / A和C / A. 甲\nB. 乙 / 选A。
   // 用「非字母数字」作边界，中文连接词和标点都能命中，同时不会把

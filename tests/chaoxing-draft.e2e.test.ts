@@ -1,12 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import {
-  readTodos,
-  startServer,
-  waitForOutput,
-  waitForPanelPort,
-} from './e2e-harness.ts';
+import { readTodos, startServer, waitForOutput } from './e2e-harness.ts';
 
 /**
  * 端到端验证「人工确认后只保存草稿」：
@@ -101,9 +96,8 @@ test('人工确认后只保存学习通草稿，请求里没有正式提交参�
     const todo = readTodos(server.dataDir)[0];
     assert.ok(todo, '应先导入学习通待办');
 
-    const panelPort = await waitForPanelPort(server);
     const response = await fetch(
-      `http://127.0.0.1:${String(panelPort)}/api/todos/${String(todo.id)}/draft`,
+      `http://127.0.0.1:${String(server.port)}/api/todos/${String(todo.id)}/draft`,
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },

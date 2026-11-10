@@ -44,7 +44,7 @@ function loginHarness(
     return responder(call);
   };
   const session = createChaoxingPasswordSession({
-    username: options.username ?? '13800138000',
+    username: options.username ?? 'test-user',
     password: options.password ?? 'p@ss word',
     fid: options.fid,
     loginBaseUrl: 'http://127.0.0.1:9999/',
@@ -86,7 +86,7 @@ test('账号密码登录：加密字段、fid、refer 与会话 Cookie', async (
   assert.equal(body.get('t'), 'true');
   assert.equal(body.get('refer'), 'https://i.chaoxing.com');
   assert.equal(body.get('forbidotherlogin'), '0');
-  assert.equal(decrypt(body.get('uname') ?? ''), '13800138000');
+  assert.equal(decrypt(body.get('uname') ?? ''), 'test-user');
   assert.equal(decrypt(body.get('password') ?? ''), 'p@ss word');
   assert.equal(new Headers(call.init.headers).get('cookie'), null);
 });

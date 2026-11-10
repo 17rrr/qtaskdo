@@ -1,7 +1,7 @@
 import type { Store } from '../../store/index.ts';
 import type { ChaoxingClient } from './client.ts';
 import { parseHomeworkHtml } from './parse.ts';
-import { importChaoxingAssignments, type ImportChaoxingResult } from './sync.ts';
+import { importChaoxingAssignments } from './sync.ts';
 
 /**
  * 学习通作业轮询器。
@@ -22,8 +22,6 @@ export interface ChaoxingPollerOptions {
   includeOverdue?: boolean;
   onInfo?: (message: string) => void;
   onError?: (message: string) => void;
-  /** 有新待办入库后调用；main 用它触发推送。失败不影响同步结果。 */
-  onImported?: (result: ImportChaoxingResult) => Promise<void> | void;
 }
 
 export interface ChaoxingTickResult {
@@ -78,15 +76,6 @@ export function createChaoxingPoller(options: ChaoxingPollerOptions): ChaoxingPo
       options.onInfo?.(
         `学习通：发现 ${String(parsed.assignments.length)} 条作业，新增 ${String(imported.inserted.length)}，更新 ${String(imported.updated.length)}，跳过 ${String(imported.skipped)}，忽略 ${String(imported.ignored)}`,
       );
-
-      if (imported.inserted.length > 0 && options.onImported !== undefined) {
-        try {
-          await options.onImported(imported);
-        } catch (error) {
-          // 入库已经成功；推送失败只上报，不把同步标记为失败。
-          options.onError?.(`学习通作业已入库，但推送失败：${messageOf(error)}`);
-        }
-      }
 
       return {
         ok: true,

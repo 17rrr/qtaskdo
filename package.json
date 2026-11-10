@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "QQ 群消息 → AI 待办 → 官方 Bot 提醒",
+  "description": "学习通作业同步、取题、AI 答案草稿与人工确认提交",
   "engines": {
     "node": ">=24.0.0"
   },
@@ -12,12 +12,8 @@
     "test": "node --test",
     "typecheck": "tsc --noEmit"
   },
-  "dependencies": {
-    "ws": "^8.18.0"
-  },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "@types/ws": "^8.5.12",
     "typescript": "^5.6.0"
   }
 }
