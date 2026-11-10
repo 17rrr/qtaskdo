@@ -1,4 +1,5 @@
 import { ChaoxingLoginError, type ChaoxingSession } from './auth.ts';
+import { cleanHtmlText } from './html.ts';
 import { CHAOXING_USER_AGENT, DEFAULT_REQUEST_TIMEOUT_MS } from './http.ts';
 import type { ChaoxingError } from './types.ts';
 
@@ -89,6 +90,17 @@ function redirectTarget(
     next = new URL(location, currentUrl);
   } catch {
     return { ok: false, kind: 'parse', message: '学习通重定向地址无法解析，已停止' };
+  }
+  // i.chaoxing.com 会先 302 到同主机的 http 地址再转回 https。
+  // 不跟随明文请求，而是把同主机地址升级成 https 再访问。
+  const current = new URL(currentUrl);
+  if (
+    next.protocol === 'http:' &&
+    current.protocol === 'https:' &&
+    next.hostname === current.hostname
+  ) {
+    next = new URL(next.toString());
+    next.protocol = 'https:';
   }
   if (isLoginRedirect(next)) {
     return { ok: false, kind: 'auth', message: '学习通重定向到登录页，登录状态已失效' };
@@ -207,11 +219,13 @@ async function performForm(
       return formFail('network', `读取学习通表单响应失败：${messageOf(error)}`);
     }
     // 学习通有时用 200 返回登录页/验证页；不先判这两个，会把「没保存成功」
-    // 当成草稿已保存。只在可见文本里找标记，避免脚本里的 login URL 误报。
-    const visible = visibleHtml(body);
-    if (LOGIN_MARKERS.some((marker) => visible.includes(marker))) {
+    // 当成草稿已保存。登录标记保留属性中的 passport 链接；验证标记只看
+    // 可见文本，避免把输入框 placeholder「请输入验证码」误报成验证页。
+    const withoutScripts = stripScriptsAndStyles(body);
+    if (LOGIN_MARKERS.some((marker) => withoutScripts.includes(marker))) {
       return formFail('auth', '学习通返回登录页，登录状态已失效');
     }
+    const visible = cleanHtmlText(body);
     if (VERIFICATION_MARKERS.some((marker) => visible.includes(marker))) {
       return formFail(
         'verification',
@@ -248,9 +262,21 @@ async function performRequest(
   const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
   const original = new URL(url);
-  async function request(cookie: string): Promise<ChaoxingFetchResult> {
+  async function request(cookieOverride?: string): Promise<ChaoxingFetchResult> {
     let currentUrl = url;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      let cookie: string;
+      try {
+        // 每一跳都重新读 Cookie：i.chaoxing.com 会在 302 里下发
+        // spaceFidEnc，下一跳必须带上，否则会在 ws=1/2/3 之间绕圈。
+        cookie =
+          hop === 0 && cookieOverride !== undefined
+            ? cookieOverride
+            : await options.session.cookieHeader();
+      } catch (error) {
+        return loginFail(error);
+      }
+
       let response: Response;
       try {
         response = await fetchImpl(currentUrl, {
@@ -314,12 +340,13 @@ async function performRequest(
       }
 
       // 先判登录页：登录页本身也可能带验证码，误判成「访问验证」会让用户
-      // 去处理一个不存在的验证码流程。只在可见文本里找标记：正常答题页的
-      // 脚本里也可能出现 login URL / 登录超时提示。
-      const visible = visibleHtml(html);
-      if (LOGIN_MARKERS.some((marker) => visible.includes(marker))) {
+      // 去处理一个不存在的验证码流程。登录标记保留属性中的 passport 链接；
+      // 验证标记只看可见文本，避免输入框 placeholder 误报。
+      const withoutScripts = stripScriptsAndStyles(html);
+      if (LOGIN_MARKERS.some((marker) => withoutScripts.includes(marker))) {
         return fail('auth', '学习通返回登录页，登录状态已失效');
       }
+      const visible = cleanHtmlText(html);
       if (VERIFICATION_MARKERS.some((marker) => visible.includes(marker))) {
         return fail(
           'verification',
@@ -332,14 +359,7 @@ async function performRequest(
     return fail('parse', `学习通重定向超过 ${String(MAX_REDIRECTS)} 次，已停止`);
   }
 
-  let cookie: string;
-  try {
-    cookie = await options.session.cookieHeader();
-  } catch (error) {
-    return loginFail(error);
-  }
-
-  const first = await request(cookie);
+  const first = await request();
   if (first.ok || first.error.kind !== 'auth') return first;
 
   // 302/401 是会话过期最常见的信号。账号密码模式重登一次；
@@ -353,8 +373,8 @@ async function performRequest(
   return request(refreshed);
 }
 
-/** 去掉脚本/样式后再找登录/验证标记，避免正常页面的 JS 误报。 */
-function visibleHtml(html: string): string {
+/** 去掉脚本/样式但保留标签属性，用于找 passport 登录链接。 */
+function stripScriptsAndStyles(html: string): string {
   return html
     .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style\b[\s\S]*?<\/style>/gi, ' ');

@@ -87,7 +87,7 @@ test('followRedirects 拒绝登录页、外部域、降级和过多跳转', asyn
   const targets: Array<[string, string, 'auth' | 'parse']> = [
     ['https://mooc1.chaoxing.com/entry', 'https://passport2.chaoxing.com/login?fid=-1', 'auth'],
     ['https://mooc1.chaoxing.com/entry', 'https://evil.example/steal', 'parse'],
-    ['https://mooc1.chaoxing.com/entry', 'http://mooc1.chaoxing.com/task-work', 'parse'],
+    ['https://mooc1.chaoxing.com/entry', 'http://mooc1-api.chaoxing.com/task-work', 'parse'],
     ['https://mooc1.chaoxing.com/entry', 'https://mooc1.chaoxing.com:8443/task-work', 'parse'],
     ['http://127.0.0.1:9000/entry', 'http://127.0.0.1:1234/task-work', 'parse'],
     ['http://127.0.0.1:9000/entry', 'http://mooc1.chaoxing.com/task-work', 'parse'],
@@ -149,6 +149,61 @@ test('followRedirects 拒绝登录页、外部域、降级和过多跳转', asyn
   assert.equal(calls, 4);
 });
 
+test('跟随重定向时每一跳都带上新下发的 Cookie', async () => {
+  let hasSecondCookie = false;
+  const cookies: string[] = [];
+  const session: ChaoxingSession = {
+    async cookieHeader() {
+      return hasSecondCookie ? 'c1=1; c2=2' : 'c1=1';
+    },
+    async refresh() {
+      throw new Error('not expected');
+    },
+    update(headers) {
+      if ((headers.get('set-cookie') ?? '').includes('c2=2')) hasSecondCookie = true;
+    },
+  };
+  const fetchImpl: typeof fetch = async (input, init) => {
+    cookies.push(new Headers(init?.headers).get('cookie') ?? '');
+    return String(input).endsWith('/two')
+      ? new Response('<html>ok</html>', { status: 200 })
+      : new Response(null, {
+          status: 302,
+          headers: { location: '/two', 'set-cookie': 'c2=2; Path=/' },
+        });
+  };
+
+  const result = await requestChaoxingHtml('https://i.chaoxing.com/one', {
+    session,
+    followRedirects: true,
+    fetchImpl,
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(cookies, ['c1=1', 'c1=1; c2=2']);
+});
+
+test('同主机 http 重定向升级为 https，不发明文请求', async () => {
+  const { session } = fakeSession();
+  const requests: string[] = [];
+  const result = await requestChaoxingHtml('https://i.chaoxing.com/base?ws=1', {
+    session,
+    followRedirects: true,
+    fetchImpl: async (input) => {
+      requests.push(String(input));
+      return requests.length === 1
+        ? new Response(null, {
+            status: 302,
+            headers: { location: 'http://i.chaoxing.com/base?ws=2' },
+          })
+        : new Response('<html>space</html>', { status: 200 });
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(requests[0], 'https://i.chaoxing.com/base?ws=1');
+  assert.equal(requests[1], 'https://i.chaoxing.com/base?ws=2');
+});
+
 test('默认不跟随 3xx，仍把重定向当会话失效', async () => {
   const { session } = fakeSession();
   const result = await requestChaoxingHtml('https://mooc1.chaoxing.com/entry', {
@@ -182,6 +237,26 @@ test('登录标记只在可见文本里判断，正常答题页脚本不误报',
   });
   assert.equal(login.ok, false);
   if (!login.ok) assert.equal(login.error.kind, 'auth');
+});
+
+test('验证码输入框的 placeholder 不会被当成验证页', async () => {
+  const { session } = fakeSession();
+  const page = `<html><body>
+    <input type="text" class="verifyInput" placeholder="请输入验证码" />
+    <div class="questionLi">题目</div>
+  </body></html>`;
+  const ok = await requestChaoxingHtml('https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork', {
+    session,
+    fetchImpl: async () => new Response(page),
+  });
+  assert.equal(ok.ok, true);
+
+  const verify = await requestChaoxingHtml('https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork', {
+    session,
+    fetchImpl: async () => new Response('<html><body><div>请输入验证码</div></body></html>'),
+  });
+  assert.equal(verify.ok, false);
+  if (!verify.ok) assert.equal(verify.error.kind, 'verification');
 });
 
 test('表单 POST 遇到 302 只重登一次再重试，并保留表单体', async () => {
