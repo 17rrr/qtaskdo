@@ -128,7 +128,8 @@ assignments
 
 ## 外部 AI / Agent 接入（模式 B）
 
-不想让本程序调用 AI 时，可以让外部 agent 自己答题：
+不想让本程序调用 AI 时，可以让外部 agent 自己答题。完整的接口契约、答案格式、
+错误码与客户端示例见 [`docs/agents/external-agent-api.md`](docs/agents/external-agent-api.md)。
 
 1. `GET /api/assignments/:id/questions`：只抓题、只解析，**不调用服务端 AI、不写学习通**。
 2. 外部 AI 按返回的 `questions` 自己生成答案。
