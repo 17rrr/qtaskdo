@@ -502,6 +502,8 @@ function makeSidecar(cfg) {
     dispose,
     logPath: log.path,
     logTail: (lines) => log.tail(lines),
+    /** 让调用方（如宿主启动钩子）也能写一行日志，便于排障 */
+    logLine: (line) => log.write(line),
     /** 供工具与面板展示：sidecar 是否由插件启动、重启了几次 */
     state() {
       return {
@@ -899,6 +901,20 @@ export function apply(ctx, config) {
   ctx.effect(() => registerProxy(ctx, cfg, sidecar), 'qtaskdo: same-origin API proxy');
   ctx.effect(() => registerAgentRoute(ctx, cfg, sidecar), 'qtaskdo: wake agent to answer');
   ctx.effect(() => () => sidecar.dispose(), 'qtaskdo: sidecar lifecycle');
+
+  // 随 DSH 启动就把服务拉起来，不等用户点面板或调工具。
+  // 不这么做的话，「装上就能用」是假的：用户打开面板前 8787 是空的，
+  // 面板首屏会先闪一次错误。
+  // 用 ensure() 而不是 await：插件加载不能被网络/子进程拖住。
+  ctx.effect(() => {
+    if (!cfg.autoStart) return () => {};
+    void sidecar.ensure().catch((error) => {
+      // 启动失败不能让插件加载失败；面板会显示状态和日志。
+      const message = error instanceof Error ? error.message : String(error);
+      sidecar.logLine(`随宿主启动 sidecar 失败：${message}`);
+    });
+    return () => {};
+  }, 'qtaskdo: start sidecar with the host');
 
   const wrap = (label, fn) => async (args, exec) => {
     await sidecar.ensure();

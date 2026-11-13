@@ -1119,3 +1119,64 @@ async function killFakeSidecar(port) {
     return false;
   }
 }
+
+test('插件加载时就自动拉起 sidecar，不等第一次调用', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-boot-'));
+  await mkdir(join(dir, 'runtime', 'src'), { recursive: true });
+  await writeFile(join(dir, 'runtime', 'src', 'main.ts'), FAKE_QTASKDO_MAIN);
+  const dataDir = join(dir, 'userdata');
+  const port = await freePort();
+  const plugin = createPluginContext();
+  process.env.FAKE_QTASKDO_PORT = String(port);
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(port)}`,
+      runtimeDir: join(dir, 'runtime'),
+      dataDir,
+      autoStart: true,
+      requestTimeoutMs: 10000,
+    });
+
+    // 关键：一次请求都不发，只等启动钩子生效。
+    // 「装上就能用」要求宿主一起来服务就在，否则面板首屏必然先闪错误。
+    let up = false;
+    for (let i = 0; i < 40; i += 1) {
+      const res = await fetch(`http://127.0.0.1:${String(port)}/api/status`).catch(() => null);
+      if (res !== null && res.ok) { up = true; break; }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.equal(up, true, '宿主加载后 sidecar 应自动起来');
+  } finally {
+    plugin.dispose();
+    delete process.env.FAKE_QTASKDO_PORT;
+    await removeDirWhenReleased(dir);
+  }
+});
+
+test('autoStart=false 时不会自作主张拉起 sidecar', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-noauto-'));
+  await mkdir(join(dir, 'runtime', 'src'), { recursive: true });
+  await writeFile(join(dir, 'runtime', 'src', 'main.ts'), FAKE_QTASKDO_MAIN);
+  const port = await freePort();
+  const plugin = createPluginContext();
+  process.env.FAKE_QTASKDO_PORT = String(port);
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(port)}`,
+      runtimeDir: join(dir, 'runtime'),
+      dataDir: join(dir, 'userdata'),
+      autoStart: false,
+      requestTimeoutMs: 3000,
+    });
+
+    await new Promise((r) => setTimeout(r, 1500));
+    const res = await fetch(`http://127.0.0.1:${String(port)}/api/status`).catch(() => null);
+    assert.equal(res, null, 'autoStart=false 时不该启动任何进程');
+  } finally {
+    plugin.dispose();
+    delete process.env.FAKE_QTASKDO_PORT;
+    await removeDirWhenReleased(dir);
+  }
+});
