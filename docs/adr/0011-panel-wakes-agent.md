@@ -61,6 +61,29 @@ await sessionController.prompt({
 如果将来真要让 agent 提交，必须先给那个会话 `setApprovalPolicy(session, 'ask')`
 并确认有 answerer 接管——但这不是现在的目标。
 
+## 不收紧作业会话的工具
+
+一开始想过注册一个只含「读题 + 存草稿」的专用预设，把 `pwsh` / `write` 砍掉，
+避免 agent 去翻源码而不是答题。**这个想法被否掉了。**
+
+原因：作业里有一类是**实验作业**——要真的跑脚本、处理文件、做图像处理、生成报告。
+砍掉工具，这类作业就直接做不了。用「防跑偏」的收益换掉「实验作业不可用」，
+是明显的亏本买卖。
+
+所以 `agentPreset` 默认为空，作业会话拿到完整工具集。
+「agent 过度研究」用 prompt 约束解决（明确写「不需要操作电脑的作业，不要翻源码或建临时脚本」），
+不用砍工具解决。真想收紧时才配 `agentPreset`。
+
+## 一个真实的坑：prompt 的 signal 参数
+
+`sessionController.prompt(request, signal)` 的第二个参数是**必需**的 AbortSignal，
+源码第一行就是 `signal.throwIfAborted()`。只传 request 会抛
+`Cannot read properties of undefined (reading 'throwIfAborted')`。
+
+这个错误的位置很迷惑：会话**已经建好了**，才在 prompt 阶段炸，所以表现为
+`agent-prompt-failed` 并带着 `sessionId`，看起来像是 prompt 内容有问题。
+传 `AbortSignal.timeout(ms)` 即可。注意 `create(request)` 只收一个参数，不需要 signal。
+
 ## 后果
 
 - 点「交给 agent 作答」会新建一个会话，用户能在会话列表里看到它边做边存草稿。

@@ -52,6 +52,17 @@ Client 改动支持 HMR；**Host `index.js` 改动需要重启 DSH** 才生效�
 | `requestTimeoutMs` | `120000` | HTTP 请求超时（也用作创建会话的超时） |
 | `httpPassword` | 空 | 可改用环境变量 `QTASKDO_HTTP_PASSWORD` |
 | `workspaceId` | 空 | 「交给 agent 作答」时新会话所属工作区；留空按 `qtaskdoDir` 解析 |
+| `agentPreset` | 空 | 作业会话的 agent 预设；**留空用默认预设**，保留全部工具 |
+
+### 为什么不收紧作业会话的工具
+
+作业里有一类是**实验作业**：要真的跑脚本、处理文件、做图像处理、生成报告。
+把 `pwsh` / `write` 砍掉，这类作业就直接做不了。
+
+所以 `agentPreset` 默认为空，作业会话拿到的是完整工具集。
+代价是 agent 可能「过度研究」——比如去翻 qtaskdo 源码而不是直接答题。
+这一点靠 prompt 约束（明确写「不需要操作电脑的作业，不要翻源码或建临时脚本」），
+不靠砍工具。真想收紧时才配 `agentPreset`。
 
 ### sidecar 生命周期
 

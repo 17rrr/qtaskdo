@@ -85,6 +85,7 @@ export const Config = z === null
       requestTimeoutMs: z.natural().min(1000).default(120000).description('单次请求超时（毫秒）'),
       httpPassword: z.string().default('').description('qtaskdo 的 HTTP_PASSWORD；留空表示未设置'),
       workspaceId: z.string().default('').description('「交给 agent 作答」时新会话所属工作区 id；留空按 qtaskdoDir 分组'),
+      agentPreset: z.string().default('').description('作业会话的 agent 预设 id；留空用默认预设（保留全部工具，实验作业需要操作电脑）'),
     });
 
 function configOf(ctx, config) {
@@ -97,6 +98,14 @@ function configOf(ctx, config) {
     httpPassword: raw.httpPassword ? String(raw.httpPassword) : (process.env.QTASKDO_HTTP_PASSWORD || ''),
     /** 「交给 agent 作答」时把新会话挂到哪个工作区；空则按 qtaskdoDir 分组 */
     workspaceId: raw.workspaceId ? String(raw.workspaceId) : '',
+    /**
+     * 作业会话用的 agent 预设 id。
+     *
+     * 默认留空 = 用 DSH 默认预设（工具齐全）。不要默认收紧工具：实验作业
+     * 需要真的操作电脑（跑脚本、处理文件），砍掉工具会直接废掉那类作业。
+     * 只有明确想让作业会话只用固定工具集时才配它。
+     */
+    agentPreset: raw.agentPreset ? String(raw.agentPreset) : '',
   };
 }
 
@@ -486,17 +495,28 @@ function registerAgentRoute(ctx, cfg, sidecar) {
           const prompt = [
             '请完成这份学习通作业（qtaskdo 作业 ID：' + String(assignmentId) + '）。',
             '',
+            '题目已经取好在下面，不必再调 qtaskdo_get_questions 查一遍：',
+            '',
             questionsBlock === '' ? '（题目为空，请先用 qtaskdo_get_questions 读取。）' : questionsBlock,
             '',
-            '步骤：',
-            '1. 逐题作答，注意题型与选项格式（单选 A，多选 A,C，判断 对/错）。',
-            '2. 用 qtaskdo_save_draft 把答案保存为学习通草稿。',
-            '3. 不要尝试正式提交：正式提交只能由用户在作业面板里二次确认。',
+            '要求：',
+            '1. 直接逐题作答。题型格式：单选写字母（A），多选写字母逗号分隔（A,C），判断写 对/错，',
+            '   简答/填空写答案正文。',
+            '2. 答完调用 `qtaskdo_save_draft` 保存为学习通草稿，answers 数组每项形如',
+            '   { questionId: <题目的 externalId>, index: <题号>, answer: "<答案>" }。',
+            '3. 如果这是实验作业、需要真的操作电脑（跑脚本、处理文件、做图），就去做——',
+            '   产物放到作业要求的路径，再在答案里写清楚你做了什么、结果在哪。',
+            '   不需要操作电脑的作业，不要为了研究工具而翻 qtaskdo 源码或建临时脚本。',
+            '4. 不要尝试正式提交——正式提交只能由用户在作业面板里二次确认。',
+            '5. 完成后简短说明每题答案要点，以及（如适用）产出的文件路径。',
           ].join('\n');
 
           // 会话要落到 qtaskdo 这个工作区分组下，否则会掉进 Ungrouped。
           // 传 workspaceId 时 Host 会自动 attachSession；拿不到才退回 cwd。
           const target = await resolveSessionTarget(ctx, cfg);
+          // 默认不指定预设：作业可能要求操控电脑（实验作业），限制工具会直接废掉那类作业。
+          // 只有用户显式配了 agentPreset 才用。
+          if (cfg.agentPreset) target.agentPreset = cfg.agentPreset;
           const created = await withTimeout(
             sessionController.create(target),
             cfg.requestTimeoutMs,

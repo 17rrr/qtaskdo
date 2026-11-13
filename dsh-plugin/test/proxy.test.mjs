@@ -707,3 +707,109 @@ test('prompt 必须带 AbortSignal 参数（否则内部 throwIfAborted 会炸�
     await stub.close();
   }
 });
+
+test('默认不指定 agentPreset，保留全部工具（实验作业要操作电脑）', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const created = [];
+  plugin.ctx.get = (name) => {
+    if (name === 'sessionController') {
+      return {
+        async create(request) { created.push(request); return { sessionId: 'sess-full' }; },
+        async prompt() { return { accepted: true }; },
+      };
+    }
+    return undefined;
+  };
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: 'D:/project/qtaskdo',
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 21 }),
+    });
+    assert.equal(result.status, 200);
+    assert.equal('agentPreset' in created[0], false, '默认不传预设，保住全部工具');
+  } finally {
+    plugin.dispose();
+    await stub.close();
+  }
+});
+
+test('显式配了 agentPreset 才传给会话', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const created = [];
+  plugin.ctx.get = (name) => {
+    if (name === 'sessionController') {
+      return {
+        async create(request) { created.push(request); return { sessionId: 'sess-p' }; },
+        async prompt() { return { accepted: true }; },
+      };
+    }
+    return undefined;
+  };
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: 'D:/project/qtaskdo',
+      autoStart: false,
+      requestTimeoutMs: 10000,
+      agentPreset: 'minimal',
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 22 }),
+    });
+    assert.equal(result.status, 200);
+    assert.equal(created[0].agentPreset, 'minimal');
+  } finally {
+    plugin.dispose();
+    await stub.close();
+  }
+});
+
+test('prompt 明确允许实验作业操作电脑', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const prompts = [];
+  plugin.ctx.get = (name) => {
+    if (name === 'sessionController') {
+      return {
+        async create() { return { sessionId: 'sess-lab' }; },
+        async prompt(request) { prompts.push(request); return { accepted: true }; },
+      };
+    }
+    return undefined;
+  };
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: 'D:/project/qtaskdo',
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 23 }),
+    });
+    const text = prompts[0].content[0].text;
+    assert.match(text, /实验作业/, '要明确允许实验作业操作电脑');
+    assert.match(text, /操作电脑/, '要写清楚可以真的动手');
+    // 但正式提交的边界不能松
+    assert.match(text, /不要尝试正式提交/);
+  } finally {
+    plugin.dispose();
+    await stub.close();
+  }
+});
