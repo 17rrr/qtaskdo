@@ -48,3 +48,8 @@ shot*.mjs
 
 # 从别处导出的排障/对话记录，可能含明文凭据，禁止入仓
 排查节点*.md
+
+
+# 作业会话的工作目录。用 `dsh plugin add` 装的是符号链接时，这里会落在源码树内，
+# 所以必须忽略；正式安装时它在 profile 的 node_modules 下，本来就不在仓库里。
+dsh-plugin/homework/

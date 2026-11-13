@@ -110,11 +110,25 @@ Issues live as GitHub Issues in this repo...
 它拿到的是「你是这个私有仓库的维护者」这套身份，自然会去维护仓库。
 **这不是 prompt 能压住的**——那是它在第一次思考之前就看到的东西。
 
-所以作业会话现在跑在 `<qtaskdoDir>/data/homework`：
+所以作业会话现在跑在**插件安装目录下的 `homework/`**：
+`~/.dsh/profiles/<profile>/node_modules/qtaskdo-dsh-plugin/homework/`。
 
-- 没有 `AGENTS.md`、没有开发 skill，agent 只会看到「这是一份作业」；
-- 实验作业的产物有地方放，且 `data/` 在 `.gitignore` 里，不会误入版本库；
-- 要换位置配 `homeworkDir`。
+用插件安装目录而不是源码目录，是为了**对别人也成立**：别人装完插件，那个目录
+天然没有 `.git`、没有 `AGENTS.md`、没有开发 skill，也不受开发者仓库布局影响。
+
+**只换目录还不够。** DSH 判断项目根是「从 cwd 向上找 `.git`」，再把根到 cwd
+整条链上的 `AGENTS.md` 读进上下文（`findProjectRoot` + `ancestorChain`）。
+实测三种情况：
+
+```
+cwd = qtaskdo/data/homework          项目根 = D:\project\qtaskdo   ← 污染
+cwd = qtaskdo/dsh-plugin/homework    项目根 = D:\project\qtaskdo   ← 还是污染
+cwd = 任意目录 + .git 标记            项目根 = 该目录本身            ← 干净
+```
+
+所以插件会在作业目录里放一个**空的 `.git` 目录**当标记，把项目根钉住。
+那不是真仓库，只是个标记。实验作业的产物落在同一目录；要换位置配 `homeworkDir`
+（标记会自动创建）。
 
 工作区分组仍尽量挂到那个目录上（传 `workspaceId` 才会 `attachSession`），
 解析不到就退回 `cwd`。

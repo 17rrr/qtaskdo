@@ -53,13 +53,12 @@ Client 改动支持 HMR；**Host `index.js` 改动需要重启 DSH** 才生效�
 | `httpPassword` | 空 | 可改用环境变量 `QTASKDO_HTTP_PASSWORD` |
 | `workspaceId` | 空 | 「交给 agent 作答」时新会话所属工作区；留空按作业目录解析 |
 | `agentPreset` | 空 | 作业会话的 agent 预设；**留空用默认预设**，保留全部工具 |
-| `homeworkDir` | `<qtaskdoDir>/data/homework` | 作业会话的工作目录；**不要指向 qtaskdo 源码目录** |
+| `homeworkDir` | `<插件安装目录>/homework` | 作业会话的工作目录；**不要指向 qtaskdo 源码目录** |
 
 ### 路径不写死，换电脑不用改配置
 
-`qtaskdoDir` 与 `homeworkDir` 都从插件自身位置推导：插件装在 `<qtaskdo>/dsh-plugin`，
-`dsh plugin add` 装的是符号链接，Node 把 `import.meta.url` 解析到真实路径，
-所以父目录就是 qtaskdo 源码目录。
+`qtaskdoDir` 与 `homeworkDir` 都从插件自身位置推导（`import.meta.url`）：
+`dsh plugin add` 装的是符号链接，Node 把它解析到真实路径。
 
 换盘符（`D:` → `E:`）、换用户名、把项目挪到别处，`cordis.patch.yml` 都不用动。
 只有把插件目录从 qtaskdo 里拆出去单独放时，才需要显式配 `qtaskdoDir`。
@@ -68,16 +67,37 @@ Client 改动支持 HMR；**Host `index.js` 改动需要重启 DSH** 才生效�
 
 ### 作业会话的工作目录
 
-点「交给 agent 作答」时，新会话的工作目录是 `<qtaskdoDir>/data/homework`，
-**不是 qtaskdo 源码目录**。
+点「交给 agent 作答」时，新会话的工作目录是**插件安装目录下的 `homework/`**：
 
-这一点踩过坑：最初 `cwd` 设成了 `D:\project\qtaskdo`，结果 agent 一启动就被注入
-本仓库的 `AGENTS.md`（「Private project repository」）和整套开发 skill，
-于是它把自己当成仓库维护者——翻源码、写临时脚本、跑 codegraph，就是不做作业。
-prompt 压不住这个，那是它启动时看到的身份。
+```
+~/.dsh/profiles/<profile>/node_modules/qtaskdo-dsh-plugin/homework/
+```
 
-现在作业会话跑在独立目录里：没有项目指令污染，实验作业的产物也有地方放
-（`data/` 在 `.gitignore` 里，不会误入版本库）。要换位置就配 `homeworkDir`。
+**不是** qtaskdo 源码目录。这一点踩过坑：最初 `cwd` 设成了 `D:\project\qtaskdo`，
+结果 agent 一启动就被注入本仓库的 `AGENTS.md`（「Private project repository」）
+和整套开发 skill，于是它把自己当成仓库维护者——翻源码、写临时脚本、跑 codegraph，
+就是不做作业。prompt 压不住这个，那是它启动时看到的身份。
+
+用**插件安装目录**而不是源码目录的好处是**对别人也成立**：别人装完插件，那个目录
+天然没有 `.git`、没有 `AGENTS.md`、没有开发 skill，也不受开发者仓库布局影响。
+
+#### 那个 `.git` 目录是干什么的
+
+DSH 判断「项目根」是**从 cwd 向上找 `.git`**，再把项目根到 cwd 整条链上的
+`AGENTS.md` / `CLAUDE.md` 全部读进上下文
+（`@deepseek-ai/dsh-agent-instructions` 的 `findProjectRoot` + `ancestorChain`）。
+
+所以只换目录**不够**——向上仍可能碰到别的 `.git`。插件会在作业目录里放一个
+**空的 `.git` 目录**当标记，把项目根钉在这里，向上遍历到此为止。实测：
+
+```
+cwd = qtaskdo/data/homework          项目根 = D:\project\qtaskdo   ← 污染
+cwd = qtaskdo/dsh-plugin/homework    项目根 = D:\project\qtaskdo   ← 还是污染
+cwd = 任意目录 + .git 标记            项目根 = 该目录本身            ← 干净
+```
+
+那不是真的 git 仓库，只是个标记，别在里面跑 git 命令。
+实验作业的产物就落在这个目录下；要换位置就配 `homeworkDir`（标记会自动创建）。
 
 ### 为什么不收紧作业会话的工具
 

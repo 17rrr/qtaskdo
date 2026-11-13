@@ -605,26 +605,48 @@ function registerAgentRoute(ctx, cfg, sidecar) {
 /**
  * 作业会话的工作目录。
  *
- * **不能用 qtaskdoDir。** 那是 qtaskdo 自己的源码仓库，里面有 `AGENTS.md`
- * （写着「Private project repository」）和一整套开发 skill。agent 一进去就会被
- * 注入这些内容，然后把自己当成这个仓库的维护者：翻源码、写临时脚本、跑 codegraph，
- * 而不是去做作业。这不是 prompt 能压住的——那是它启动时看到的身份。
+ * **不能用 qtaskdoDir，也不能用插件的源码目录。** 两者都在开发者的项目仓库里，
+ * 有 `AGENTS.md`（写着「Private project repository」）和一整套开发 skill。
+ * agent 一进去就会被注入这些，然后把自己当成仓库维护者：翻源码、写临时脚本、
+ * 跑 codegraph，而不是去做作业。这不是 prompt 能压住的——那是它启动时看到的身份。
  *
- * 所以作业会话跑在独立的作业目录里：既没有项目指令污染，也是实验作业
- * 应该放产物的位置。
+ * 所以放在**插件安装后的目录**里（`import.meta.url` 的真实路径），
+ * 也就是 profile 的 `node_modules/qtaskdo-dsh-plugin/homework/`：
+ *
+ *   - 别人装完插件，那个目录天然没有 `.git`、没有 `AGENTS.md`、没有开发 skill；
+ *   - 不受开发者仓库布局影响，也不污染源码树；
+ *   - 位置可推导，换电脑不用改配置。
+ *
+ * **只换目录还不够。** DSH 判断项目根是「从 cwd 向上找 `.git`」，再把根到 cwd
+ * 整条链上的 `AGENTS.md` 都读进上下文。插件装在 profile 下，向上可能碰到别的
+ * `.git`。所以还要在作业目录里放一个 `.git` 标记把项目根钉住——见 ensureHomeworkDir。
  */
 function homeworkDirOf(cfg) {
   if (cfg.homeworkDir) return cfg.homeworkDir;
-  // 默认放在 qtaskdo 的 data 下而不是旁边：data/ 已经在 .gitignore 里，
-  // 产物不会误入版本库。
-  const base = cfg.qtaskdoDir || '';
-  return base ? join(base, 'data', 'homework') : join(process.cwd(), 'qtaskdo-homework');
+  return join(pluginDirOf(), 'homework');
 }
 
-/** 确保作业目录存在；失败就让调用方看到真实错误，而不是后面莫名其妙的 ENOENT。 */
+/** 插件安装后的真实目录（`dsh plugin add` 装的是符号链接，这里会解析到真实路径）。 */
+function pluginDirOf() {
+  try {
+    return dirname(fileURLToPath(import.meta.url));
+  } catch {
+    return process.cwd();
+  }
+}
+
+/**
+ * 确保作业目录存在，并把它变成自己的项目根。
+ *
+ * 那个 `.git` 是**标记**，不是真的仓库：DSH 用 `.git` 判断项目根，
+ * 有了它，向上遍历就停在作业目录，不会读到上层仓库的 `AGENTS.md`。
+ * 用目录而不是文件，是因为目录在 Windows 上不需要额外权限、也不会被 git 当成子模块。
+ */
 async function ensureHomeworkDir(cfg) {
   const dir = homeworkDirOf(cfg);
   await mkdir(dir, { recursive: true });
+  // 目录已存在时 mkdir 不会抛错，正好用于幂等创建标记。
+  await mkdir(join(dir, '.git'), { recursive: true });
   return dir;
 }
 

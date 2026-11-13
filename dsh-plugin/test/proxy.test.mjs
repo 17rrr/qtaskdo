@@ -850,7 +850,7 @@ test('作业会话的工作目录绝不能是 qtaskdo 源码目录', async () =>
     // 源码目录里有 AGENTS.md（"Private project repository"）+ 开发 skill，
     // agent 一进去就以为自己是仓库维护者。这是真实发生过的 bug。
     assert.ok(!/^[A-Za-z]:[\\/]project[\\/]qtaskdo$/i.test(cwd), '不能等于 qtaskdoDir 本身: ' + cwd);
-    assert.match(cwd.replace(/\\/g, '/'), /\/data\/homework$/, '应落在 data/homework: ' + cwd);
+    assert.match(cwd.replace(/\\/g, '/'), /\/dsh-plugin\/homework$/, '应落在插件目录的 homework 下: ' + cwd);
   } finally {
     plugin.dispose();
     await stub.close();
@@ -916,4 +916,51 @@ test('qtaskdoDir 从插件自身位置推导，换电脑不用改配置', async 
   const { fileURLToPath } = await import('node:url');
   const pluginDir = dirname(fileURLToPath(new URL('../index.js', import.meta.url)));
   assert.match(pluginDir.replace(/\\/g, '/'), /\/dsh-plugin$/);
+});
+
+test('作业目录必须自成一个项目根，否则会读到 qtaskdo 的 AGENTS.md', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const created = [];
+  plugin.ctx.get = (name) => {
+    if (name === 'sessionController') {
+      return {
+        async create(request) { created.push(request); return { sessionId: 'sess-root' }; },
+        async prompt() { return { accepted: true }; },
+      };
+    }
+    return undefined;
+  };
+
+  const dir = join(tmpdir(), 'qtaskdo-root-' + String(Date.now()));
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: 'D:/project/qtaskdo',
+      homeworkDir: dir,
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 41 }),
+    });
+
+    // 复刻 DSH 的 findProjectRoot：向上找 .git
+    const { existsSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    let root = created[0].cwd;
+    for (;;) {
+      if (existsSync(join(root, '.git'))) break;
+      const parent = resolve(join(root, '..'));
+      if (parent === root) break;
+      root = parent;
+    }
+    assert.equal(resolve(root), resolve(dir), '项目根必须停在作业目录，不能跑到 qtaskdo 上');
+  } finally {
+    plugin.dispose();
+    await stub.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
