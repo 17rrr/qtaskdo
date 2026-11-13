@@ -47,13 +47,24 @@ Client 改动支持 HMR；**Host `index.js` 改动需要重启 DSH** 才生效�
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `baseUrl` | `http://127.0.0.1:8787` | qtaskdo HTTP 地址 |
-| `qtaskdoDir` | `D:/project/qtaskdo` | `autoStart=true` 时启动 qtaskdo 的目录 |
+| `qtaskdoDir` | **自动推导** | `autoStart=true` 时启动 qtaskdo 的目录；留空则从插件自身位置推导（插件在 `<qtaskdo>/dsh-plugin`） |
 | `autoStart` | `true` | 8787 不在跑时由插件启动 qtaskdo |
 | `requestTimeoutMs` | `120000` | HTTP 请求超时（也用作创建会话的超时） |
 | `httpPassword` | 空 | 可改用环境变量 `QTASKDO_HTTP_PASSWORD` |
-| `workspaceId` | 空 | 「交给 agent 作答」时新会话所属工作区；留空按 `qtaskdoDir` 解析 |
+| `workspaceId` | 空 | 「交给 agent 作答」时新会话所属工作区；留空按作业目录解析 |
 | `agentPreset` | 空 | 作业会话的 agent 预设；**留空用默认预设**，保留全部工具 |
 | `homeworkDir` | `<qtaskdoDir>/data/homework` | 作业会话的工作目录；**不要指向 qtaskdo 源码目录** |
+
+### 路径不写死，换电脑不用改配置
+
+`qtaskdoDir` 与 `homeworkDir` 都从插件自身位置推导：插件装在 `<qtaskdo>/dsh-plugin`，
+`dsh plugin add` 装的是符号链接，Node 把 `import.meta.url` 解析到真实路径，
+所以父目录就是 qtaskdo 源码目录。
+
+换盘符（`D:` → `E:`）、换用户名、把项目挪到别处，`cordis.patch.yml` 都不用动。
+只有把插件目录从 qtaskdo 里拆出去单独放时，才需要显式配 `qtaskdoDir`。
+
+完整迁移清单见 [../docs/migrating-to-another-machine.md](../docs/migrating-to-another-machine.md)。
 
 ### 作业会话的工作目录
 

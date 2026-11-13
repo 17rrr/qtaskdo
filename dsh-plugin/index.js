@@ -16,7 +16,8 @@ import { spawn } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8787';
 const ROUTE_PREFIX = '/qtaskdo-plugin/api';
@@ -90,11 +91,31 @@ export const Config = z === null
       homeworkDir: z.string().default('').description('作业会话的工作目录；留空用 <qtaskdoDir>/data/homework。不要指向 qtaskdo 源码目录'),
     });
 
+/**
+ * 从插件自身位置推导 qtaskdo 源码目录。
+ *
+ * 插件装在 `<qtaskdo>/dsh-plugin`，而 `dsh plugin add` 装的是符号链接——
+ * Node 会把 `import.meta.url` 解析到**真实路径**，所以这里拿到的是
+ * `D:\project\qtaskdo\dsh-plugin\index.js`，父目录的父目录就是源码目录。
+ *
+ * 为什么要推导而不是写死：换电脑后盘符/路径都会变，写死的 `D:/project/qtaskdo`
+ * 会让 autoStart 直接失效，而用户不会想到要去改插件配置。
+ */
+function deriveQtaskdoDir() {
+  try {
+    return dirname(dirname(fileURLToPath(import.meta.url)));
+  } catch {
+    return '';
+  }
+}
+
 function configOf(ctx, config) {
   const raw = config && typeof config === 'object' ? config : {};
+  // 配置优先，其次从插件位置推导。这样换电脑不用改配置。
+  const qtaskdoDir = raw.qtaskdoDir ? String(raw.qtaskdoDir) : deriveQtaskdoDir();
   return {
     baseUrl: String(raw.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, ''),
-    qtaskdoDir: raw.qtaskdoDir ? String(raw.qtaskdoDir) : '',
+    qtaskdoDir,
     autoStart: raw.autoStart !== false,
     requestTimeoutMs: Number.isFinite(Number(raw.requestTimeoutMs)) ? Number(raw.requestTimeoutMs) : 120000,
     httpPassword: raw.httpPassword ? String(raw.httpPassword) : (process.env.QTASKDO_HTTP_PASSWORD || ''),

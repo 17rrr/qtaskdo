@@ -43,6 +43,10 @@ assignments
 - Node.js 24 或更高（开发环境用 v26.7.0 验证）
 - 无运行时第三方依赖：SQLite、HTTP 客户端、测试框架都由 Node 内置模块提供。
 
+**换电脑 / 迁移到另一台机器**：见 [docs/migrating-to-another-machine.md](docs/migrating-to-another-machine.md)。
+代码自包含（clone 就能跑），但 `.env` 与 `data/` 不进 git 要手动带，插件要重新 `plugin add`。
+插件配置里的路径都是从插件自身位置推导的，换盘符不用改配置。
+
 ## 快速开始
 
 1. 安装依赖（仅开发依赖）：

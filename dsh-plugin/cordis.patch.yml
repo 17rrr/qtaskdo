@@ -1,17 +1,21 @@
 # qtaskdo DSH 插件：Host 工具 + Web UI 作业面板。
 # 使用本机 qtaskdo 作为 sidecar（默认复用 8787 上已在运行的服务）。
+#
+# 这里刻意不写任何绝对路径：qtaskdoDir 与 homeworkDir 都从插件自身位置推导
+# （插件装在 <qtaskdo>/dsh-plugin，所以父目录就是 qtaskdo 源码目录）。
+# 换电脑、换盘符、把项目挪到别处，都不需要改这个文件。
+#
+# 只有下面这些情况才需要显式覆盖：
+#   - 把插件目录从 qtaskdo 里拆出去单独放
+#   - 想换作业产物目录（homeworkDir）
 - insert:
     - id: qtaskdo-dsh-plugin
       name: 'qtaskdo-dsh-plugin'
       config:
         baseUrl: 'http://127.0.0.1:8787'
-        qtaskdoDir: 'D:/project/qtaskdo'
         autoStart: true
         requestTimeoutMs: 120000
         httpPassword: ''
-        # 作业会话的工作目录。必须是干净目录：如果指向 qtaskdo 源码目录，
-        # agent 会被注入本仓库的 AGENTS.md 和开发 skill，把自己当成仓库维护者。
-        homeworkDir: 'D:/project/qtaskdo/data/homework'
         # 作业会话默认用 DSH 默认预设（工具齐全）。不要收紧：
         # 实验作业需要真的操作电脑（跑脚本、处理文件），砍掉工具会废掉那类作业。
         agentPreset: ''

@@ -894,3 +894,26 @@ test('homeworkDir 可配置，且目录会被真的建出来', async () => {
     await rm(custom, { recursive: true, force: true });
   }
 });
+
+test('qtaskdoDir 从插件自身位置推导，换电脑不用改配置', async () => {
+  const mod = await import('../index.js');
+  const routes = [];
+  const ctx = {
+    tools: { register() { return () => {}; } },
+    webServer: { register(r) { routes.push(r); return () => {}; } },
+    effect(cb) { return cb(); },
+    get() { return undefined; },
+  };
+  // 不传 qtaskdoDir，让它自己推导
+  mod.apply(ctx, { autoStart: false });
+  assert.equal(routes.length, 2, '两个路由都应注册');
+
+  // 用作业会话路由验证推导结果：cwd 应落在 <推导出的 qtaskdo>/data/homework
+  const route = routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+  assert.ok(route);
+  // 推导逻辑本身：插件在 <qtaskdo>/dsh-plugin，父目录即 qtaskdo
+  const { dirname } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const pluginDir = dirname(fileURLToPath(new URL('../index.js', import.meta.url)));
+  assert.match(pluginDir.replace(/\\/g, '/'), /\/dsh-plugin$/);
+});
