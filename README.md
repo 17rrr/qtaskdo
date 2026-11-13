@@ -236,19 +236,45 @@ curl -s http://127.0.0.1:8787/api/assignments/12/questions
 
 面板提供：
 
+- 首次使用的账号配置引导（没填过账号时就是首屏），以及可随时修改的账号设置卡
 - 作业列表，按截止时间排序；按状态 / 关键字筛选
 - 一键完成、忽略、编辑（标题 / 详情 / 截止时间 / 优先级）、删除
+- 多选批量：标记完成 / 忽略 / 删除本地记录（只改本地，学习通不受影响）
+- 立即同步，不等 30 分钟轮询
 - 学习通来源可追溯：课程名、平台状态摘要、作业链接
-- 运行状态：学习通登录状态、账号来源、服务时间、最近错误
+- 运行状态：学习通登录状态（含失败原因）、账号来源、服务时间、最近错误
+- 重新登录：清掉登录失败冷却并重建会话
+
+**账号存放**：面板填的账号密码写在本机 `data/settings.json`（明文 JSON，原子替换，
+落盘后收紧为仅本人可读）。密码永不出现在任何 API 响应、日志或数据库里，
+面板只显示脱敏账号（`197*****836`）。
 
 **安全**：默认只监听 `127.0.0.1`。要外网访问必须设 `HTTP_HOST` 与 `HTTP_PASSWORD`，否则拒绝启动。
 口令通过 `Authorization: Bearer` 头传递，存在浏览器 sessionStorage，关闭标签页即失效。
 静态资源本身不含任何作业数据，所有数据都在需要口令的 `/api/*` 后面。
 
+## HTTP API
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/status` | 运行状态：登录状态、账号来源、最近错误 |
+| `GET /api/assignments` | 作业列表（`status` / `keyword` / `limit`） |
+| `GET /api/assignments/:id` | 单条作业 |
+| `PATCH /api/assignments/:id` | 改标题 / 详情 / 截止时间 / 优先级 |
+| `DELETE /api/assignments/:id` | 删除本地记录 |
+| `POST /api/assignments/batch` | 批量 `done` / `dismiss` / `delete`（上限 200 条，逐条回报） |
+| `GET /api/assignments/:id/questions` | 只读取题，不写学习通 |
+| `POST /api/assignments/:id/draft` | 保存草稿（`confirm=true`，`tempSave=true`） |
+| `POST /api/assignments/:id/submit` | 正式提交（`confirm=true`，不可撤回） |
+| `POST /api/sync` | 立即同步一轮；未配置账号返回 409 |
+| `GET /api/settings` | 账号设置视图（只回脱敏账号，永不回密码） |
+| `PUT /api/settings` | 保存账号；`.env` 已配置时返回 400 |
+
 ## 隐私
 
 学习通作业会保存标题、课程名、状态、截止时间与作业详情链接；完整页面只在内存中解析，不落库。
-学习通 Cookie 只从 `.env` 读取，不写入数据库，也不会出现在日志里。
+面板填写的学习通账号密码只写在 `data/settings.json`（仅本人可读），不写入数据库，
+也不会出现在日志、`/api/status` 的最近错误或任何 API 响应里。`.env` 里的凭据同样只读自环境变量。
 正式提交会把答案写入学习通，这是用户在面板二次确认后才发生的写操作；提交内容不会额外写入本地数据库。
 
 ## 从旧版本升级

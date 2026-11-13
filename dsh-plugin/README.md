@@ -1,12 +1,37 @@
 # qtaskdo DSH 插件
 
-在 DSH 内使用 qtaskdo 的学习通作业能力：作业列表、详情、取题、保存草稿和人工确认提交。
+在 DSH 内使用 qtaskdo 的学习通作业能力：填学习通账号、同步作业、取题交给 agent 作答、
+保存草稿，以及人工确认后正式提交。
 
-- Host 插件注册 4 个 agent 工具：`qtaskdo_status`、`qtaskdo_list_assignments`、`qtaskdo_get_questions`、`qtaskdo_save_draft`。
-- Client 插件在左侧栏增加「作业」面板：左侧待处理作业，右侧作业详情。
-- 详情页可手工作答或生成 AI 草稿；保存草稿不会正式提交。
-- 正式提交只存在于右侧详情页的两次确认流程，且需要点击「确认提交」；agent 没有提交工具。
-- qtaskdo 作为独立 sidecar，通过 `baseUrl`（默认 `http://127.0.0.1:8787`）访问。
+qtaskdo 的定位是 **AI agent 与学习通之间的通信层**（对标 `gh` CLI 之于 GitHub）：
+它不持有任何模型密钥，答案由 agent 生成，qtaskdo 只负责连学习通、存本地作业、
+把答案写回草稿或提交。
+
+## 组成
+
+- **Host 插件**（`index.js`）注册 5 个 agent 工具，并提供同源代理与「唤醒 agent」路由。
+- **Client 插件**（`client.js`）在左侧栏加「作业」面板：账号设置、状态、作业列表、详情。
+- **qtaskdo sidecar**：独立进程，通过 `baseUrl`（默认 `http://127.0.0.1:8787`）访问。
+
+### agent 工具
+
+| 工具 | 作用 |
+|---|---|
+| `qtaskdo_status` | 查看是否在线、学习通登录状态、账号来源、最近错误 |
+| `qtaskdo_list_assignments` | 列出作业（默认只列 pending） |
+| `qtaskdo_get_questions` | 只读取题，不调用模型、不写学习通 |
+| `qtaskdo_sync` | 立即触发一轮同步 |
+| `qtaskdo_save_draft` | 把答案保存为学习通草稿（`tempSave=true`） |
+
+### 面板
+
+- **首次配置引导**：没填过账号时，面板首屏就是账号密码表单。
+- **账号设置卡**：已配置时显示脱敏账号与来源；`.env` 里有账号时只读。
+- **状态条**：学习通登录状态（未配置 / 未验证 / 已登录 / 账号或密码错误 / 需要验证码 / 网络不通）。
+- **立即同步**：不等 30 分钟轮询。
+- **批量操作**：多选后标记完成 / 忽略 / 删除本地记录。
+- **交给 agent 作答**：新建一个会话，把题目和作业 ID 一起投给它，用户在会话列表里
+  能看到它逐题作答并保存草稿。
 
 ## 安装
 
@@ -14,7 +39,8 @@
 dsh plugin --profile desktop add D:\project\qtaskdo\dsh-plugin
 ```
 
-安装后 DSH profile 的 `dsh.profile.bundles` 会自动加入 `qtaskdo-dsh-plugin`；Client 改动支持 HMR，Host `index.js` 改动需要重启 DSH 后生效。
+安装后 profile 的 `dsh.profile.bundles` 会自动加入 `qtaskdo-dsh-plugin`。
+Client 改动支持 HMR；**Host `index.js` 改动需要重启 DSH** 才生效。
 
 ## 配置
 
@@ -22,18 +48,35 @@ dsh plugin --profile desktop add D:\project\qtaskdo\dsh-plugin
 |---|---|---|
 | `baseUrl` | `http://127.0.0.1:8787` | qtaskdo HTTP 地址 |
 | `qtaskdoDir` | `D:/project/qtaskdo` | `autoStart=true` 时启动 qtaskdo 的目录 |
-| `autoStart` | `true` | 8787 不在跑时由插件启动 qtaskdo（首次打开作业面板或调用工具时） |
-| `requestTimeoutMs` | `120000` | HTTP 请求超时 |
+| `autoStart` | `true` | 8787 不在跑时由插件启动 qtaskdo |
+| `requestTimeoutMs` | `120000` | HTTP 请求超时（也用作创建会话的超时） |
 | `httpPassword` | 空 | 可改用环境变量 `QTASKDO_HTTP_PASSWORD` |
+| `workspaceId` | 空 | 「交给 agent 作答」时新会话所属工作区；留空按 `qtaskdoDir` 解析 |
+
+### sidecar 生命周期
+
+- 8787 已在跑就复用，只停止自己启动的进程。
+- 进程崩溃后按 1s / 2s / 4s / 8s / 30s 退避自动重启，最多 5 次。
+- 端口不通但进程还在（例如卡在验证码页）时，杀掉重来而不是干等超时。
+- 输出写到 `<qtaskdoDir>/data/sidecar.log`，超过 2 MiB 滚动为 `.1`；
+  启动超时时会把最近几行贴进错误信息。
 
 ## 边界
 
-- 代理放行：status、assignments 列表/详情、questions、POST answers、POST draft。
-- `POST /qtaskdo-plugin/api/assignments/:id/submit` 只接受 DSH 界面请求：必须带 `x-qtaskdo-ui: 1`，且 qtaskdo 服务端仍要求 `confirm=true`。
-- 没有 agent 提交工具；正式提交必须由用户在右侧详情页点击「正式提交」后再点击「确认提交」。
+- **正式提交只能由人做**：没有 agent 提交工具。`POST .../submit` 必须带
+  `x-qtaskdo-ui: 1`（跨站表单发不出自定义头），且 qtaskdo 服务端仍要求 `confirm=true`，
+  界面上还要在「正式提交」之后再点「确认提交」。
+- 代理白名单按风险分级：只读不需要标记；`sync` / 批量 / `PATCH` / `DELETE` / `settings`
+  需要界面标记；`submit` 也需要。
+- 学习通账号密码由 qtaskdo 保存在本机 `data/settings.json`，插件不接触明文；
+  面板只显示脱敏账号。
 
 ## 测试
 
 ```powershell
 node --test dsh-plugin/test/proxy.test.mjs
 ```
+
+覆盖：代理白名单分级、submit 需界面标记、sidecar 自动启动、日志落盘、
+被外部杀掉后自愈、「交给 agent 作答」的会话创建与 prompt 内容、
+工作区分组回退、prompt 失败时回报 sessionId。
