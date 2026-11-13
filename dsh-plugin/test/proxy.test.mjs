@@ -1,0 +1,668 @@
+/**
+ * qtaskdo DSH Host 插件 UI 代理回归测试。
+ *
+ * 真实故障：DSH 重启后 qtaskdo sidecar 不在跑，作业面板加载得到
+ * 502 {"message":"fetch failed"}。代理必须先确保 sidecar 可用；即使失败，
+ * 也要把「qtaskdo 不在运行」这种可操作的信息交给 UI，而不是裸露底层错误。
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer as createNetServer } from 'node:net';
+import { Readable } from 'node:stream';
+import { once } from 'node:events';
+import { apply, isAllowedProxyRequest } from '../index.js';
+
+const FAKE_QTASKDO_MAIN = `
+import { createServer } from 'node:http';
+
+const port = Number(process.env.FAKE_QTASKDO_PORT);
+const server = createServer((request, response) => {
+  if (request.url === '/api/status') {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ ok: true }));
+    return;
+  }
+  if (request.url && request.url.startsWith('/api/assignments')) {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ assignments: [{ id: 1, title: 'fake assignment' }] }));
+    return;
+  }
+  response.writeHead(404, { 'content-type': 'application/json' });
+  response.end(JSON.stringify({ error: 'not found' }));
+});
+
+server.listen(port, '127.0.0.1', () => {
+  process.stdout.write('fake qtaskdo ready\\n');
+});
+`;
+
+function createPluginContext() {
+  const routes = [];
+  const tools = [];
+  const disposers = [];
+  const ctx = {
+    tools: {
+      register(definition) {
+        tools.push(definition);
+        return () => {};
+      },
+    },
+    webServer: {
+      register(route) {
+        routes.push(route);
+        return () => {};
+      },
+    },
+    effect(callback) {
+      const dispose = callback();
+      if (typeof dispose === 'function') disposers.push(dispose);
+      return dispose;
+    },
+  };
+  return {
+    ctx,
+    routes,
+    tools,
+    dispose() {
+      for (const dispose of disposers.splice(0).reverse()) {
+        try { dispose(); } catch {}
+      }
+    },
+  };
+}
+
+async function freePort() {
+  const server = createNetServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  server.close();
+  await once(server, 'close');
+  return port;
+}
+
+async function removeDirWhenReleased(dir) {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    try {
+      await rm(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (error?.code !== 'EBUSY' && error?.code !== 'EPERM') throw error;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  await rm(dir, { recursive: true, force: true });
+}
+
+/**
+ * 杀掉监听指定端口的进程。
+ *
+ * Windows 用 netstat 找 PID；其他平台用 lsof。返回是否真的杀了一个。
+ * 测试里要模拟「sidecar 崩了」，用真实端口比 mock 更有说服力。
+ */
+async function killListener(port) {
+  try {
+    let pid = null;
+    if (process.platform === 'win32') {
+      const out = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8' });
+      for (const line of out.split('\n')) {
+        if (!line.includes(`:${String(port)}`) || !line.includes('LISTENING')) continue;
+        const parts = line.trim().split(/\s+/);
+        pid = Number(parts[parts.length - 1]);
+        break;
+      }
+    } else {
+      const out = execFileSync('lsof', ['-ti', `tcp:${String(port)}`, '-sTCP:LISTEN'], {
+        encoding: 'utf8',
+      });
+      pid = Number(out.trim().split('\n')[0]);
+    }
+    if (pid === null || !Number.isInteger(pid) || pid <= 0) return false;
+    process.kill(pid);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 等到端口真的没人监听，避免下一次探测命中还没死透的旧进程。 */
+async function waitPortFree(port) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const free = await new Promise((resolve) => {
+      const probe = createNetServer();
+      probe.once('error', () => resolve(false));
+      probe.listen(port, '127.0.0.1', () => {
+        probe.close(() => resolve(true));
+      });
+    });
+    if (free) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+async function invoke(route, method, path, options = {}) {
+  const chunks = options.body === undefined ? [] : [Buffer.from(options.body)];
+  const request = Readable.from(chunks);
+  request.url = path;
+  request.method = method;
+  request.headers = { accept: 'application/json', ...(options.headers || {}) };
+  let status = 0;
+  let body = '';
+  const response = {
+    writeHead(code) { status = code; },
+    end(chunk) { body = chunk ? Buffer.from(chunk).toString() : ''; },
+  };
+  await route.handler(request, response);
+  return { status, body };
+}
+
+test('UI 代理在 autoStart=true 时会拉起 qtaskdo sidecar', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-plugin-'));
+  await mkdir(join(dir, 'src'), { recursive: true });
+  await writeFile(join(dir, 'src', 'main.ts'), FAKE_QTASKDO_MAIN);
+  const port = await freePort();
+  const plugin = createPluginContext();
+  process.env.FAKE_QTASKDO_PORT = String(port);
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(port)}`,
+      qtaskdoDir: dir,
+      autoStart: true,
+      requestTimeoutMs: 10000,
+    });
+
+    const result = await invoke(plugin.routes[0], 'GET', '/qtaskdo-plugin/api/assignments?status=pending&limit=50');
+    assert.equal(result.status, 200);
+    assert.match(result.body, /fake assignment/);
+  } finally {
+    plugin.dispose();
+    delete process.env.FAKE_QTASKDO_PORT;
+    await removeDirWhenReleased(dir);
+  }
+});
+
+test('UI 代理按风险分级放行作业写接口', () => {
+  // 只读：不需要界面标记
+  assert.equal(isAllowedProxyRequest('GET', '/status', {}), true);
+  assert.equal(isAllowedProxyRequest('GET', '/assignments', {}), true);
+  assert.equal(isAllowedProxyRequest('GET', '/assignments/1', {}), true);
+  assert.equal(isAllowedProxyRequest('GET', '/assignments/1/questions', {}), true);
+  assert.equal(isAllowedProxyRequest('GET', '/settings', {}), true);
+
+  // 保存草稿：写学习通，但不需要界面标记（agent 工具也走这条）
+  assert.equal(isAllowedProxyRequest('POST', '/assignments/1/draft', {}), true);
+
+  // 界面动作：必须带 x-qtaskdo-ui，防止跨站表单伪造
+  assert.equal(isAllowedProxyRequest('POST', '/sync', {}), false);
+  assert.equal(isAllowedProxyRequest('POST', '/sync', { 'x-qtaskdo-ui': '1' }), true);
+  assert.equal(isAllowedProxyRequest('POST', '/assignments/batch', {}), false);
+  assert.equal(isAllowedProxyRequest('POST', '/assignments/batch', { 'x-qtaskdo-ui': '1' }), true);
+  assert.equal(isAllowedProxyRequest('PATCH', '/assignments/1', {}), false);
+  assert.equal(isAllowedProxyRequest('PATCH', '/assignments/1', { 'x-qtaskdo-ui': '1' }), true);
+  assert.equal(isAllowedProxyRequest('DELETE', '/assignments/1', {}), false);
+  assert.equal(isAllowedProxyRequest('DELETE', '/assignments/1', { 'x-qtaskdo-ui': '1' }), true);
+  assert.equal(isAllowedProxyRequest('PUT', '/settings', {}), false);
+  assert.equal(isAllowedProxyRequest('PUT', '/settings', { 'x-qtaskdo-ui': '1' }), true);
+
+  // 正式提交：仍然必须界面标记
+  assert.equal(isAllowedProxyRequest('POST', '/assignments/1/submit', {}), false);
+  assert.equal(isAllowedProxyRequest('POST', '/assignments/1/submit', { 'x-qtaskdo-ui': '1' }), true);
+
+  // 已删除的 AI 路由不再放行
+  assert.equal(isAllowedProxyRequest('POST', '/assignments/1/answers', { 'x-qtaskdo-ui': '1' }), false);
+
+  // 越权路径一律拒绝
+  assert.equal(isAllowedProxyRequest('GET', '/../etc/passwd', {}), false);
+  assert.equal(isAllowedProxyRequest('DELETE', '/assignments', { 'x-qtaskdo-ui': '1' }), false);
+  assert.equal(isAllowedProxyRequest('POST', '/assignments/1/questions', { 'x-qtaskdo-ui': '1' }), false);
+});
+
+test('UI 代理拒绝没有界面确认标记的正式提交', async () => {
+  const port = await freePort();
+  const plugin = createPluginContext();
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(port)}`,
+      autoStart: false,
+      requestTimeoutMs: 2000,
+    });
+
+    const result = await invoke(plugin.routes[0], 'POST', '/qtaskdo-plugin/api/assignments/1/submit', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ confirm: true, answers: [{ questionId: 'q1', index: 1, answer: 'A' }] }),
+    });
+    assert.equal(result.status, 403);
+    assert.match(result.body, /qtaskdo-proxy-forbidden/);
+  } finally {
+    plugin.dispose();
+  }
+});
+
+test('UI 代理允许带界面确认标记的正式提交', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-plugin-submit-'));
+  await mkdir(join(dir, 'src'), { recursive: true });
+  await writeFile(join(dir, 'src', 'main.ts'), FAKE_QTASKDO_MAIN);
+  const port = await freePort();
+  const plugin = createPluginContext();
+  process.env.FAKE_QTASKDO_PORT = String(port);
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(port)}`,
+      qtaskdoDir: dir,
+      autoStart: true,
+      requestTimeoutMs: 10000,
+    });
+
+    const result = await invoke(plugin.routes[0], 'POST', '/qtaskdo-plugin/api/assignments/1/submit', {
+      headers: {
+        'content-type': 'application/json',
+        'x-qtaskdo-ui': '1',
+      },
+      body: JSON.stringify({ confirm: true, answers: [{ questionId: 'q1', index: 1, answer: 'A' }] }),
+    });
+    assert.equal(result.status, 200);
+    assert.match(result.body, /assignments/);
+  } finally {
+    plugin.dispose();
+    delete process.env.FAKE_QTASKDO_PORT;
+    await removeDirWhenReleased(dir);
+  }
+});
+
+test('UI 代理在 qtaskdo 不在跑时返回可操作的错误信息', async () => {
+  const port = await freePort();
+  const plugin = createPluginContext();
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(port)}`,
+      autoStart: false,
+      requestTimeoutMs: 2000,
+    });
+
+    const result = await invoke(plugin.routes[0], 'GET', '/qtaskdo-plugin/api/assignments?status=pending&limit=50');
+    assert.equal(result.status, 502);
+    const payload = JSON.parse(result.body);
+    assert.match(payload.error.message, /qtaskdo 不在运行/);
+    assert.doesNotMatch(payload.error.message, /^fetch failed$/);
+  } finally {
+    plugin.dispose();
+  }
+});
+
+// ── sidecar 生命周期 ───────────────────────────────────────
+
+/** 一个会写日志、并且能被外部杀掉的假 sidecar。 */
+const FAKE_QTASKDO_LOGGING = `
+import { createServer } from 'node:http';
+
+const port = Number(process.env.FAKE_QTASKDO_PORT);
+process.stdout.write('fake qtaskdo booting\\n');
+const server = createServer((request, response) => {
+  if (request.url === '/api/status') {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ ok: true }));
+    return;
+  }
+  response.writeHead(404, { 'content-type': 'application/json' });
+  response.end(JSON.stringify({ error: 'not found' }));
+});
+server.listen(port, '127.0.0.1', () => {
+  process.stdout.write('fake qtaskdo ready on ' + port + '\\n');
+});
+`;
+
+test('sidecar 的 stdout 落到 data/sidecar.log，面板排障能读到', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-log-'));
+  await mkdir(join(dir, 'src'), { recursive: true });
+  await writeFile(join(dir, 'src', 'main.ts'), FAKE_QTASKDO_LOGGING);
+  const port = await freePort();
+  const plugin = createPluginContext();
+  process.env.FAKE_QTASKDO_PORT = String(port);
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(port)}`,
+      qtaskdoDir: dir,
+      autoStart: true,
+      requestTimeoutMs: 10000,
+    });
+
+    const result = await invoke(plugin.routes[0], 'GET', '/qtaskdo-plugin/api/status');
+    assert.equal(result.status, 200);
+
+    // 日志是异步写的：等一小会儿再断言，避免 flaky
+    const logFile = join(dir, 'data', 'sidecar.log');
+    const deadline = Date.now() + 4000;
+    let text = '';
+    while (Date.now() < deadline) {
+      try {
+        text = readFileSync(logFile, 'utf8');
+        if (text.includes('ready')) break;
+      } catch {}
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.match(text, /启动 sidecar/, '应记录启动动作');
+    assert.match(text, /out fake qtaskdo ready/, 'sidecar stdout 应落盘');
+  } finally {
+    plugin.dispose();
+    delete process.env.FAKE_QTASKDO_PORT;
+    await removeDirWhenReleased(dir);
+  }
+});
+
+test('sidecar 被外部杀掉后，下一次请求会自动把它拉起来', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-restart-'));
+  await mkdir(join(dir, 'src'), { recursive: true });
+  await writeFile(join(dir, 'src', 'main.ts'), FAKE_QTASKDO_LOGGING);
+  const port = await freePort();
+  const plugin = createPluginContext();
+  process.env.FAKE_QTASKDO_PORT = String(port);
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(port)}`,
+      qtaskdoDir: dir,
+      autoStart: true,
+      requestTimeoutMs: 10000,
+    });
+
+    const first = await invoke(plugin.routes[0], 'GET', '/qtaskdo-plugin/api/status');
+    assert.equal(first.status, 200);
+
+    // 找到监听该端口的子进程并杀掉，模拟崩溃
+    const killed = await killListener(port);
+    assert.equal(killed, true, '应能杀掉假 sidecar');
+
+    // 等端口真正释放，否则下一次探测可能命中还没死透的旧进程
+    await waitPortFree(port);
+
+    // 下一次请求应该自愈
+    const second = await invoke(plugin.routes[0], 'GET', '/qtaskdo-plugin/api/status');
+    assert.equal(second.status, 200, '杀掉后应自动重启并成功响应');
+  } finally {
+    plugin.dispose();
+    delete process.env.FAKE_QTASKDO_PORT;
+    await removeDirWhenReleased(dir);
+  }
+});
+
+// ── Config schema ──────────────────────────────────────────
+
+test('Config 声明了设置页需要的字段与默认值', async () => {
+  const mod = await import('../index.js');
+  assert.ok(mod.Config, '应导出 Config（否则 DSH 设置页没有表单）');
+  const defaults = mod.Config({});
+  assert.equal(defaults.baseUrl, 'http://127.0.0.1:8787');
+  assert.equal(defaults.autoStart, true);
+  assert.equal(defaults.requestTimeoutMs, 120000);
+  assert.equal(defaults.httpPassword, '');
+  // 面板/工具要能直接拿到规范化后的配置，缺字段不应抛错
+  assert.equal(typeof defaults.qtaskdoDir, 'string');
+});
+
+test('Config 拒绝非法的 requestTimeoutMs', async () => {
+  const mod = await import('../index.js');
+  assert.throws(() => mod.Config({ requestTimeoutMs: 0 }));
+  assert.throws(() => mod.Config({ requestTimeoutMs: -5 }));
+  assert.equal(mod.Config({ requestTimeoutMs: 5000 }).requestTimeoutMs, 5000);
+});
+
+// ── 「交给 agent 作答」 ──────────────────────────────────────
+
+/** 造一个只应答 /api/assignments/:id/questions 的假 qtaskdo。 */
+async function startQuestionsStub(questions) {
+  const server = createNetServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const port = typeof address === 'object' && address !== null ? address.port : 0;
+  const http = await import('node:http');
+  server.close();
+  const httpServer = http.createServer((request, response) => {
+    if (/^\/api\/assignments\/\d+\/questions$/.test(request.url || '')) {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ questions }));
+      return;
+    }
+    if (request.url === '/api/status') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    response.writeHead(404, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ error: 'not found' }));
+  });
+  await new Promise((resolve) => httpServer.listen(port, '127.0.0.1', resolve));
+  return { port, close: () => new Promise((resolve) => httpServer.close(() => resolve())) };
+}
+
+const SAMPLE_QUESTIONS = [
+  {
+    externalId: 'q1',
+    index: 1,
+    type: 'single_choice',
+    typeLabel: '单选题',
+    stem: '1+1=?',
+    options: [
+      { label: 'A', text: '1' },
+      { label: 'B', text: '2' },
+    ],
+  },
+  { externalId: 'q2', index: 2, type: 'judge', typeLabel: '判断题', stem: '地球是圆的', options: [] },
+];
+
+test('「交给 agent 作答」创建会话并投喂题目与作业 ID', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const calls = { created: [], prompts: [] };
+  plugin.ctx.get = (name) => {
+    if (name !== 'sessionController') return undefined;
+    return {
+      async create(request) { calls.created.push(request); return { sessionId: 'sess-123' }; },
+      async prompt(request) { calls.prompts.push(request); return { accepted: true }; },
+    };
+  };
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: 'D:/project/qtaskdo',
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    assert.ok(route, '应注册 agent 唤醒路由');
+
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 42 }),
+    });
+
+    assert.equal(result.status, 200);
+    const body = JSON.parse(result.body);
+    assert.equal(body.ok, true);
+    assert.equal(body.sessionId, 'sess-123');
+
+    // 会话必须真的被 prompt 过，否则它在 GUI 里是 blank 不可见的
+    assert.equal(calls.prompts.length, 1, '必须发一条 prompt，否则用户看不到会话');
+    const prompt = calls.prompts[0];
+    assert.equal(prompt.sessionId, 'sess-123');
+    assert.equal(prompt.mode, 'queue');
+    assert.match(prompt.requestId, /^qtaskdo-42-/);
+    const text = prompt.content[0].text;
+    assert.match(text, /作业 ID：42/);
+    assert.match(text, /1\+1=\?/, '题目要直接塞进 prompt');
+    assert.match(text, /B\. 2/, '选项要一起带上');
+    assert.match(text, /qtaskdo_save_draft/, '要告诉 agent 怎么存草稿');
+    assert.match(text, /不要尝试正式提交/, '提交边界必须写进 prompt');
+  } finally {
+    plugin.dispose();
+    await stub.close();
+  }
+});
+
+test('「交给 agent 作答」在缺 sessionController 时给出可操作错误', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  plugin.ctx.get = () => undefined;
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 1 }),
+    });
+    assert.equal(result.status, 503);
+    const body = JSON.parse(result.body);
+    assert.equal(body.error.code, 'agent-unavailable');
+    assert.match(body.error.message, /取题作答/);
+  } finally {
+    plugin.dispose();
+    await stub.close();
+  }
+});
+
+test('「交给 agent 作答」拒绝非法 assignmentId 与非 POST', async () => {
+  const plugin = createPluginContext();
+  plugin.ctx.get = () => ({ async create() { return { sessionId: 'x' }; }, async prompt() { return { accepted: true }; } });
+  apply(plugin.ctx, { autoStart: false, requestTimeoutMs: 1000 });
+  const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+
+  for (const bad of [0, -1, 1.5, 'abc', null]) {
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: bad }),
+    });
+    assert.equal(result.status, 400, 'assignmentId=' + String(bad) + ' 应被拒绝');
+  }
+
+  const get = await invoke(route, 'GET', '/qtaskdo-plugin/agent');
+  assert.equal(get.status, 405);
+  plugin.dispose();
+});
+
+test('「交给 agent 作答」优先按工作区归组，拿不到才退回 cwd', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const created = [];
+
+  // 有 workspaceRegistry 且能解析：应传 workspaceId 而不是 cwd
+  plugin.ctx.get = (name) => {
+    if (name === 'workspaceRegistry') {
+      return { async resolveByPath(path) { return path === 'D:/project/qtaskdo' ? { id: 'ws-1' } : undefined; } };
+    }
+    if (name === 'sessionController') {
+      return {
+        async create(request) { created.push(request); return { sessionId: 'sess-ws' }; },
+        async prompt() { return { accepted: true }; },
+      };
+    }
+    return undefined;
+  };
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: 'D:/project/qtaskdo',
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 7 }),
+    });
+    assert.equal(result.status, 200);
+    assert.deepEqual(created, [{ workspaceId: 'ws-1' }], '应传 workspaceId 让会话落进正确分组');
+  } finally {
+    plugin.dispose();
+    await stub.close();
+  }
+});
+
+test('工作区解析失败时退回 cwd，不阻断交活', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const created = [];
+  plugin.ctx.get = (name) => {
+    if (name === 'workspaceRegistry') {
+      return { async resolveByPath() { throw new Error('realpath failed'); } };
+    }
+    if (name === 'sessionController') {
+      return {
+        async create(request) { created.push(request); return { sessionId: 'sess-cwd' }; },
+        async prompt() { return { accepted: true }; },
+      };
+    }
+    return undefined;
+  };
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: 'D:/project/qtaskdo',
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 8 }),
+    });
+    assert.equal(result.status, 200, '工作区解析失败不该阻断交活');
+    assert.deepEqual(created, [{ cwd: 'D:/project/qtaskdo' }]);
+  } finally {
+    plugin.dispose();
+    await stub.close();
+  }
+});
+
+test('prompt 失败时把已创建的 sessionId 报出来，便于排查', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  plugin.ctx.get = (name) => {
+    if (name === 'sessionController') {
+      return {
+        async create() { return { sessionId: 'sess-orphan' }; },
+        async prompt() { throw new Error('session/agent-busy'); },
+      };
+    }
+    return undefined;
+  };
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: 'D:/project/qtaskdo',
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 9 }),
+    });
+    assert.equal(result.status, 502);
+    const body = JSON.parse(result.body);
+    assert.equal(body.error.code, 'agent-prompt-failed');
+    assert.equal(body.error.sessionId, 'sess-orphan', '必须报出 sessionId');
+    assert.match(body.error.message, /sess-orphan/);
+  } finally {
+    plugin.dispose();
+    await stub.close();
+  }
+});

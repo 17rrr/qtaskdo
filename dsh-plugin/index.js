@@ -1,0 +1,760 @@
+/**
+ * qtaskdo DSH Host plugin.
+ *
+ * qtaskdo 是 AI agent 与学习通之间的通信层（对标 gh CLI 之于 GitHub）。
+ * 这个插件给它一个 DSH 界面，并把这些能力暴露成 agent 工具：
+ * - qtaskdo_list_assignments  列出学习通作业
+ * - qtaskdo_get_questions     只读取题（不调用任何模型）
+ * - qtaskdo_save_draft        把答案写成学习通草稿（tempSave=true）
+ * - qtaskdo_status            查看 qtaskdo 是否在线
+ *
+ * 不提供 agent 的正式提交工具：正式提交必须由用户在右侧详情页二次确认。
+ * UI 代理只放行带 x-qtaskdo-ui 标记的 submit 请求；没有 agent 的提交入口。
+ * qtaskdo 是独立 sidecar；插件只通过 HTTP 调用它，不直接接触学习通凭据。
+ */
+import { spawn } from 'node:child_process';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+
+const DEFAULT_BASE_URL = 'http://127.0.0.1:8787';
+const ROUTE_PREFIX = '/qtaskdo-plugin/api';
+/** 「交给 agent 作答」的入口；由 Host 侧创建会话并投喂 prompt。 */
+const AGENT_ROUTE = '/qtaskdo-plugin/agent';
+
+/** 崩溃后自动重启的退避：1s、2s、4s、8s，之后封顶 30s，最多连试 5 次。 */
+const RESTART_BACKOFF_MS = [1000, 2000, 4000, 8000, 30000];
+const MAX_RESTART_ATTEMPTS = 5;
+/** sidecar 日志滚动上限；超过就换成 .1 再写新的。 */
+const LOG_MAX_BYTES = 2 * 1024 * 1024;
+
+export const name = 'qtaskdo-dsh-plugin';
+export const inject = ['tools', 'webServer'];
+
+/**
+ * 加载 schemastery 来声明 Config。
+ *
+ * 插件目录是符号链接（`dsh plugin add` 装的是 link），Node 会按真实路径解析依赖，
+ * 所以 `import '@deepseek-ai/schemastery'` 在这里解析不到；它只存在于 profile 的
+ * node_modules。用锚定 profile 的 createRequire 兼容加载：拿不到就不导出 Config，
+ * 插件照常工作，只是 DSH 设置页里没有表单（降级而非崩溃）。
+ */
+function loadSchemastery() {
+  // 候选锚点，从最可能到最兜底：
+  //   1. 插件自己（`import.meta.url`）——正常装包时就走这条
+  //   2. profile 目录——`dsh plugin add` 装的是符号链接，按 realpath 解析会失败
+  //   3. DSH 安装目录——运行期拦截会把 @deepseek-ai/* 路由到这里
+  const anchors = [import.meta.url];
+  if (process.env.DSH_PROFILE_DIR) {
+    anchors.push(join(process.env.DSH_PROFILE_DIR, 'noop.js'));
+  }
+  if (process.env.DSH_HOME && process.env.DSH_PROFILE) {
+    anchors.push(join(process.env.DSH_HOME, 'profiles', process.env.DSH_PROFILE, 'noop.js'));
+  }
+  if (process.env.DSH_INSTALL_DIR) {
+    anchors.push(join(process.env.DSH_INSTALL_DIR, 'noop.js'));
+  }
+
+  for (const anchor of anchors) {
+    try {
+      const require = createRequire(anchor);
+      const loaded = require('@deepseek-ai/schemastery');
+      const z = loaded?.default ?? loaded;
+      if (typeof z?.object === 'function') return z;
+    } catch {
+      // 换下一个锚点
+    }
+  }
+  return null;
+}
+
+const z = loadSchemastery();
+
+/**
+ * 插件配置。
+ *
+ * 这些默认值就是「本机自用」的合理默认：qtaskdo 在 8787，源码在 D:\project\qtaskdo，
+ * 面板/工具首次请求时自动拉起 sidecar。
+ */
+export const Config = z === null
+  ? undefined
+  : z.object({
+      baseUrl: z.string().default(DEFAULT_BASE_URL).description('qtaskdo 服务地址'),
+      qtaskdoDir: z.string().default('').description('qtaskdo 源码目录；autoStart 时用它启动 sidecar'),
+      autoStart: z.boolean().default(true).description('sidecar 不在时自动启动它'),
+      requestTimeoutMs: z.natural().min(1000).default(120000).description('单次请求超时（毫秒）'),
+      httpPassword: z.string().default('').description('qtaskdo 的 HTTP_PASSWORD；留空表示未设置'),
+      workspaceId: z.string().default('').description('「交给 agent 作答」时新会话所属工作区 id；留空按 qtaskdoDir 分组'),
+    });
+
+function configOf(ctx, config) {
+  const raw = config && typeof config === 'object' ? config : {};
+  return {
+    baseUrl: String(raw.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, ''),
+    qtaskdoDir: raw.qtaskdoDir ? String(raw.qtaskdoDir) : '',
+    autoStart: raw.autoStart !== false,
+    requestTimeoutMs: Number.isFinite(Number(raw.requestTimeoutMs)) ? Number(raw.requestTimeoutMs) : 120000,
+    httpPassword: raw.httpPassword ? String(raw.httpPassword) : (process.env.QTASKDO_HTTP_PASSWORD || ''),
+    /** 「交给 agent 作答」时把新会话挂到哪个工作区；空则按 qtaskdoDir 分组 */
+    workspaceId: raw.workspaceId ? String(raw.workspaceId) : '',
+  };
+}
+
+function headersFor(cfg, extra = {}) {
+  const headers = { accept: 'application/json', ...extra };
+  if (cfg.httpPassword) headers.authorization = 'Bearer ' + cfg.httpPassword;
+  return headers;
+}
+
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function requestJson(cfg, path, options = {}) {
+  const url = cfg.baseUrl + path;
+  const init = {
+    method: options.method || 'GET',
+    headers: headersFor(cfg, options.headers || {}),
+  };
+  if (options.body !== undefined) {
+    init.body = JSON.stringify(options.body);
+    init.headers['content-type'] = 'application/json';
+  }
+  const res = await fetchWithTimeout(url, init, cfg.requestTimeoutMs);
+  const text = await res.text();
+  let data;
+  try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
+  if (!res.ok) {
+    // qtaskdo 的错误体统一是 { error, message }；把 message 单独提出来，
+    // 否则 agent 只会看到一串 JSON。
+    const message = data && typeof data.message === 'string'
+      ? data.message
+      : data && data.error
+        ? JSON.stringify(data.error)
+        : ('HTTP ' + res.status);
+    throw new Error('qtaskdo ' + res.status + ': ' + message);
+  }
+  return data;
+}
+
+/** sidecar 日志文件路径：放在 qtaskdoDir 的 data/ 下，与数据库同目录。 */
+function logPathOf(cfg) {
+  if (!cfg.qtaskdoDir) return null;
+  return join(cfg.qtaskdoDir, 'data', 'sidecar.log');
+}
+
+/**
+ * 追加写 sidecar 日志。
+ *
+ * 为什么自己写而不是 pipe 到 console：DSH 的宿主进程输出会被吞掉，
+ * 用户出问题时根本没有线索。写到文件里，面板和用户都能直接看。
+ */
+function createLogSink(cfg) {
+  let path = logPathOf(cfg);
+  let disabled = false;
+
+  function rollIfNeeded() {
+    if (path === null) return;
+    try {
+      if (statSync(path).size > LOG_MAX_BYTES) {
+        renameSync(path, path + '.1');
+      }
+    } catch {
+      // 文件还不存在，无需滚动
+    }
+  }
+
+  return {
+    path: () => path,
+    write(line) {
+      if (path === null || disabled) return;
+      try {
+        mkdirSync(dirname(path), { recursive: true });
+        rollIfNeeded();
+        appendFileSync(path, `[${new Date().toISOString()}] ${line}\n`);
+      } catch {
+        // 写日志失败不能影响 sidecar 本身：一次就够了，之后静默。
+        disabled = true;
+      }
+    },
+    /** 读回最近 N 行，供面板/工具排障 */
+    tail(maxLines = 40) {
+      if (path === null) return [];
+      try {
+        const text = readFileSync(path, 'utf8');
+        const lines = text.trimEnd().split('\n');
+        return lines.slice(Math.max(0, lines.length - maxLines));
+      } catch {
+        return [];
+      }
+    },
+  };
+}
+
+function makeSidecar(cfg) {
+  const log = createLogSink(cfg);
+  let child = null;
+  let startedByUs = false;
+  let starting = null;
+  let restartAttempts = 0;
+  let restartTimer = null;
+  /** 用户主动 dispose 之后不再自动重启 */
+  let disposed = false;
+
+  /**
+   * 探测 sidecar。
+   *
+   * 三种状态要分开，否则用户只能看到「超时」这种无用信息：
+   *   - up：/api/status 通
+   *   - starting：有子进程但还没应答（或端口还没监听）
+   *   - down：没有任何进程在应答
+   */
+  async function probe() {
+    try {
+      const res = await fetchWithTimeout(cfg.baseUrl + '/api/status', { headers: headersFor(cfg) }, 2500);
+      return res.ok ? 'up' : 'down';
+    } catch {
+      return 'down';
+    }
+  }
+
+  async function waitUp(deadlineMs) {
+    const end = Date.now() + deadlineMs;
+    while (Date.now() < end) {
+      if ((await probe()) === 'up') return true;
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    return false;
+  }
+
+  function scheduleRestart() {
+    if (disposed || !cfg.autoStart || !cfg.qtaskdoDir) return;
+    if (restartAttempts >= MAX_RESTART_ATTEMPTS) {
+      log.write(`sidecar 连续退出 ${String(restartAttempts)} 次，停止自动重启；请手动检查`);
+      return;
+    }
+    const delay = RESTART_BACKOFF_MS[Math.min(restartAttempts, RESTART_BACKOFF_MS.length - 1)];
+    restartAttempts += 1;
+    log.write(`sidecar 已退出，${String(delay)}ms 后第 ${String(restartAttempts)} 次重启`);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      void ensure().catch((error) => {
+        log.write(`自动重启失败：${error instanceof Error ? error.message : String(error)}`);
+      });
+    }, delay);
+    // 定时器不应阻止宿主进程退出
+    if (typeof restartTimer.unref === 'function') restartTimer.unref();
+  }
+
+  function spawnSidecar() {
+    const node = process.env.QTASKDO_NODE || 'node';
+    log.write(`启动 sidecar：${node} --env-file-if-exists=.env src/main.ts（cwd=${cfg.qtaskdoDir}）`);
+    const spawned = spawn(node, ['--env-file-if-exists=.env', 'src/main.ts'], {
+      cwd: cfg.qtaskdoDir,
+      env: { ...process.env },
+      // 用 pipe 而不是 ignore：日志要能落到文件，否则出问题无从查起。
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    const pipe = (stream, label) => {
+      if (stream === null) return;
+      stream.setEncoding('utf8');
+      let buffer = '';
+      stream.on('data', (chunk) => {
+        buffer += chunk;
+        // 按行落盘：不把半行拆开，否则日志读起来很难受。
+        let index = buffer.indexOf('\n');
+        while (index !== -1) {
+          log.write(`${label} ${buffer.slice(0, index)}`);
+          buffer = buffer.slice(index + 1);
+          index = buffer.indexOf('\n');
+        }
+      });
+      stream.on('end', () => {
+        if (buffer !== '') log.write(`${label} ${buffer}`);
+      });
+    };
+    pipe(spawned.stdout, 'out');
+    pipe(spawned.stderr, 'err');
+
+    return spawned;
+  }
+
+  async function ensure() {
+    if ((await probe()) === 'up') {
+      // 已经在跑（可能是用户自己启动的）：重启计数归零。
+      restartAttempts = 0;
+      return;
+    }
+    if (!cfg.autoStart) {
+      throw new Error('qtaskdo 不在运行。请先启动 qtaskdo，或在插件设置里打开 autoStart 并配置 qtaskdoDir。');
+    }
+    if (!cfg.qtaskdoDir) throw new Error('qtaskdoDir 未配置，无法自动启动 qtaskdo。');
+
+    // 端口不通但进程还活着：说明它卡住了（例如登录卡在验证码页），
+    // 杀掉重来比干等 20 秒报超时更有用。
+    if (child !== null) {
+      log.write('sidecar 进程存在但 /api/status 不通，重启它');
+      try { child.kill(); } catch {}
+      child = null;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+
+    if (child === null) {
+      // 面板可能同时发出多个请求；只允许一个 spawn，避免重复拉起 sidecar。
+      if (starting === null) {
+        starting = new Promise((resolve, reject) => {
+          const spawned = spawnSidecar();
+          let spawnedOk = false;
+          spawned.once('spawn', () => { spawnedOk = true; resolve(); });
+          spawned.once('error', (error) => {
+            log.write(`sidecar 启动失败：${error.message}`);
+            if (!spawnedOk) reject(error);
+            if (child === spawned) child = null;
+          });
+          child = spawned;
+          startedByUs = true;
+          spawned.once('exit', (code, signal) => {
+            if (child === spawned) child = null;
+            log.write(`sidecar 退出（code=${String(code)} signal=${String(signal)}）`);
+            // 用户主动 dispose 时 disposed=true，不会再排重启。
+            if (!disposed) scheduleRestart();
+          });
+        }).finally(() => { starting = null; });
+      }
+      try {
+        await starting;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error('qtaskdo 启动失败：' + message);
+      }
+    }
+
+    if (!(await waitUp(20000))) {
+      const tail = log.tail(12);
+      const hint = tail.length === 0 ? '' : '\n最近日志：\n' + tail.join('\n');
+      throw new Error(
+        'qtaskdo 启动超时；请检查 qtaskdoDir、Node 版本和 .env。' + hint,
+      );
+    }
+    restartAttempts = 0;
+  }
+
+  function dispose() {
+    disposed = true;
+    if (restartTimer !== null) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    if (child && startedByUs) {
+      try { child.kill(); } catch {}
+    }
+    child = null;
+    startedByUs = false;
+  }
+
+  return {
+    ensure,
+    dispose,
+    logPath: log.path,
+    logTail: (lines) => log.tail(lines),
+    /** 供工具与面板展示：sidecar 是否由插件启动、重启了几次 */
+    state() {
+      return {
+        running: child !== null,
+        startedByUs,
+        restartAttempts,
+        logPath: log.path(),
+      };
+    },
+  };
+}
+
+/**
+ * 创建一个新会话，并把「请做这份作业」投给它。
+ *
+ * 为什么用 sessionController 而不是 agents.create：
+ *   - 它走完整的 Host 路径（建会话 + 挂 preset + 装模型选择 + 绑工作区），
+ *     不用插件自己 import `@deepseek-ai/dsh-llm`（那在本机会解析失败）；
+ *   - 插件卸载不会连带销毁用户会话；
+ *   - 会话出现在 Web GUI 的会话列表里，用户能看见 agent 的作答过程。
+ *
+ * 必须真的发一条 prompt：新建但空白的会话在列表里对用户是隐藏的
+ * （blank 只有在 turn/start 之后才变 false）。
+ */
+function registerAgentRoute(ctx, cfg, sidecar) {
+  /** 正在交给 agent 的作业 id，防止连点派两遍活 */
+  const pending = new Set();
+  return ctx.webServer.register({
+    kind: 'prefix',
+    path: AGENT_ROUTE,
+    handler: async (req, res) => {
+      const send = (status, body) => {
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(body));
+      };
+
+      if (req.method !== 'POST') {
+        send(405, { ok: false, error: { code: 'method-not-allowed', message: 'POST only' } });
+        return;
+      }
+
+      try {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let body = {};
+        try { body = raw ? JSON.parse(raw) : {}; } catch {
+          send(400, { ok: false, error: { code: 'invalid-json', message: 'body must be JSON' } });
+          return;
+        }
+
+        const assignmentId = Number(body.assignmentId);
+        if (!Number.isInteger(assignmentId) || assignmentId <= 0) {
+          send(400, {
+            ok: false,
+            error: { code: 'invalid-assignment-id', message: 'assignmentId 必须是正整数' },
+          });
+          return;
+        }
+
+        // sessionController 是可选的 Host 能力：没有它时明确报错，
+        // 而不是让用户点了按钮什么都没发生。
+        const sessionController = ctx.get('sessionController');
+        if (sessionController === undefined || sessionController === null) {
+          send(503, {
+            ok: false,
+            error: {
+              code: 'agent-unavailable',
+              message: '当前 DSH 没有会话服务，无法唤醒 agent；请用「取题作答」手动完成。',
+            },
+          });
+          return;
+        }
+
+        // 同一份作业连点两次不应该派两遍活：第一次还没送完 prompt 时直接拒绝。
+        if (pending.has(assignmentId)) {
+          send(409, {
+            ok: false,
+            error: { code: 'agent-busy', message: '这份作业正在交给 agent，请稍候。' },
+          });
+          return;
+        }
+        pending.add(assignmentId);
+
+        try {
+          // 先把作业题目取回来塞进 prompt：agent 一睁眼就有题目，不必自己再查一次。
+          await sidecar.ensure();
+          let questionsBlock = '';
+          try {
+            const questions = await requestJson(
+              cfg,
+              '/api/assignments/' + String(assignmentId) + '/questions',
+            );
+            const list = Array.isArray(questions.questions) ? questions.questions : [];
+            questionsBlock = list
+              .map((q) => {
+                const options = (q.options || [])
+                  .map((o) => String(o.label) + '. ' + String(o.text))
+                  .join('\n   ');
+                return (
+                  String(q.index) +
+                  '. [' +
+                  String(q.typeLabel || q.type) +
+                  '] ' +
+                  String(q.stem) +
+                  (options === '' ? '' : '\n   ' + options)
+                );
+              })
+              .join('\n');
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            send(502, {
+              ok: false,
+              error: { code: 'questions-unavailable', message: '取题失败：' + message },
+            });
+            return;
+          }
+
+          const prompt = [
+            '请完成这份学习通作业（qtaskdo 作业 ID：' + String(assignmentId) + '）。',
+            '',
+            questionsBlock === '' ? '（题目为空，请先用 qtaskdo_get_questions 读取。）' : questionsBlock,
+            '',
+            '步骤：',
+            '1. 逐题作答，注意题型与选项格式（单选 A，多选 A,C，判断 对/错）。',
+            '2. 用 qtaskdo_save_draft 把答案保存为学习通草稿。',
+            '3. 不要尝试正式提交：正式提交只能由用户在作业面板里二次确认。',
+          ].join('\n');
+
+          // 会话要落到 qtaskdo 这个工作区分组下，否则会掉进 Ungrouped。
+          // 传 workspaceId 时 Host 会自动 attachSession；拿不到才退回 cwd。
+          const target = await resolveSessionTarget(ctx, cfg);
+          const created = await withTimeout(
+            sessionController.create(target),
+            cfg.requestTimeoutMs,
+            '创建会话超时',
+          );
+
+          try {
+            await withTimeout(
+              sessionController.prompt({
+                requestId: 'qtaskdo-' + String(assignmentId) + '-' + String(Date.now()),
+                sessionId: created.sessionId,
+                mode: 'queue',
+                content: [{ type: 'text', text: prompt }],
+              }),
+              cfg.requestTimeoutMs,
+              '送入提示超时',
+            );
+          } catch (error) {
+            // create 成功但 prompt 失败会留下一个 blank 会话：它在 GUI 里不可见，
+            // 但日志已落盘。必须把 sessionId 报出来，用户才知道发生了什么。
+            const message = error instanceof Error ? error.message : String(error);
+            send(502, {
+              ok: false,
+              error: {
+                code: 'agent-prompt-failed',
+                message: '会话 ' + String(created.sessionId) + ' 已创建，但送入提示失败：' + message,
+                sessionId: created.sessionId,
+              },
+            });
+            return;
+          }
+
+          send(200, { ok: true, sessionId: created.sessionId });
+        } finally {
+          pending.delete(assignmentId);
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        send(500, { ok: false, error: { code: 'agent-wake-failed', message } });
+      }
+    },
+  });
+}
+
+/**
+ * 新会话该挂到哪。
+ *
+ * 优先按工作区路径解析出 workspaceId——这样会话会落进 GUI 里
+ * `D:\project\qtaskdo` 那一组；解析不到就退回 cwd（会话仍可见，但在 Ungrouped）。
+ */
+async function resolveSessionTarget(ctx, cfg) {
+  const dir = cfg.qtaskdoDir;
+  if (cfg.workspaceId) return { workspaceId: cfg.workspaceId };
+
+  const registry = ctx.get('workspaceRegistry');
+  if (registry !== undefined && registry !== null && dir) {
+    try {
+      const workspace = await registry.resolveByPath(dir);
+      if (workspace !== undefined && workspace !== null) return { workspaceId: workspace.id };
+    } catch {
+      // resolveByPath 对不存在/不可 realpath 的路径会 reject，退回 cwd。
+    }
+  }
+  return dir ? { cwd: dir } : {};
+}
+
+/** Host 的 create/prompt 没有内置超时；不给上限就会一直挂着。 */
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(label)), Math.max(1000, ms));
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+function tool(name, description, parameters, execute) {
+  return {
+    name,
+    description,
+    parameters: {
+      type: 'object',
+      properties: parameters,
+      required: Object.entries(parameters).filter(([, v]) => v && v.required === true).map(([k]) => k),
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: String(value) }],
+    },
+    timeoutMs: 180000,
+    execute,
+  };
+}
+
+/**
+ * UI 代理白名单。
+ *
+ * 分级：
+ *   - 只读：status / assignments 列表与详情 / questions / settings / sync 结果
+ *   - 写：draft、批量、settings、sync（打学习通）
+ *   - 高风险：正式提交，必须带 x-qtaskdo-ui 标记
+ *
+ * 跨站表单发不出自定义头，所以这个标记等价于「请求确实来自本应用的界面」。
+ */
+export function isAllowedProxyRequest(method, path, headers = {}) {
+  const fromUi = String(headers['x-qtaskdo-ui'] || '') === '1';
+
+  if (method === 'GET') {
+    return path === '/status'
+      || path === '/assignments'
+      || path === '/settings'
+      || /^\/assignments\/\d+$/.test(path)
+      || /^\/assignments\/\d+\/questions$/.test(path);
+  }
+  if (method === 'POST') {
+    if (/^\/assignments\/\d+\/draft$/.test(path)) return true;
+    // 同步与批量改本地状态：属于界面操作，但仍要求界面标记，
+    // 避免任意网页通过表单触发学习通请求。
+    if (path === '/sync') return fromUi;
+    if (path === '/assignments/batch') return fromUi;
+    // 正式提交只允许来自 DSH 的交互界面；agent 工具没有提交入口。
+    if (/^\/assignments\/\d+\/submit$/.test(path)) return fromUi;
+  }
+  if (method === 'PATCH') {
+    return /^\/assignments\/\d+$/.test(path) && fromUi;
+  }
+  if (method === 'DELETE') {
+    return /^\/assignments\/\d+$/.test(path) && fromUi;
+  }
+  if (method === 'PUT') {
+    return path === '/settings' && fromUi;
+  }
+  return false;
+}
+
+function registerProxy(ctx, cfg, sidecar) {
+  return ctx.webServer.register({
+    kind: 'prefix',
+    path: ROUTE_PREFIX,
+    handler: async (req, res) => {
+      try {
+        const url = new URL(req.url || '/', 'http://dsh.internal');
+        let rest = url.pathname.slice(ROUTE_PREFIX.length);
+        if (!rest) rest = '/';
+        if (!rest.startsWith('/')) rest = '/' + rest;
+        if (!isAllowedProxyRequest(req.method || 'GET', rest, req.headers || {})) {
+          res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: { code: 'qtaskdo-proxy-forbidden', message: 'this route is not exposed to the UI, or the UI confirmation header is missing' } }));
+          return;
+        }
+        // 面板是独立入口，不能只依赖 agent 工具触发 autoStart：先确保 sidecar 在线。
+        await sidecar.ensure();
+        const target = new URL(cfg.baseUrl + '/api' + rest);
+        target.search = url.search;
+        const init = {
+          method: req.method || 'GET',
+          headers: headersFor(cfg),
+        };
+        const accept = req.headers && req.headers.accept;
+        if (accept) init.headers.accept = String(accept);
+        const contentType = req.headers && req.headers['content-type'];
+        if (contentType) init.headers['content-type'] = String(contentType);
+        if (req.method && req.method !== 'GET' && req.method !== 'HEAD') {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(Buffer.from(chunk));
+          init.body = Buffer.concat(chunks);
+        }
+        const upstream = await fetchWithTimeout(target, init, cfg.requestTimeoutMs);
+        const buffer = Buffer.from(await upstream.arrayBuffer());
+        res.writeHead(upstream.status, {
+          'content-type': upstream.headers.get('content-type') || 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+        });
+        res.end(buffer);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: { code: 'qtaskdo-proxy-error', message } }));
+      }
+    },
+  });
+}
+
+export function apply(ctx, config) {
+  const cfg = configOf(ctx, config);
+  const sidecar = makeSidecar(cfg);
+
+  ctx.effect(() => registerProxy(ctx, cfg, sidecar), 'qtaskdo: same-origin API proxy');
+  ctx.effect(() => registerAgentRoute(ctx, cfg, sidecar), 'qtaskdo: wake agent to answer');
+  ctx.effect(() => () => sidecar.dispose(), 'qtaskdo: sidecar lifecycle');
+
+  const wrap = (label, fn) => async (args, exec) => {
+    await sidecar.ensure();
+    try {
+      return await fn(args || {}, exec);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(label + ': ' + message);
+    }
+  };
+
+  const tools = [
+    tool('qtaskdo_status', '查看 qtaskdo 是否在线，以及当前运行状态（学习通登录状态、账号来源、最近错误等）。', {}, wrap('qtaskdo_status', async () => {
+      const status = await requestJson(cfg, '/api/status');
+      return JSON.stringify({ ...status, sidecar: sidecar.state() }, null, 2);
+    })),
+    tool('qtaskdo_list_assignments', '列出 qtaskdo 中的学习通作业。默认只列未完成（pending）的作业；不会修改任何数据。', {
+      status: { type: 'string', enum: ['pending', 'done', 'dismissed', 'all'], description: '作业状态，默认 pending' },
+      keyword: { type: 'string', description: '按标题/课程关键字过滤，可选' },
+      limit: { type: 'number', description: '最多返回条数，默认 50，最大 200' },
+    }, wrap('qtaskdo_list_assignments', async (args) => {
+      const params = new URLSearchParams();
+      const status = args.status === 'ignored' ? 'dismissed' : (args.status || 'pending');
+      params.set('status', status);
+      if (args.keyword) params.set('keyword', String(args.keyword));
+      params.set('limit', String(Math.max(1, Math.min(200, Number(args.limit) || 50))));
+      return JSON.stringify(await requestJson(cfg, '/api/assignments?' + params.toString()), null, 2);
+    })),
+    tool('qtaskdo_get_questions', '只读取一份作业的题目（题干、题型、选项、图片 URL），不调用任何模型、不写学习通。答案由 DSH agent 自己生成。', {
+      assignmentId: { type: 'number', required: true, description: 'qtaskdo 作业 ID（列表里的 id 字段）' },
+    }, wrap('qtaskdo_get_questions', async (args) => {
+      const id = Number(args.assignmentId);
+      if (!Number.isInteger(id) || id <= 0) throw new Error('assignmentId 必须是正整数');
+      return JSON.stringify(await requestJson(cfg, '/api/assignments/' + id + '/questions'), null, 2);
+    })),
+    tool('qtaskdo_sync', '立即触发一轮学习通同步（不等轮询周期），返回新增/更新/跳过/忽略的条数。', {}, wrap('qtaskdo_sync', async () => {
+      return JSON.stringify(await requestJson(cfg, '/api/sync', { method: 'POST', body: {} }), null, 2);
+    })),
+    tool('qtaskdo_save_draft', '把答案保存为学习通草稿（tempSave=true），不会正式提交。answers 按题目填写：questionId、index、answer；answer 的格式遵循 qtaskdo answer-format。', {
+      assignmentId: { type: 'number', required: true, description: 'qtaskdo 作业 ID' },
+      answers: {
+        type: 'array',
+        required: true,
+        description: '答案数组：[{questionId, index, answer}]',
+        items: {
+          type: 'object',
+          properties: {
+            questionId: { type: 'string', description: '题目 externalId' },
+            index: { type: 'number', description: '题目序号（从 1 开始）' },
+            answer: { type: 'string', description: '答案文本' },
+          },
+          required: ['index', 'answer'],
+          additionalProperties: true,
+        },
+      },
+    }, wrap('qtaskdo_save_draft', async (args) => {
+      const id = Number(args.assignmentId);
+      if (!Number.isInteger(id) || id <= 0) throw new Error('assignmentId 必须是正整数');
+      if (!Array.isArray(args.answers) || args.answers.length === 0) throw new Error('answers 不能为空');
+      return JSON.stringify(await requestJson(cfg, '/api/assignments/' + id + '/draft', {
+        method: 'POST',
+        body: { confirm: true, answers: args.answers },
+      }), null, 2);
+    })),
+  ];
+
+  for (const definition of tools) ctx.tools.register(definition);
+}

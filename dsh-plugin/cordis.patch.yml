@@ -1,0 +1,11 @@
+# qtaskdo DSH 插件：Host 工具 + Web UI 作业面板。
+# 使用本机 qtaskdo 作为 sidecar（默认复用 8787 上已在运行的服务）。
+- insert:
+    - id: qtaskdo-dsh-plugin
+      name: 'qtaskdo-dsh-plugin'
+      config:
+        baseUrl: 'http://127.0.0.1:8787'
+        qtaskdoDir: 'D:/project/qtaskdo'
+        autoStart: true
+        requestTimeoutMs: 120000
+        httpPassword: ''
