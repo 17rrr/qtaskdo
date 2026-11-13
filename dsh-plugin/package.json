@@ -20,10 +20,13 @@
     "cordis.patch.yml",
     "locale",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "runtime"
   ],
   "scripts": {
     "test": "node --test test/proxy.test.mjs",
+    "prepare-runtime": "node scripts/prepare-runtime.mjs",
+    "prepack": "node scripts/prepare-runtime.mjs",
     "pack:check": "npm pack --dry-run",
     "install:local": "npm pack && dsh plugin --profile desktop add ./qtaskdo-dsh-plugin-0.2.0.tgz"
   },

@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createNetServer } from 'node:net';
@@ -174,7 +174,8 @@ test('UI 代理在 autoStart=true 时会拉起 qtaskdo sidecar', async () => {
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(port)}`,
-      qtaskdoDir: dir,
+      runtimeDir: dir,
+      dataDir: join(dir, 'data'),
       autoStart: true,
       requestTimeoutMs: 10000,
     });
@@ -257,7 +258,8 @@ test('UI 代理允许带界面确认标记的正式提交', async () => {
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(port)}`,
-      qtaskdoDir: dir,
+      runtimeDir: dir,
+      dataDir: join(dir, 'data'),
       autoStart: true,
       requestTimeoutMs: 10000,
     });
@@ -331,7 +333,8 @@ test('sidecar 的 stdout 落到 data/sidecar.log，面板排障能读到', async
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(port)}`,
-      qtaskdoDir: dir,
+      runtimeDir: dir,
+      dataDir: join(dir, 'data'),
       autoStart: true,
       requestTimeoutMs: 10000,
     });
@@ -370,7 +373,8 @@ test('sidecar 被外部杀掉后，下一次请求会自动把它拉起来', asy
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(port)}`,
-      qtaskdoDir: dir,
+      runtimeDir: dir,
+      dataDir: join(dir, 'data'),
       autoStart: true,
       requestTimeoutMs: 10000,
     });
@@ -962,5 +966,62 @@ test('作业目录必须自成一个项目根，否则会读到 qtaskdo 的 AGEN
     plugin.dispose();
     await stub.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('插件包自带 runtime/ 时，sidecar 从包内启动、数据落在包外', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-embed-'));
+  await mkdir(join(dir, 'runtime', 'src'), { recursive: true });
+  await writeFile(join(dir, 'runtime', 'src', 'main.ts'), FAKE_QTASKDO_MAIN);
+  const dataDir = join(dir, 'userdata');
+  const port = await freePort();
+  const plugin = createPluginContext();
+  process.env.FAKE_QTASKDO_PORT = String(port);
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(port)}`,
+      // 关键：不给 qtaskdoDir，模拟「从 npm 装、旁边没有源码」
+      runtimeDir: join(dir, 'runtime'),
+      dataDir,
+      autoStart: true,
+      requestTimeoutMs: 10000,
+    });
+
+    const result = await invoke(plugin.routes[0], 'GET', '/qtaskdo-plugin/api/assignments?status=pending&limit=50');
+    assert.equal(result.status, 200, result.body);
+    assert.match(result.body, /fake assignment/);
+
+    // 数据目录必须被真的创建，且在 runtime 之外（升级不丢数据）
+    assert.equal(existsSync(dataDir), true, '数据目录应被创建');
+    assert.equal(dataDir.startsWith(join(dir, 'runtime')), false, '数据不能放进 runtime');
+  } finally {
+    plugin.dispose();
+    delete process.env.FAKE_QTASKDO_PORT;
+    await removeDirWhenReleased(dir);
+  }
+});
+
+test('既没有 runtime/ 也没有 qtaskdoDir 时给出可操作的错误', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-nort-'));
+  const plugin = createPluginContext();
+  const port = await freePort();
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(port)}`,
+      runtimeDir: join(dir, 'missing-runtime'),
+      dataDir: join(dir, 'data'),
+      autoStart: true,
+      requestTimeoutMs: 3000,
+    });
+
+    const result = await invoke(plugin.routes[0], 'GET', '/qtaskdo-plugin/api/assignments');
+    // 找不到运行时不能静默失败，也不能假装成功
+    assert.notEqual(result.status, 200);
+    assert.match(result.body, /运行时|qtaskdo/i);
+  } finally {
+    plugin.dispose();
+    await removeDirWhenReleased(dir);
   }
 });

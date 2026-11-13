@@ -13,7 +13,7 @@
  * qtaskdo 是独立 sidecar；插件只通过 HTTP 调用它，不直接接触学习通凭据。
  */
 import { spawn } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
@@ -88,7 +88,9 @@ export const Config = z === null
       httpPassword: z.string().default('').description('qtaskdo 的 HTTP_PASSWORD；留空表示未设置'),
       workspaceId: z.string().default('').description('「交给 agent 作答」时新会话所属工作区 id；留空按 qtaskdoDir 分组'),
       agentPreset: z.string().default('').description('作业会话的 agent 预设 id；留空用默认预设（保留全部工具，实验作业需要操作电脑）'),
-      homeworkDir: z.string().default('').description('作业会话的工作目录；留空用 <qtaskdoDir>/data/homework。不要指向 qtaskdo 源码目录'),
+      homeworkDir: z.string().default('').description('作业会话的工作目录；留空用 <插件安装目录>/homework。不要指向 qtaskdo 源码目录'),
+      dataDir: z.string().default('').description('qtaskdo 数据目录（SQLite + 面板保存的账号）；留空用 DSH_HOME/storages/qtaskdo'),
+      runtimeDir: z.string().default('').description('内嵌运行时目录；留空用插件包内的 runtime/'),
     });
 
 /**
@@ -132,10 +134,23 @@ function configOf(ctx, config) {
     /**
      * 作业会话的工作目录。
      *
-     * 默认 `<qtaskdoDir>/data/homework`。**不要指向 qtaskdoDir 本身**：那里有
+     * 默认 `<插件安装目录>/homework`。**不要指向 qtaskdo 源码目录**：那里有
      * `AGENTS.md` 与开发 skill，agent 会把自己当成仓库维护者。
      */
     homeworkDir: raw.homeworkDir ? String(raw.homeworkDir) : '',
+    /**
+     * qtaskdo 数据目录（SQLite + settings.json）。
+     *
+     * 默认 `DSH_HOME/storages/qtaskdo`。**不能放插件包里**：升级会整个替换
+     * 包目录，数据库和面板保存的账号会一起丢。
+     */
+    dataDir: raw.dataDir ? String(raw.dataDir) : '',
+    /**
+     * 内嵌运行时目录。
+     *
+     * 留空 = 插件包里的 `runtime/`（正常情况）。测试与特殊部署可指向别处。
+     */
+    runtimeDir: raw.runtimeDir ? String(raw.runtimeDir) : '',
   };
 }
 
@@ -182,10 +197,35 @@ async function requestJson(cfg, path, options = {}) {
   return data;
 }
 
-/** sidecar 日志文件路径：放在 qtaskdoDir 的 data/ 下，与数据库同目录。 */
+/** sidecar 日志文件路径：与数据库同目录，即数据目录下。 */
 function logPathOf(cfg) {
-  if (!cfg.qtaskdoDir) return null;
-  return join(cfg.qtaskdoDir, 'data', 'sidecar.log');
+  return join(dataDirOf(cfg), 'sidecar.log');
+}
+
+/**
+ * qtaskdo 的数据目录。
+ *
+ * 优先显式配置；否则 DSH_HOME/storages/qtaskdo。**不能放插件包里**：
+ * 升级会整个替换包目录，SQLite 和 settings.json 一起没了。
+ */
+function dataDirOf(cfg) {
+  if (cfg.dataDir) return cfg.dataDir;
+  const home = process.env.DSH_HOME || join(process.env.USERPROFILE || process.env.HOME || '.', '.dsh');
+  return join(home, 'storages', 'qtaskdo');
+}
+
+/**
+ * 内嵌运行时：qtaskdo 的 `src/` 与 `public/` 就打在插件包里。
+ *
+ * 这样插件从 npm/Git 装进 profile 后**不需要**旁边有 qtaskdo 源码：
+ * 服务代码就在 `runtime/` 里，Node 24+ 直接跑 TypeScript（原生类型剥离，
+ * 不需要 tsx/ts-node，qtaskdo 本身零运行时依赖）。
+ */
+function embeddedRuntime(cfg) {
+  // 显式配置优先：测试与特殊部署可以指向别处。
+  const root = cfg.runtimeDir ? cfg.runtimeDir : join(pluginDirOf(), 'runtime');
+  const entry = join(root, 'src', 'main.ts');
+  return existsSync(entry) ? { root, entry } : null;
 }
 
 /**
@@ -293,14 +333,46 @@ function makeSidecar(cfg) {
 
   function spawnSidecar() {
     const node = process.env.QTASKDO_NODE || 'node';
-    log.write(`启动 sidecar：${node} --env-file-if-exists=.env src/main.ts（cwd=${cfg.qtaskdoDir}）`);
-    const spawned = spawn(node, ['--env-file-if-exists=.env', 'src/main.ts'], {
-      cwd: cfg.qtaskdoDir,
-      env: { ...process.env },
-      // 用 pipe 而不是 ignore：日志要能落到文件，否则出问题无从查起。
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+    const embedded = embeddedRuntime(cfg);
+    const dataDir = dataDirOf(cfg);
+
+    // 两种启动方式：
+    //   1. 内嵌 runtime/ —— 插件包自带服务代码，装完即用（正常情况）
+    //   2. 回退到 cfg.qtaskdoDir/src/main.ts —— 开发者本地链接装法
+    let cwd;
+    let script;
+    let envFile;
+    if (embedded !== null) {
+      cwd = embedded.root;
+      script = embedded.entry;
+      envFile = join(dataDir, '.env');
+    } else if (cfg.qtaskdoDir) {
+      cwd = cfg.qtaskdoDir;
+      script = join(cfg.qtaskdoDir, 'src', 'main.ts');
+      envFile = join(cfg.qtaskdoDir, '.env');
+    } else {
+      throw new Error('找不到 qtaskdo 运行时：插件包缺 runtime/，也没有配置 qtaskdoDir');
+    }
+
+    log.write(`启动 sidecar：${node} ${script}（cwd=${cwd}）`);
+    const spawned = spawn(
+      node,
+      [
+        existsSync(envFile) ? `--env-file-if-exists=${envFile}` : '--env-file-if-exists=.env',
+        script,
+      ],
+      {
+        cwd,
+        env: {
+          ...process.env,
+          // 数据落在插件包外面，升级不会丢
+          DATA_DIR: dataDir,
+        },
+        // 用 pipe 而不是 ignore：日志要能落到文件，否则出问题无从查起。
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      },
+    );
 
     const pipe = (stream, label) => {
       if (stream === null) return;
