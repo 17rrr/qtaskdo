@@ -13,7 +13,12 @@ export type ChaoxingAuth =
 
 /** 学习通作业同步配置。 */
 export interface ChaoxingConfig {
-  auth: ChaoxingAuth;
+  /**
+   * 凭据；null 表示还没配置。
+   *
+   * 连接参数（基址、轮询间隔）始终存在，因为面板里保存的凭据也要用它们。
+   */
+  auth: ChaoxingAuth | null;
   /** 轮询间隔（毫秒） */
   pollMs: number;
   /** 学习通 Web 基址，测试可指向本地假端点 */
@@ -34,12 +39,12 @@ export interface Config {
   /** 时区，决定相对时间换算与展示 */
   timeZone: string;
   /**
-   * 学习通作业同步配置。
+   * 学习通同步配置。
    *
-   * 可以为 null：qtaskdo 是 agent 与学习通之间的通信层，没配置账号时
+   * `auth` 可以为 null：qtaskdo 是 agent 与学习通之间的通信层，没配置账号时
    * 进程仍要能起来，好让用户在面板里把账号填进去。
    */
-  chaoxing: ChaoxingConfig | null;
+  chaoxing: ChaoxingConfig;
 }
 
 export interface LoadResult {
@@ -168,7 +173,22 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
     errors.push('配置 CHAOXING_PASSWORD 不能只包含空白字符');
   }
 
-  let chaoxing: ChaoxingConfig | null = null;
+  // 连接参数与凭据分开：面板里保存的凭据也要用同一套基址与轮询间隔。
+  const chaoxingPollMs = positiveInt(
+    'CHAOXING_POLL_MS',
+    DEFAULT_CHAOXING_POLL_MS,
+    MIN_CHAOXING_POLL_MS,
+  );
+  const chaoxingBaseUrl = httpBaseUrl(
+    'CHAOXING_BASE_URL',
+    optional('CHAOXING_BASE_URL') ?? DEFAULT_CHAOXING_BASE_URL,
+  );
+  const loginBaseUrl = httpBaseUrl(
+    'CHAOXING_LOGIN_BASE_URL',
+    optional('CHAOXING_LOGIN_BASE_URL') ?? DEFAULT_CHAOXING_LOGIN_BASE_URL,
+  );
+
+  let auth: ChaoxingAuth | null = null;
   if (hasAnyPasswordCredential && chaoxingCookie !== undefined) {
     // 先报冲突，再报缺项：用户已经有一只脚踩在两种模式上时，
     // 先告诉他「只能留一种」比只报「密码没填」更接近真实修复动作。
@@ -178,30 +198,11 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
       '学习通账号密码配置不完整，必须同时设置 CHAOXING_USERNAME 和 CHAOXING_PASSWORD',
     );
   } else if (chaoxingUsername !== undefined && chaoxingPassword !== undefined) {
-    const chaoxingPollMs = positiveInt(
-      'CHAOXING_POLL_MS',
-      DEFAULT_CHAOXING_POLL_MS,
-      MIN_CHAOXING_POLL_MS,
-    );
-    const chaoxingBaseUrl = httpBaseUrl(
-      'CHAOXING_BASE_URL',
-      optional('CHAOXING_BASE_URL') ?? DEFAULT_CHAOXING_BASE_URL,
-    );
-    const loginBaseUrl = httpBaseUrl(
-      'CHAOXING_LOGIN_BASE_URL',
-      optional('CHAOXING_LOGIN_BASE_URL') ?? DEFAULT_CHAOXING_LOGIN_BASE_URL,
-    );
-
-    chaoxing = {
-      auth: {
-        kind: 'password',
-        username: chaoxingUsername,
-        password: chaoxingPassword,
-        fid: optional('CHAOXING_FID') ?? null,
-      },
-      pollMs: chaoxingPollMs,
-      baseUrl: chaoxingBaseUrl,
-      loginBaseUrl,
+    auth = {
+      kind: 'password',
+      username: chaoxingUsername,
+      password: chaoxingPassword,
+      fid: optional('CHAOXING_FID') ?? null,
     };
   } else if (chaoxingCookie !== undefined) {
     // Cookie 会原样放进 HTTP 头。控制字符（含 CR/LF/NUL）会破坏请求或造成头注入，
@@ -209,21 +210,7 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
     if (/[\u0000-\u001f\u007f]/.test(chaoxingCookie)) {
       errors.push('配置 CHAOXING_COOKIE 不能包含控制字符（换行、制表符等）');
     }
-
-    const chaoxingPollMs = positiveInt(
-      'CHAOXING_POLL_MS',
-      DEFAULT_CHAOXING_POLL_MS,
-      MIN_CHAOXING_POLL_MS,
-    );
-    chaoxing = {
-      auth: { kind: 'cookie', cookie: chaoxingCookie },
-      pollMs: chaoxingPollMs,
-      baseUrl: httpBaseUrl(
-        'CHAOXING_BASE_URL',
-        optional('CHAOXING_BASE_URL') ?? DEFAULT_CHAOXING_BASE_URL,
-      ),
-      loginBaseUrl: DEFAULT_CHAOXING_LOGIN_BASE_URL,
-    };
+    auth = { kind: 'cookie', cookie: chaoxingCookie };
   }
 
   // 没配置凭据不是启动错误：进程要能起来，好让用户在面板里填账号。
@@ -237,7 +224,12 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
       httpPassword,
       dataDir,
       timeZone,
-      chaoxing,
+      chaoxing: {
+        auth,
+        pollMs: chaoxingPollMs,
+        baseUrl: chaoxingBaseUrl,
+        loginBaseUrl,
+      },
     },
     errors,
   };

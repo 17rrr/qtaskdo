@@ -308,7 +308,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
 
 .filters {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: auto 1fr auto auto;
   gap: 8px;
   align-items: center;
 }
@@ -318,6 +318,195 @@ button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
 @media (max-width: 640px) {
   .filters { grid-template-columns: 1fr auto; }
   #filterKeyword { grid-column: 1 / -1; }
+}
+
+/* ── 首次配置引导 ───────────────────────────────────── */
+
+.setup {
+  border-color: var(--accent-dim);
+}
+
+.setup-lead {
+  margin: 0 0 14px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-dim);
+}
+
+.setup-lead code {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.setup-form {
+  display: grid;
+  gap: 10px;
+  max-width: 380px;
+}
+
+.setup-form .field {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.setup-form input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  font: 13px/1.5 var(--sans);
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.setup-form input:focus {
+  outline: none;
+  border-color: var(--accent-dim);
+}
+
+.setup-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.setup-actions button {
+  padding: 7px 14px;
+  color: var(--accent);
+  border-color: var(--accent-dim);
+  background: transparent;
+}
+
+.setup-note {
+  font-size: 12px;
+  color: var(--warn);
+  overflow-wrap: anywhere;
+}
+
+/* ── 批量操作条 ─────────────────────────────────────── */
+
+.batchbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--accent-dim);
+  border-radius: var(--radius-sm);
+  background: var(--accent-glow);
+}
+
+.batchbar[hidden] { display: none; }
+
+.batch-count {
+  font: 600 11px/1.4 var(--mono);
+  color: var(--accent);
+}
+
+.batchbar button {
+  font-size: 11px;
+  padding: 5px 9px;
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text-dim);
+}
+
+.batchbar button:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.batchbar button.danger:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+/* 勾选框：放在标题行上方，与标题同一列，不破坏原有的三段网格 */
+.todo-select {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.todo-select input {
+  width: 13px;
+  height: 13px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+/* ── 登录与设置 ─────────────────────────────────────── */
+
+.relogin-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.relogin-row button {
+  font-size: 11px;
+  padding: 5px 10px;
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text-dim);
+}
+
+.relogin-row button:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.relogin-note {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--warn);
+  overflow-wrap: anywhere;
+}
+
+.settings-grid {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.settings-grid > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.settings-grid .label { color: var(--text-faint); }
+.settings-grid .value { color: var(--text-dim); }
+
+.settings-note {
+  margin: 0 0 10px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+
+#settingsEdit {
+  font-size: 11px;
+  padding: 5px 10px;
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text-dim);
+}
+
+#settingsEdit:hover {
+  color: var(--text);
+  border-color: var(--accent);
 }
 
 /* ── 作业列表 ───────────────────────────────────────── */

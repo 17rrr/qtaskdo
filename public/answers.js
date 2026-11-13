@@ -318,6 +318,11 @@ export function createAnswerPanel({ list, api, setStatus }) {
   }
 
   return {
+    /** 有请求在飞时列表不应重绘，否则会把用户正在填的输入框清空。 */
+    busy() {
+      return loading.size > 0 || saving.size > 0 || submitting.size > 0;
+    },
+
     /** 给学习通作业追加题目容器和按钮；缓存命中时直接恢复上次视图。 */
     decorate(article, todo) {
       statusById.set(todo.id, todo.status);

@@ -1,34 +1,10 @@
-import { loadConfig, type ChaoxingConfig } from './config.ts';
+import { loadConfig, type ChaoxingAuth } from './config.ts';
 import { createLogger } from './logger.ts';
 import { openStore } from './store/index.ts';
-import {
-  createDraftSubmissionService,
-  type DraftSubmissionService,
-} from './assignments/draft-service.ts';
-import {
-  createSubmitSubmissionService,
-  type SubmitSubmissionService,
-} from './assignments/submit-service.ts';
-import { createSubmissionLock } from './assignments/submission-lock.ts';
-import {
-  createAssignmentQuestionService,
-  type AssignmentQuestionService,
-} from './assignments/service.ts';
-import { createStatusTracker, loginStateFromError } from './web/api.ts';
+import { createSettingsStore, maskUsername, type SettingsStore } from './settings.ts';
+import { createChaoxingRuntime, type ChaoxingRuntime } from './chaoxing-runtime.ts';
+import { createStatusTracker, type CredentialSource } from './web/api.ts';
 import { createWebServer } from './web/server.ts';
-import {
-  createChaoxingPasswordSession,
-  createCookieSession,
-  type ChaoxingSession,
-} from './sources/chaoxing/auth.ts';
-import { createChaoxingClient } from './sources/chaoxing/client.ts';
-import { createChaoxingDesktopQuestionClient } from './sources/chaoxing/desktop-question-client.ts';
-import { createChaoxingDraftClient } from './sources/chaoxing/homework-draft.ts';
-import { createChaoxingSubmitClient } from './sources/chaoxing/homework-submit.ts';
-import { createChaoxingInboxClient } from './sources/chaoxing/inbox.ts';
-import { createChaoxingPoller } from './sources/chaoxing/poller.ts';
-import { createChaoxingQuestionClient } from './sources/chaoxing/question-client.ts';
-import { createChaoxingRequestGate } from './sources/chaoxing/request.ts';
 import { resolve } from 'node:path';
 
 /**
@@ -37,7 +13,8 @@ import { resolve } from 'node:path';
  * qtaskdo 是 AI agent 与学习通之间的通信层（对标 gh CLI 之于 GitHub）：
  * 它只负责连学习通、存本地作业、把答案写回草稿或正式提交，不内置任何模型。
  *
- * 没配置学习通账号不是启动错误：进程照常起 HTTP 面板，用户在面板里填账号。
+ * 凭据优先级：`.env` > `data/settings.json`（面板保存）。
+ * 没配置凭据不是启动错误：进程照常起 HTTP 面板，用户在面板里填账号。
  */
 
 async function main(): Promise<void> {
@@ -59,13 +36,25 @@ async function main(): Promise<void> {
   const store = openStore({ dataDir: config.dataDir });
   store.migrate();
 
+  const settings = createSettingsStore(config.dataDir);
+  const credentials = resolveCredentials(config.chaoxing.auth, settings);
+
   // 运行状态收集器：面板读它来回答「服务是不是还活着」「登录了没有」。
   const statusTracker = createStatusTracker();
-  statusTracker.setCredentialSource(config.chaoxing === null ? 'none' : 'env');
 
-  // 学习通运行时。凭据可以在面板里改，所以这里用可重建的持有者包一层，
-  // 而不是把 session/poller 直接闭包进各个服务。
-  const runtime = createChaoxingRuntime({ config, store, statusTracker, logger });
+  const runtime = createChaoxingRuntime({
+    connection: {
+      pollMs: config.chaoxing.pollMs,
+      baseUrl: config.chaoxing.baseUrl,
+      loginBaseUrl: config.chaoxing.loginBaseUrl,
+    },
+    auth: credentials.auth,
+    source: credentials.source,
+    store,
+    timeZone: config.timeZone,
+    statusTracker,
+    logger,
+  });
 
   const webServer = createWebServer({
     port: config.httpPort,
@@ -76,6 +65,7 @@ async function main(): Promise<void> {
       store,
       timeZone: config.timeZone,
       status: () => statusTracker.snapshot({ timeZone: config.timeZone }),
+      // 服务在凭据变更后会被整体替换，所以这里每次取值，不缓存实例。
       get assignments() {
         return runtime.questionService();
       },
@@ -85,6 +75,13 @@ async function main(): Promise<void> {
       get assignmentsSubmit() {
         return runtime.assignmentSubmitter();
       },
+      sync: () => runtime.syncNow(),
+      settings: createSettingsApi({
+        envAuth: config.chaoxing.auth,
+        settings,
+        runtime,
+        logger,
+      }),
     },
     onError: (message) => {
       logger.error(message);
@@ -94,11 +91,11 @@ async function main(): Promise<void> {
   const webPort = await webServer.start();
 
   logger.info(`面板已就绪：http://${config.httpHost}:${String(webPort)}`);
-  if (config.chaoxing === null) {
+  if (credentials.auth === null) {
     logger.info('尚未配置学习通账号：请在面板里填写账号密码，或设置 CHAOXING_USERNAME/PASSWORD。');
   } else {
     logger.info(
-      `学习通作业同步已启用（${config.chaoxing.auth.kind === 'password' ? '账号密码登录' : 'Cookie'}）：每 ${String(Math.round(config.chaoxing.pollMs / 60000))} 分钟检查一次。`,
+      `学习通作业同步已启用（${describeAuth(credentials.auth)}，来源：${credentials.source === 'env' ? '.env' : '面板设置'}）：每 ${String(Math.round(config.chaoxing.pollMs / 60000))} 分钟检查一次。`,
     );
     // 首次同步立即跑一轮，不必等第一个轮询周期。
     runtime.startPolling();
@@ -120,120 +117,101 @@ async function main(): Promise<void> {
   process.on('SIGTERM', shutdown);
 }
 
-interface Logger {
-  info(message: string): void;
-  error(message: string): void;
-}
-
-interface ChaoxingRuntime {
-  startPolling(): void;
-  stopPolling(): void;
-  questionService(): AssignmentQuestionService | null;
-  draftSubmitter(): DraftSubmissionService | null;
-  assignmentSubmitter(): SubmitSubmissionService | null;
+function describeAuth(auth: ChaoxingAuth): string {
+  return auth.kind === 'password' ? '账号密码登录' : 'Cookie';
 }
 
 /**
- * 学习通相关服务的持有者。
+ * 凭据优先级：`.env` 高于面板设置。
  *
- * 所有服务都从同一个 `chaoxing` 配置构建；配置为 null 时全部返回 null，
- * API 层据此返回 503 并提示先配置账号。
+ * `.env` 里有账号时，面板对应字段只读——两个来源同时可写必然导致
+ * 「我改了怎么没生效」这类问题。
  */
-function createChaoxingRuntime(options: {
-  config: { chaoxing: ChaoxingConfig | null; timeZone: string };
-  store: ReturnType<typeof openStore>;
-  statusTracker: ReturnType<typeof createStatusTracker>;
-  logger: Logger;
-}): ChaoxingRuntime {
-  const chaoxing = options.config.chaoxing;
-  if (chaoxing === null) {
-    return {
-      startPolling: () => {},
-      stopPolling: () => {},
-      questionService: () => null,
-      draftSubmitter: () => null,
-      assignmentSubmitter: () => null,
-    };
-  }
+function resolveCredentials(
+  envAuth: ChaoxingAuth | null,
+  settings: SettingsStore,
+): { auth: ChaoxingAuth | null; source: CredentialSource } {
+  if (envAuth !== null) return { auth: envAuth, source: 'env' };
 
-  const session = buildChaoxingSession(chaoxing);
-  // 作业轮询和面板取题共用一把门闩：同一时刻只发一个学习通请求，
-  // 避免并发请求/会话刷新互相踩 Cookie。
-  const gate = createChaoxingRequestGate();
-  // 收件箱入口同时用于电脑端抓题与正式提交，复用同一个客户端。
-  const inbox = createChaoxingInboxClient({ session, gate });
-  // 草稿保存与正式提交互斥：同一道作业不能一边走多页草稿、一边正式提交。
-  const submissionLock = createSubmissionLock();
-
-  const poller = createChaoxingPoller({
-    client: createChaoxingClient({ baseUrl: chaoxing.baseUrl, session, gate }),
-    store: options.store,
-    timeZone: options.config.timeZone,
-    baseUrl: chaoxing.baseUrl,
-    intervalMs: chaoxing.pollMs,
-    onInfo: (message) => {
-      options.logger.info(message);
-      options.statusTracker.recordLogin({ kind: 'ok', at: new Date().toISOString() });
-    },
-    onError: (message) => {
-      options.logger.error(message);
-      options.statusTracker.recordError('chaoxing', message);
-    },
-    onLoginError: (kind, message) => {
-      options.statusTracker.recordLogin(loginStateFromError(kind, message));
-    },
-  });
-
-  const questionService = createAssignmentQuestionService({
-    questionClient: createChaoxingQuestionClient({
-      baseUrl: chaoxing.baseUrl,
-      session,
-      gate,
-    }),
-    // taskrefId 作业的题目接口不认；用收件箱里的电脑端入口一次取全部题目。
-    desktopQuestionClient: createChaoxingDesktopQuestionClient({ session, gate, inbox }),
-    baseUrl: chaoxing.baseUrl,
-  });
-
-  const draftSubmitter = createDraftSubmissionService({
-    draftClient: createChaoxingDraftClient({ baseUrl: chaoxing.baseUrl, session, gate }),
-    lock: submissionLock,
-  });
-
-  const assignmentSubmitter = createSubmitSubmissionService({
-    submitClient: createChaoxingSubmitClient({
-      baseUrl: chaoxing.baseUrl,
-      session,
-      gate,
-      inbox,
-    }),
-    lock: submissionLock,
-    // 学习通明确返回成功后立即标完成：既让面板状态跟上，也阻止同一次运行
-    // 内刷新页面/换标签页后重复提交。平台后续状态仍由同步核对。
-    onSubmitted: (assignmentId) => {
-      options.store.updateAssignment(assignmentId, { status: 'done' });
-    },
-  });
-
+  const saved = settings.read().chaoxing;
+  if (saved === null) return { auth: null, source: 'none' };
   return {
-    startPolling: () => poller.start(),
-    stopPolling: () => poller.stop(),
-    questionService: () => questionService,
-    draftSubmitter: () => draftSubmitter,
-    assignmentSubmitter: () => assignmentSubmitter,
+    auth: {
+      kind: 'password',
+      username: saved.username,
+      password: saved.password,
+      fid: saved.fid,
+    },
+    source: 'settings',
   };
 }
 
-function buildChaoxingSession(config: ChaoxingConfig): ChaoxingSession {
-  if (config.auth.kind === 'cookie') {
-    return createCookieSession(config.auth.cookie);
-  }
-  return createChaoxingPasswordSession({
-    username: config.auth.username,
-    password: config.auth.password,
-    fid: config.auth.fid,
-    loginBaseUrl: config.loginBaseUrl,
-  });
+interface SettingsApi {
+  read(): {
+    source: CredentialSource;
+    /** `.env` 里是否已经给了账号（此时面板字段只读） */
+    locked: boolean;
+    configured: boolean;
+    username: string | null;
+    /** 脱敏账号，只露首尾 */
+    usernameMasked: string | null;
+    fid: string | null;
+    /** 凭据文件路径，供排障展示 */
+    path: string;
+  };
+  save(input: { username: string; password: string; fid: string | null }): Promise<
+    { ok: true } | { ok: false; message: string }
+  >;
+}
+
+function createSettingsApi(deps: {
+  envAuth: ChaoxingAuth | null;
+  settings: SettingsStore;
+  runtime: ChaoxingRuntime;
+  logger: { info(message: string): void };
+}): SettingsApi {
+  return {
+    read() {
+      const locked = deps.envAuth !== null;
+      const saved = deps.settings.read().chaoxing;
+      const username = locked
+        ? deps.envAuth?.kind === 'password'
+          ? deps.envAuth.username
+          : null
+        : (saved?.username ?? null);
+      return {
+        source: locked ? 'env' : saved === null ? 'none' : 'settings',
+        locked,
+        configured: locked || saved !== null,
+        username,
+        usernameMasked: username === null ? null : maskUsername(username),
+        fid: locked ? null : (saved?.fid ?? null),
+        path: deps.settings.path,
+      };
+    },
+
+    async save(input) {
+      if (deps.envAuth !== null) {
+        return {
+          ok: false,
+          message: '.env 里已经配置了学习通账号，面板不能覆盖；请先清空 CHAOXING_USERNAME/PASSWORD',
+        };
+      }
+      const username = input.username.trim();
+      if (username === '') return { ok: false, message: '账号不能为空' };
+      if (input.password.trim() === '') return { ok: false, message: '密码不能为空' };
+
+      deps.settings.write({
+        chaoxing: { username, password: input.password, fid: input.fid },
+      });
+      await deps.runtime.reconfigure(
+        { kind: 'password', username, password: input.password, fid: input.fid },
+        'settings',
+      );
+      deps.logger.info('学习通账号已更新，正在使用新凭据同步。');
+      return { ok: true };
+    },
+  };
 }
 
 main().catch((error: unknown) => {

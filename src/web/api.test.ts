@@ -584,3 +584,199 @@ test('草稿保存的 busy / upstream / invalid_answers 映射为 409 / 502 / 40
   assert.equal((await handleApiRequest(req('POST', path, { body }), d)).status, 400);
   d.store.close();
 });
+
+// ── 设置 / 同步 / 批量 ─────────────────────────────────────
+
+test('GET /api/settings 未接线返回 503，接线后返回脱敏视图', () => {
+  const d = deps();
+  assert.equal(call(req('GET', '/api/settings'), d).status, 503);
+
+  d.settings = {
+    read: () => ({
+      source: 'settings' as const,
+      locked: false,
+      configured: true,
+      username: '13800138000',
+      usernameMasked: '138*****000',
+      fid: null,
+      path: 'data/settings.json',
+    }),
+    save: async () => ({ ok: true as const }),
+  };
+  const response = call(req('GET', '/api/settings'), d);
+  assert.equal(response.status, 200);
+  const view = response.json as Record<string, unknown>;
+  assert.equal(view.usernameMasked, '138*****000');
+  assert.equal('password' in view, false, '响应里绝不能出现密码字段');
+  d.store.close();
+});
+
+test('PUT /api/settings 校验入参并把错误透给前端', async () => {
+  const d = deps();
+  const saved: unknown[] = [];
+  d.settings = {
+    read: () => ({
+      source: 'settings' as const,
+      locked: false,
+      configured: true,
+      username: 'u',
+      usernameMasked: 'u',
+      fid: null,
+      path: 'data/settings.json',
+    }),
+    save: async (input) => {
+      saved.push(input);
+      return { ok: true as const };
+    },
+  };
+
+  // 非 JSON 请求体
+  const wrongType = await handleApiRequest(
+    req('PUT', '/api/settings', {
+      body: { username: 'u', password: 'p' },
+      contentType: 'application/x-www-form-urlencoded',
+    }),
+    d,
+  );
+  assert.equal(wrongType.status, 415);
+
+  // 缺字段
+  const missing = await handleApiRequest(
+    req('PUT', '/api/settings', { body: { username: 'u' } }),
+    d,
+  );
+  assert.equal(missing.status, 400);
+
+  // fid 必须是数字
+  const badFid = await handleApiRequest(
+    req('PUT', '/api/settings', { body: { username: 'u', password: 'p', fid: 'x;drop' } }),
+    d,
+  );
+  assert.equal(badFid.status, 400);
+
+  // 控制字符
+  const control = await handleApiRequest(
+    req('PUT', '/api/settings', { body: { username: 'u\nX', password: 'p' } }),
+    d,
+  );
+  assert.equal(control.status, 400);
+
+  // 正常保存
+  const ok = await handleApiRequest(
+    req('PUT', '/api/settings', { body: { username: ' u ', password: 'p', fid: '503' } }),
+    d,
+  );
+  assert.equal(ok.status, 200);
+  assert.deepEqual(saved, [{ username: ' u ', password: 'p', fid: '503' }]);
+  d.store.close();
+});
+
+test('PUT /api/settings 把「.env 已锁定」这类拒绝映射成 400', async () => {
+  const d = deps();
+  d.settings = {
+    read: () => ({
+      source: 'env' as const,
+      locked: true,
+      configured: true,
+      username: 'u',
+      usernameMasked: 'u',
+      fid: null,
+      path: 'data/settings.json',
+    }),
+    save: async () => ({ ok: false as const, message: '.env 里已经配置了学习通账号' }),
+  };
+  const response = await handleApiRequest(
+    req('PUT', '/api/settings', { body: { username: 'u', password: 'p' } }),
+    d,
+  );
+  assert.equal(response.status, 400);
+  const body = response.json as { error: string; message: string };
+  assert.equal(body.error, 'settings_rejected');
+  assert.match(body.message, /\.env/);
+  d.store.close();
+});
+
+test('POST /api/sync 未配置凭据时返回 409，配置后回同步结果', async () => {
+  const d = deps();
+  assert.equal((await handleApiRequest(req('POST', '/api/sync'), d)).status, 503);
+
+  d.sync = async () => null;
+  const notConfigured = await handleApiRequest(req('POST', '/api/sync'), d);
+  assert.equal(notConfigured.status, 409);
+  const body = notConfigured.json as { error: string; message: string };
+  assert.equal(body.error, 'chaoxing_not_configured');
+  assert.match(body.message, /账号/);
+
+  d.sync = async () => ({ ok: true, inserted: 2, updated: 1, skipped: 0, ignored: 3 });
+  const ok = await handleApiRequest(req('POST', '/api/sync'), d);
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.json, { ok: true, inserted: 2, updated: 1, skipped: 0, ignored: 3 });
+
+  // GET 不允许：同步是写操作（会打学习通）
+  assert.equal((await handleApiRequest(req('GET', '/api/sync'), d)).status, 405);
+  d.store.close();
+});
+
+test('POST /api/assignments/batch 批量标记完成/忽略/删除，逐条回报失败', () => {
+  const d = deps();
+  const a = insertAssignment(d.store, { externalId: '1' });
+  const b = insertAssignment(d.store, { externalId: '2' });
+  const missingId = 9999;
+
+  const done = call(
+    req('POST', '/api/assignments/batch', {
+      body: { action: 'done', ids: [a.id, b.id, missingId] },
+    }),
+    d,
+  );
+  assert.equal(done.status, 200);
+  const doneBody = done.json as {
+    ok: boolean;
+    succeeded: number[];
+    failed: Array<{ id: number; message: string }>;
+  };
+  assert.equal(doneBody.ok, false, '有一条不存在，整批不算全成功');
+  assert.deepEqual(doneBody.succeeded, [a.id, b.id]);
+  assert.equal(doneBody.failed[0]?.id, missingId);
+  assert.equal(d.store.getAssignment(a.id)?.status, 'done');
+  assert.equal(d.store.getAssignment(b.id)?.status, 'done');
+
+  const dismiss = call(
+    req('POST', '/api/assignments/batch', { body: { action: 'dismiss', ids: [a.id] } }),
+    d,
+  );
+  assert.equal(dismiss.status, 200);
+  assert.equal(d.store.getAssignment(a.id)?.status, 'dismissed');
+
+  const remove = call(
+    req('POST', '/api/assignments/batch', { body: { action: 'delete', ids: [b.id] } }),
+    d,
+  );
+  assert.equal(remove.status, 200);
+  assert.equal(d.store.getAssignment(b.id), null);
+  const removeBody = remove.json as { note: string };
+  assert.match(removeBody.note, /学习通上的作业不受影响/);
+
+  d.store.close();
+});
+
+test('POST /api/assignments/batch 拒绝非法 action / ids / 超量', () => {
+  const d = deps();
+  const assignment = insertAssignment(d.store);
+  const path = '/api/assignments/batch';
+
+  assert.equal(call(req('POST', path, { body: { action: 'nuke', ids: [assignment.id] } }), d).status, 400);
+  assert.equal(call(req('POST', path, { body: { action: 'done', ids: [] } }), d).status, 400);
+  assert.equal(call(req('POST', path, { body: { action: 'done', ids: ['1'] } }), d).status, 400);
+  assert.equal(call(req('POST', path, { body: { action: 'done', ids: [0] } }), d).status, 400);
+  assert.equal(
+    call(
+      req('POST', path, { body: { action: 'done', ids: Array.from({ length: 201 }, (_, i) => i + 1) } }),
+      d,
+    ).status,
+    400,
+  );
+  // GET 不支持：批量是写操作
+  assert.equal(call(req('GET', path), d).status, 405);
+  d.store.close();
+});

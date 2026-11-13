@@ -28,6 +28,8 @@ export interface ChaoxingPollerOptions {
    * 与 onError 并存：onError 负责日志与最近错误列表，这个负责登录状态。
    */
   onLoginError?: (kind: ChaoxingLoginErrorKind, message: string) => void;
+  /** 一轮同步成功后通知，用于「有新作业」这类后续动作 */
+  onSynced?: (summary: ChaoxingTickResult) => void;
 }
 
 export interface ChaoxingTickResult {
@@ -83,13 +85,21 @@ export function createChaoxingPoller(options: ChaoxingPollerOptions): ChaoxingPo
         `学习通：发现 ${String(parsed.assignments.length)} 条作业，新增 ${String(imported.inserted.length)}，更新 ${String(imported.updated.length)}，跳过 ${String(imported.skipped)}，忽略 ${String(imported.ignored)}`,
       );
 
-      return {
+      const summary: ChaoxingTickResult = {
         ok: true,
         inserted: imported.inserted.length,
         updated: imported.updated.length,
         skipped: imported.skipped,
         ignored: imported.ignored,
       };
+      // 回调放在 return 之前：调用方可能在 onSynced 里就要用这轮结果。
+      // 回调本身抛错不能算同步失败，否则一个 UI 通知错误会让整轮同步白跑。
+      try {
+        options.onSynced?.(summary);
+      } catch (error) {
+        options.onError?.(`同步后回调失败：${messageOf(error)}`);
+      }
+      return summary;
     } catch (error) {
       if (error instanceof ChaoxingLoginError) {
         reportFetchError(error);

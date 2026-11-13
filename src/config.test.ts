@@ -10,7 +10,7 @@ test('没有学习通凭据也能启动，chaoxing 为 null', () => {
   const { config, errors } = loadConfig({});
   assert.deepEqual(errors, []);
   assert.ok(config);
-  assert.equal(config.chaoxing, null, '未配置账号不是启动错误，面板要能起来让用户填');
+  assert.equal(config.chaoxing.auth, null, '未配置账号不是启动错误，面板要能起来让用户填');
   assert.equal(config.httpPort, 8787);
 });
 
@@ -23,7 +23,7 @@ test('合法配置返回 config 且无错误', () => {
   assert.equal(config.httpPassword, null);
   assert.equal(config.dataDir, 'data');
   assert.equal(config.timeZone, 'Asia/Shanghai');
-  assert.equal(config.chaoxing?.auth.kind, 'cookie');
+  assert.equal(config.chaoxing.auth?.kind, 'cookie');
 });
 
 test('端口可覆盖，也允许 0 由系统分配', () => {
@@ -78,7 +78,7 @@ test('qtaskdo 不再读取任何 AI 配置项', () => {
 test('学习通 Cookie 打开同步，默认 30 分钟轮询', () => {
   const { config, errors } = loadConfig({ CHAOXING_COOKIE: TEST_COOKIE });
   assert.deepEqual(errors, []);
-  assert.ok(config?.chaoxing);
+  assert.ok(config?.chaoxing.auth);
   assert.equal(config.chaoxing.auth.kind, 'cookie');
   if (config.chaoxing.auth.kind !== 'cookie') return;
   assert.equal(config.chaoxing.auth.cookie, TEST_COOKIE);
@@ -93,8 +93,7 @@ test('学习通基址去掉尾斜杠，轮询间隔可覆盖', () => {
     CHAOXING_POLL_MS: '120000',
   });
   assert.deepEqual(errors, []);
-  assert.ok(config?.chaoxing);
-  assert.equal(config.chaoxing.baseUrl, 'http://127.0.0.1:9999');
+  assert.equal(config?.chaoxing.baseUrl, 'http://127.0.0.1:9999');
   assert.equal(config.chaoxing.pollMs, 120_000);
 });
 
@@ -155,7 +154,7 @@ test('学习通账号密码启用同步，账号 trim、密码保留原始空白
     CHAOXING_FID: '503',
   });
   assert.deepEqual(errors, []);
-  assert.ok(config?.chaoxing);
+  assert.ok(config?.chaoxing.auth);
   assert.equal(config.chaoxing.auth.kind, 'password');
   if (config.chaoxing.auth.kind !== 'password') return;
   assert.equal(config.chaoxing.auth.username, TEST_PHONE);

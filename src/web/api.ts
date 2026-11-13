@@ -88,6 +88,43 @@ export interface ApiDeps {
   assignmentsDraft?: DraftSubmissionService | null;
   /** 人工确认后正式提交到学习通 */
   assignmentsSubmit?: SubmitSubmissionService | null;
+  /** 立即跑一轮学习通同步；未配置凭据时返回 null */
+  sync?: () => Promise<SyncSummary | null>;
+  /** 学习通账号设置；未接线时 settings 路由返回 503 */
+  settings?: SettingsApi | null;
+}
+
+/** 一轮同步的结果，直接回给面板。 */
+export interface SyncSummary {
+  ok: boolean;
+  inserted: number;
+  updated: number;
+  skipped: number;
+  ignored: number;
+}
+
+/** 设置读写接口。密码永不通过这里返回。 */
+export interface SettingsApi {
+  read(): SettingsView;
+  save(input: {
+    username: string;
+    password: string;
+    fid: string | null;
+  }): Promise<{ ok: true } | { ok: false; message: string }>;
+}
+
+export interface SettingsView {
+  /** 凭据来源：.env / 面板设置 / 未配置 */
+  source: CredentialSource;
+  /** `.env` 已给账号时面板只读 */
+  locked: boolean;
+  configured: boolean;
+  username: string | null;
+  /** 脱敏账号 */
+  usernameMasked: string | null;
+  fid: string | null;
+  /** 凭据文件路径，供排障展示 */
+  path: string;
 }
 
 const MAX_LIMIT = 500;
@@ -99,6 +136,130 @@ function json(status: number, body: unknown): ApiResponse {
 
 function asString(value: unknown): string | null {
   return typeof value === 'string' ? value : null;
+}
+
+/** 有副作用的接口要求 JSON：跨站表单发不出这个 Content-Type。 */
+function isJsonRequest(request: ApiRequest): boolean {
+  return (request.contentType ?? '').toLowerCase().startsWith('application/json');
+}
+
+function unsupportedMediaType(): ApiResponse {
+  return json(415, {
+    error: 'unsupported_media_type',
+    message: '该接口只接受 application/json 请求',
+  });
+}
+
+async function syncNow(deps: ApiDeps): Promise<ApiResponse> {
+  if (deps.sync === undefined || deps.sync === null) {
+    return json(503, { error: 'chaoxing_not_configured' });
+  }
+  const summary = await deps.sync();
+  if (summary === null) {
+    return json(409, {
+      error: 'chaoxing_not_configured',
+      message: '还没配置学习通账号，请先在设置里填写账号密码',
+    });
+  }
+  return json(200, summary);
+}
+
+async function saveSettings(request: ApiRequest, deps: ApiDeps): Promise<ApiResponse> {
+  if (deps.settings === undefined || deps.settings === null) {
+    return json(503, { error: 'settings_unavailable' });
+  }
+  if (!isRecord(request.body)) return json(400, { error: 'invalid_body' });
+
+  const username = asString(request.body.username);
+  const password = asString(request.body.password);
+  const fidRaw = request.body.fid;
+  if (username === null || password === null) {
+    return json(400, { error: 'invalid_body', message: 'username 与 password 必须是字符串' });
+  }
+  if (fidRaw !== undefined && fidRaw !== null && typeof fidRaw !== 'string') {
+    return json(400, { error: 'invalid_body', message: 'fid 必须是字符串或 null' });
+  }
+  // fid 会拼进登录表单，只接受数字，避免任何注入面。
+  const fid = typeof fidRaw === 'string' && fidRaw.trim() !== '' ? fidRaw.trim() : null;
+  if (fid !== null && !/^-?\d+$/.test(fid)) {
+    return json(400, { error: 'invalid_fid', message: 'fid 只能是数字（个人账号留空）' });
+  }
+  if (/[\u0000-\u001f\u007f]/.test(username) || /[\u0000-\u001f\u007f]/.test(password)) {
+    return json(400, { error: 'invalid_body', message: '账号或密码不能包含控制字符' });
+  }
+
+  const result = await deps.settings.save({ username, password, fid });
+  if (!result.ok) {
+    return json(400, { error: 'settings_rejected', message: result.message });
+  }
+  // 回脱敏后的视图，前端不必再取一次；密码不会出现在响应里。
+  return json(200, { ok: true, settings: deps.settings.read() });
+}
+
+const BATCH_ACTIONS = ['done', 'dismiss', 'delete'] as const;
+type BatchAction = (typeof BATCH_ACTIONS)[number];
+
+/**
+ * 批量操作：逐条处理，不因一条失败中断整批。
+ *
+ * 删除只删本地记录，不动学习通；面板必须把这点说清楚，
+ * 所以响应里单独回一句 note。
+ */
+function batchAssignments(request: ApiRequest, deps: ApiDeps): ApiResponse {
+  if (!isRecord(request.body)) return json(400, { error: 'invalid_body' });
+
+  const action = asString(request.body.action);
+  if (action === null || !(BATCH_ACTIONS as readonly string[]).includes(action)) {
+    return json(400, {
+      error: 'invalid_action',
+      message: `action 只能是 ${BATCH_ACTIONS.join(' / ')}`,
+    });
+  }
+  const idsRaw = request.body.ids;
+  if (!Array.isArray(idsRaw) || idsRaw.length === 0) {
+    return json(400, { error: 'invalid_ids', message: 'ids 必须是非空数组' });
+  }
+  // 上限防止一次误操作把整个库清空；超出直接拒绝，而不是静默截断。
+  if (idsRaw.length > 200) {
+    return json(400, { error: 'too_many_ids', message: '一次最多处理 200 条' });
+  }
+
+  const ids: number[] = [];
+  for (const raw of idsRaw) {
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw <= 0) {
+      return json(400, { error: 'invalid_ids', message: 'ids 只能包含正整数' });
+    }
+    ids.push(raw);
+  }
+
+  const succeeded: number[] = [];
+  const failed: Array<{ id: number; message: string }> = [];
+  for (const id of ids) {
+    try {
+      if (action === 'delete') {
+        if (deps.store.deleteAssignment(id)) succeeded.push(id);
+        else failed.push({ id, message: '作业不存在' });
+        continue;
+      }
+      const patch = action === 'done' ? { status: 'done' as const } : { status: 'dismissed' as const };
+      const updated = deps.store.updateAssignment(id, patch);
+      if (updated === null) failed.push({ id, message: '作业不存在' });
+      else succeeded.push(id);
+    } catch (error) {
+      failed.push({ id, message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  return json(200, {
+    ok: failed.length === 0,
+    action: action as BatchAction,
+    succeeded,
+    failed,
+    note:
+      action === 'delete'
+        ? '只删除了本地记录，学习通上的作业不受影响'
+        : '只改了本地状态，学习通上的作业不受影响',
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -161,10 +322,42 @@ export function handleApiRequest(
     return json(200, deps.status());
   }
 
+  // POST /api/sync：立即跑一轮学习通同步，不等轮询周期
+  if (resource === 'sync') {
+    if (segments.length > 2) return json(404, { error: 'not_found' });
+    if (method !== 'POST') return json(405, { error: 'method_not_allowed' });
+    if (!isJsonRequest(request)) return unsupportedMediaType();
+    return syncNow(deps);
+  }
+
+  // GET/PUT /api/settings：学习通账号设置（密码永不返回）
+  if (resource === 'settings') {
+    if (segments.length > 2) return json(404, { error: 'not_found' });
+    if (method === 'GET') {
+      if (deps.settings === undefined || deps.settings === null) {
+        return json(503, { error: 'settings_unavailable' });
+      }
+      return json(200, deps.settings.read());
+    }
+    if (method === 'PUT') {
+      if (!isJsonRequest(request)) return unsupportedMediaType();
+      return saveSettings(request, deps);
+    }
+    return json(405, { error: 'method_not_allowed' });
+  }
+
   if (resource === 'assignments') {
     if (idPart === undefined) {
       if (method === 'GET') return listAssignments(request, deps);
       return json(405, { error: 'method_not_allowed' });
+    }
+
+    // POST /api/assignments/batch：批量完成/忽略/删除本地记录
+    if (idPart === 'batch') {
+      if (segments.length > 3) return json(404, { error: 'not_found' });
+      if (method !== 'POST') return json(405, { error: 'method_not_allowed' });
+      if (!isJsonRequest(request)) return unsupportedMediaType();
+      return batchAssignments(request, deps);
     }
 
     const id = Number(idPart);

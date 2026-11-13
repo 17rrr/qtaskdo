@@ -30,15 +30,39 @@ const els = {
   filterStatus: document.getElementById('filterStatus'),
   filterKeyword: document.getElementById('filterKeyword'),
   refresh: document.getElementById('refresh'),
+  syncNow: document.getElementById('syncNow'),
+  relogin: document.getElementById('relogin'),
+  reloginNote: document.getElementById('reloginNote'),
   list: document.getElementById('list'),
   assignmentCount: document.getElementById('assignmentCount'),
   template: document.getElementById('todoTemplate'),
+  setupPanel: document.getElementById('setupPanel'),
+  setupForm: document.getElementById('setupForm'),
+  setupUsername: document.getElementById('setupUsername'),
+  setupPassword: document.getElementById('setupPassword'),
+  setupFid: document.getElementById('setupFid'),
+  setupSave: document.getElementById('setupSave'),
+  setupNote: document.getElementById('setupNote'),
+  settingsUsername: document.getElementById('settingsUsername'),
+  settingsSource: document.getElementById('settingsSource'),
+  settingsNote: document.getElementById('settingsNote'),
+  settingsEdit: document.getElementById('settingsEdit'),
+  batchBar: document.getElementById('batchBar'),
+  batchCount: document.getElementById('batchCount'),
+  batchDone: document.getElementById('batchDone'),
+  batchDismiss: document.getElementById('batchDismiss'),
+  batchDelete: document.getElementById('batchDelete'),
+  batchClear: document.getElementById('batchClear'),
 };
 
 const answerPanel = createAnswerPanel({ list: els.list, api, setStatus });
 
 /** 内存里的上次数据，用于渲染与避免不必要的重绘 */
 let assignments = [];
+/** 当前勾选的作业 id；批量操作只作用于这些 */
+const selected = new Set();
+/** 最近一次设置视图，用于决定是否显示首屏引导 */
+let settingsView = null;
 
 function setStatus(text, isError) {
   els.status.textContent = text;
@@ -278,12 +302,74 @@ function renderAssignments() {
     node.querySelector('.act-edit').addEventListener('click', () => editAssignment(assignment));
     node.querySelector('.act-delete').addEventListener('click', () => deleteAssignment(assignment.id));
 
-    // 学习通作业都带「AI 答题」入口。生成草稿供人工核对，不自动提交。
+    // 勾选框：批量操作只作用于勾选的作业。重绘后按 selected 恢复。
+    const checkbox = node.querySelector('.act-select');
+    checkbox.checked = selected.has(assignment.id);
+    checkbox.addEventListener('change', () => {
+      if (checkbox.checked) selected.add(assignment.id);
+      else selected.delete(assignment.id);
+      renderBatchBar();
+    });
+
+    // 学习通作业都带「取题作答」入口。答案由人或 agent 填，不自动提交。
     answerPanel.decorate(article, assignment);
 
     fragment.append(node);
   }
   els.list.append(fragment);
+  renderBatchBar();
+}
+
+function renderBatchBar() {
+  // 列表重绘后可能有些 id 已经不在当前筛选结果里，先清掉这些残留。
+  const visible = new Set(assignments.map((a) => a.id));
+  for (const id of [...selected]) {
+    if (!visible.has(id)) selected.delete(id);
+  }
+
+  els.batchBar.hidden = selected.size === 0;
+  els.batchCount.textContent = `已选 ${String(selected.size)} 条`;
+  const busy = selected.size === 0;
+  els.batchDone.disabled = busy;
+  els.batchDismiss.disabled = busy;
+  els.batchDelete.disabled = busy;
+}
+
+/**
+ * 批量操作。
+ *
+ * 删除只删本地记录，不动学习通——这一点必须在确认框里说清楚，
+ * 否则用户会以为作业从平台上消失了。
+ */
+async function batchAction(action) {
+  const ids = [...selected];
+  if (ids.length === 0) return;
+
+  if (action === 'delete') {
+    const confirmed = window.confirm(
+      `删除 ${String(ids.length)} 条本地记录？\n\n` +
+        '只会从本程序里移除，学习通上的作业和已提交内容不受影响。\n\n继续？',
+    );
+    if (!confirmed) return;
+  }
+
+  try {
+    const result = await api('/api/assignments/batch', {
+      method: 'POST',
+      body: JSON.stringify({ action, ids }),
+    });
+    selected.clear();
+    await loadAssignments();
+    const failed = Array.isArray(result.failed) ? result.failed.length : 0;
+    setStatus(
+      failed === 0
+        ? `已处理 ${String(result.succeeded.length)} 条`
+        : `处理 ${String(result.succeeded.length)} 条，失败 ${String(failed)} 条`,
+      failed !== 0,
+    );
+  } catch (error) {
+    setStatus(error.message, true);
+  }
 }
 
 function currentFilter() {
@@ -311,6 +397,14 @@ async function loadStatus() {
     CREDENTIAL_LABELS[status.credentialSource] ?? status.credentialSource;
   els.serverTime.textContent = formatClock(status.now);
 
+  // 登录失败时把具体原因写在「重新登录」旁边，避免用户只看到「账号或密码错误」。
+  if (status.login.kind === 'auth' || status.login.kind === 'verification' || status.login.kind === 'network') {
+    els.reloginNote.textContent = status.login.message ?? '';
+  } else {
+    els.reloginNote.textContent = '';
+  }
+  els.relogin.disabled = status.credentialSource === 'none';
+
   const hasErrors = status.recentErrors.length > 0;
   els.errorsBox.hidden = !hasErrors;
   els.errors.textContent = '';
@@ -318,6 +412,105 @@ async function loadStatus() {
     const item = document.createElement('li');
     item.textContent = `[${formatTime(error.at)}] ${error.source}: ${error.message}`;
     els.errors.append(item);
+  }
+}
+
+/**
+ * 读设置并决定界面形态。
+ *
+ * 没配置账号时首屏就是配置引导——这是唯一必填项，不该藏在设置页里。
+ * `.env` 已给账号时表单只读，避免「我改了怎么没生效」。
+ */
+async function loadSettings() {
+  let view = null;
+  try {
+    view = await api('/api/settings');
+  } catch {
+    // 设置接口不可用（例如测试夹具没接线）时退化成「不显示引导」，
+    // 让作业列表仍然可用。
+    els.setupPanel.hidden = true;
+    return;
+  }
+  settingsView = view;
+
+  const needsSetup = view.configured !== true;
+  els.setupPanel.hidden = !needsSetup;
+  els.settingsUsername.textContent = view.usernameMasked ?? '未配置';
+  els.settingsSource.textContent = CREDENTIAL_LABELS[view.source] ?? view.source;
+  els.settingsNote.textContent = view.locked
+    ? `.env 里已配置账号，面板不能覆盖；凭据文件：${view.path}`
+    : `凭据保存在 ${view.path}（仅本机，不进日志）。`;
+  els.settingsEdit.textContent = needsSetup ? '填写账号' : '修改账号';
+
+  if (needsSetup) {
+    els.setupUsername.value = '';
+    els.setupPassword.value = '';
+    els.setupFid.value = '';
+    els.setupUsername.focus();
+  } else {
+    els.setupPassword.value = '';
+  }
+}
+
+async function saveSetup(event) {
+  event.preventDefault();
+  const username = els.setupUsername.value.trim();
+  const password = els.setupPassword.value;
+  const fidRaw = els.setupFid.value.trim();
+
+  if (username === '' || password.trim() === '') {
+    els.setupNote.textContent = '账号和密码都要填。';
+    return;
+  }
+
+  els.setupSave.disabled = true;
+  els.setupNote.textContent = '正在保存并登录学习通…';
+  try {
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ username, password, fid: fidRaw === '' ? null : fidRaw }),
+    });
+    els.setupPassword.value = '';
+    els.setupNote.textContent = '已保存，正在同步…';
+    await loadSettings();
+    // 保存后服务端已经用新凭据跑了一轮同步，这里直接刷新列表即可。
+    await refreshAll();
+    els.setupNote.textContent = '';
+    setStatus('账号已保存，已开始同步');
+  } catch (error) {
+    els.setupNote.textContent = error.message;
+    setStatus(error.message, true);
+  } finally {
+    els.setupSave.disabled = false;
+  }
+}
+
+/** 手动同步：不等 30 分钟轮询，立刻打一次学习通。 */
+async function syncNow() {
+  els.syncNow.disabled = true;
+  els.syncNow.textContent = '同步中…';
+  try {
+    const summary = await api('/api/sync', { method: 'POST', body: '{}' });
+    await refreshAll();
+    setStatus(
+      `同步完成：新增 ${String(summary.inserted)}，更新 ${String(summary.updated)}，跳过 ${String(summary.skipped)}`,
+    );
+  } catch (error) {
+    setStatus(error.message, true);
+  } finally {
+    els.syncNow.disabled = false;
+    els.syncNow.textContent = '立即同步';
+  }
+}
+
+/** 重新登录：清掉失败冷却并重建会话，用于「密码改对了但还显示旧错误」。 */
+async function relogin() {
+  els.relogin.disabled = true;
+  try {
+    await syncNow();
+    await loadStatus();
+  } finally {
+    els.relogin.disabled = false;
   }
 }
 
@@ -390,7 +583,7 @@ async function deleteAssignment(id) {
 
 async function refreshAll() {
   try {
-    await Promise.all([loadStatus(), loadAssignments()]);
+    await Promise.all([loadStatus(), loadSettings(), loadAssignments()]);
     setStatus(`已更新 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`);
   } catch (error) {
     setStatus(error.message, true);
@@ -398,6 +591,25 @@ async function refreshAll() {
 }
 
 els.refresh.addEventListener('click', refreshAll);
+els.syncNow.addEventListener('click', () => void syncNow());
+els.relogin.addEventListener('click', () => void relogin());
+els.setupForm.addEventListener('submit', (event) => void saveSetup(event));
+els.settingsEdit.addEventListener('click', () => {
+  if (settingsView?.locked === true) {
+    setStatus('.env 里已配置账号，请先清空 CHAOXING_USERNAME/PASSWORD', true);
+    return;
+  }
+  els.setupPanel.hidden = false;
+  els.setupUsername.focus();
+});
+els.batchDone.addEventListener('click', () => void batchAction('done'));
+els.batchDismiss.addEventListener('click', () => void batchAction('dismiss'));
+els.batchDelete.addEventListener('click', () => void batchAction('delete'));
+els.batchClear.addEventListener('click', () => {
+  selected.clear();
+  for (const box of els.list.querySelectorAll('.act-select')) box.checked = false;
+  renderBatchBar();
+});
 els.filterStatus.addEventListener('change', () => void loadAssignments());
 
 let keywordTimer = null;
@@ -415,7 +627,9 @@ void (async () => {
     setStatus(error.message, true);
   }
   // 每 15 秒刷新状态与列表，随时看到新同步进来的作业。
+  // 正在填答案时不要重绘列表：那会把输入框里的内容清空。
   setInterval(() => {
+    if (answerPanel.busy()) return;
     void refreshAll();
   }, 15_000);
 })();
