@@ -14,6 +14,7 @@
  */
 import { spawn } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 
@@ -86,6 +87,7 @@ export const Config = z === null
       httpPassword: z.string().default('').description('qtaskdo 的 HTTP_PASSWORD；留空表示未设置'),
       workspaceId: z.string().default('').description('「交给 agent 作答」时新会话所属工作区 id；留空按 qtaskdoDir 分组'),
       agentPreset: z.string().default('').description('作业会话的 agent 预设 id；留空用默认预设（保留全部工具，实验作业需要操作电脑）'),
+      homeworkDir: z.string().default('').description('作业会话的工作目录；留空用 <qtaskdoDir>/data/homework。不要指向 qtaskdo 源码目录'),
     });
 
 function configOf(ctx, config) {
@@ -106,6 +108,13 @@ function configOf(ctx, config) {
      * 只有明确想让作业会话只用固定工具集时才配它。
      */
     agentPreset: raw.agentPreset ? String(raw.agentPreset) : '',
+    /**
+     * 作业会话的工作目录。
+     *
+     * 默认 `<qtaskdoDir>/data/homework`。**不要指向 qtaskdoDir 本身**：那里有
+     * `AGENTS.md` 与开发 skill，agent 会把自己当成仓库维护者。
+     */
+    homeworkDir: raw.homeworkDir ? String(raw.homeworkDir) : '',
   };
 }
 
@@ -505,8 +514,8 @@ function registerAgentRoute(ctx, cfg, sidecar) {
             '2. 答完调用 `qtaskdo_save_draft` 保存为学习通草稿，answers 数组每项形如',
             '   { questionId: <题目的 externalId>, index: <题号>, answer: "<答案>" }。',
             '3. 如果这是实验作业、需要真的操作电脑（跑脚本、处理文件、做图），就去做——',
-            '   产物放到作业要求的路径，再在答案里写清楚你做了什么、结果在哪。',
-            '   不需要操作电脑的作业，不要为了研究工具而翻 qtaskdo 源码或建临时脚本。',
+            '   产物放在当前工作目录下，再在答案里写清楚你做了什么、结果在哪。',
+            '   不需要操作电脑的作业，直接答题即可。',
             '4. 不要尝试正式提交——正式提交只能由用户在作业面板里二次确认。',
             '5. 完成后简短说明每题答案要点，以及（如适用）产出的文件路径。',
           ].join('\n');
@@ -572,12 +581,46 @@ function registerAgentRoute(ctx, cfg, sidecar) {
  * 优先按工作区路径解析出 workspaceId——这样会话会落进 GUI 里
  * `D:\project\qtaskdo` 那一组；解析不到就退回 cwd（会话仍可见，但在 Ungrouped）。
  */
+/**
+ * 作业会话的工作目录。
+ *
+ * **不能用 qtaskdoDir。** 那是 qtaskdo 自己的源码仓库，里面有 `AGENTS.md`
+ * （写着「Private project repository」）和一整套开发 skill。agent 一进去就会被
+ * 注入这些内容，然后把自己当成这个仓库的维护者：翻源码、写临时脚本、跑 codegraph，
+ * 而不是去做作业。这不是 prompt 能压住的——那是它启动时看到的身份。
+ *
+ * 所以作业会话跑在独立的作业目录里：既没有项目指令污染，也是实验作业
+ * 应该放产物的位置。
+ */
+function homeworkDirOf(cfg) {
+  if (cfg.homeworkDir) return cfg.homeworkDir;
+  // 默认放在 qtaskdo 的 data 下而不是旁边：data/ 已经在 .gitignore 里，
+  // 产物不会误入版本库。
+  const base = cfg.qtaskdoDir || '';
+  return base ? join(base, 'data', 'homework') : join(process.cwd(), 'qtaskdo-homework');
+}
+
+/** 确保作业目录存在；失败就让调用方看到真实错误，而不是后面莫名其妙的 ENOENT。 */
+async function ensureHomeworkDir(cfg) {
+  const dir = homeworkDirOf(cfg);
+  await mkdir(dir, { recursive: true });
+  return dir;
+}
+
+/**
+ * 新会话该挂到哪。
+ *
+ * 工作目录永远是作业目录（见 homeworkDirOf 的注释）。工作区分组则尽量挂到
+ * 那个目录上——传 workspaceId 时 Host 会自动 attachSession；拿不到就退回 cwd
+ * （会话仍可见，只是在 Ungrouped）。
+ */
 async function resolveSessionTarget(ctx, cfg) {
-  const dir = cfg.qtaskdoDir;
+  const dir = await ensureHomeworkDir(cfg);
+
   if (cfg.workspaceId) return { workspaceId: cfg.workspaceId };
 
   const registry = ctx.get('workspaceRegistry');
-  if (registry !== undefined && registry !== null && dir) {
+  if (registry !== undefined && registry !== null) {
     try {
       const workspace = await registry.resolveByPath(dir);
       if (workspace !== undefined && workspace !== null) return { workspaceId: workspace.id };
@@ -585,7 +628,7 @@ async function resolveSessionTarget(ctx, cfg) {
       // resolveByPath 对不存在/不可 realpath 的路径会 reject，退回 cwd。
     }
   }
-  return dir ? { cwd: dir } : {};
+  return { cwd: dir };
 }
 
 /** Host 的 create/prompt 没有内置超时；不给上限就会一直挂着。 */

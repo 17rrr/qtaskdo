@@ -84,6 +84,41 @@ await sessionController.prompt({
 `agent-prompt-failed` 并带着 `sessionId`，看起来像是 prompt 内容有问题。
 传 `AbortSignal.timeout(ms)` 即可。注意 `create(request)` 只收一个参数，不需要 signal。
 
+## 作业会话必须有自己干净的工作目录
+
+最初把会话的 `cwd` 设成了 `qtaskdoDir`（即 `D:\project\qtaskdo`）。结果第一次真实
+测试就翻车：agent 不去答题，而是翻 qtaskdo 源码、写临时脚本、跑 codegraph。
+
+根因在会话日志里一眼可见——agent 启动时被注入了这些：
+
+```
+<system-reminder>
+The following workspace instructions may be relevant to your work...
+Instructions from: AGENTS.md
+
+# qtaskdo
+
+Private project repository.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live as GitHub Issues in this repo...
+```
+
+它拿到的是「你是这个私有仓库的维护者」这套身份，自然会去维护仓库。
+**这不是 prompt 能压住的**——那是它在第一次思考之前就看到的东西。
+
+所以作业会话现在跑在 `<qtaskdoDir>/data/homework`：
+
+- 没有 `AGENTS.md`、没有开发 skill，agent 只会看到「这是一份作业」；
+- 实验作业的产物有地方放，且 `data/` 在 `.gitignore` 里，不会误入版本库；
+- 要换位置配 `homeworkDir`。
+
+工作区分组仍尽量挂到那个目录上（传 `workspaceId` 才会 `attachSession`），
+解析不到就退回 `cwd`。
+
 ## 后果
 
 - 点「交给 agent 作答」会新建一个会话，用户能在会话列表里看到它边做边存草稿。

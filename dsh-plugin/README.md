@@ -53,6 +53,20 @@ Client 改动支持 HMR；**Host `index.js` 改动需要重启 DSH** 才生效�
 | `httpPassword` | 空 | 可改用环境变量 `QTASKDO_HTTP_PASSWORD` |
 | `workspaceId` | 空 | 「交给 agent 作答」时新会话所属工作区；留空按 `qtaskdoDir` 解析 |
 | `agentPreset` | 空 | 作业会话的 agent 预设；**留空用默认预设**，保留全部工具 |
+| `homeworkDir` | `<qtaskdoDir>/data/homework` | 作业会话的工作目录；**不要指向 qtaskdo 源码目录** |
+
+### 作业会话的工作目录
+
+点「交给 agent 作答」时，新会话的工作目录是 `<qtaskdoDir>/data/homework`，
+**不是 qtaskdo 源码目录**。
+
+这一点踩过坑：最初 `cwd` 设成了 `D:\project\qtaskdo`，结果 agent 一启动就被注入
+本仓库的 `AGENTS.md`（「Private project repository」）和整套开发 skill，
+于是它把自己当成仓库维护者——翻源码、写临时脚本、跑 codegraph，就是不做作业。
+prompt 压不住这个，那是它启动时看到的身份。
+
+现在作业会话跑在独立目录里：没有项目指令污染，实验作业的产物也有地方放
+（`data/` 在 `.gitignore` 里，不会误入版本库）。要换位置就配 `homeworkDir`。
 
 ### 为什么不收紧作业会话的工具
 

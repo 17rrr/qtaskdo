@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createNetServer } from 'node:net';
@@ -563,7 +563,7 @@ test('「交给 agent 作答」优先按工作区归组，拿不到才退回 cwd
   // 有 workspaceRegistry 且能解析：应传 workspaceId 而不是 cwd
   plugin.ctx.get = (name) => {
     if (name === 'workspaceRegistry') {
-      return { async resolveByPath(path) { return path === 'D:/project/qtaskdo' ? { id: 'ws-1' } : undefined; } };
+      return { async resolveByPath(path) { return path.includes('homework') ? { id: 'ws-1' } : undefined; } };
     }
     if (name === 'sessionController') {
       return {
@@ -624,7 +624,11 @@ test('工作区解析失败时退回 cwd，不阻断交活', async () => {
       body: JSON.stringify({ assignmentId: 8 }),
     });
     assert.equal(result.status, 200, '工作区解析失败不该阻断交活');
-    assert.deepEqual(created, [{ cwd: 'D:/project/qtaskdo' }]);
+    // 关键：cwd 必须是作业目录，不能是 qtaskdo 源码目录——
+    // 那里有 AGENTS.md 和开发 skill，agent 会把自己当成仓库维护者。
+    assert.equal(created.length, 1);
+    assert.match(created[0].cwd, /homework$/);
+    assert.doesNotMatch(created[0].cwd, /qtaskdo$/);
   } finally {
     plugin.dispose();
     await stub.close();
@@ -811,5 +815,82 @@ test('prompt 明确允许实验作业操作电脑', async () => {
   } finally {
     plugin.dispose();
     await stub.close();
+  }
+});
+
+test('作业会话的工作目录绝不能是 qtaskdo 源码目录', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const created = [];
+  // 没有 workspaceRegistry：直接走 cwd 分支，最能暴露问题
+  plugin.ctx.get = (name) => {
+    if (name === 'sessionController') {
+      return {
+        async create(request) { created.push(request); return { sessionId: 'sess-dir' }; },
+        async prompt() { return { accepted: true }; },
+      };
+    }
+    return undefined;
+  };
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: 'D:/project/qtaskdo',
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 31 }),
+    });
+
+    const cwd = created[0].cwd;
+    // 源码目录里有 AGENTS.md（"Private project repository"）+ 开发 skill，
+    // agent 一进去就以为自己是仓库维护者。这是真实发生过的 bug。
+    assert.ok(!/^[A-Za-z]:[\\/]project[\\/]qtaskdo$/i.test(cwd), '不能等于 qtaskdoDir 本身: ' + cwd);
+    assert.match(cwd.replace(/\\/g, '/'), /\/data\/homework$/, '应落在 data/homework: ' + cwd);
+  } finally {
+    plugin.dispose();
+    await stub.close();
+  }
+});
+
+test('homeworkDir 可配置，且目录会被真的建出来', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const created = [];
+  plugin.ctx.get = (name) => {
+    if (name === 'sessionController') {
+      return {
+        async create(request) { created.push(request); return { sessionId: 'sess-custom' }; },
+        async prompt() { return { accepted: true }; },
+      };
+    }
+    return undefined;
+  };
+
+  const custom = join(tmpdir(), 'qtaskdo-hw-' + String(Date.now()));
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: 'D:/project/qtaskdo',
+      homeworkDir: custom,
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 32 }),
+    });
+    assert.equal(result.status, 200, result.body);
+    assert.equal(created[0].cwd, custom);
+    assert.equal(statSync(custom).isDirectory(), true, '作业目录应被创建');
+  } finally {
+    plugin.dispose();
+    await stub.close();
+    await rm(custom, { recursive: true, force: true });
   }
 });
