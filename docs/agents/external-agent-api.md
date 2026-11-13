@@ -5,7 +5,7 @@ qtaskdo 自身不调用任何模型，只做学习通与本地库之间的通信
 
 不需要 MCP、SDK 或额外的模型配置——只要能发 HTTP 请求即可。qtaskdo 持有学习通登录态并负责所有写操作，外部 agent 不接触学习通账号密码。
 
-> 对应版本：qtaskdo 0.1.0（提交 `7b21215`，2026-11-12）。
+> 对应版本：qtaskdo 0.1.0（2026-11-14）。
 > 目录结构、部署方式见根目录 `README.md`；本文只描述外部 agent 的接口契约。
 
 ## 1. 工作模型
@@ -228,10 +228,58 @@ Content-Type: application/json
 | `GET` | `/api/assignments/:id` | 读取单条作业 |
 | `PATCH` | `/api/assignments/:id` | 更新 `title` / `detail` / `dueAt` / `status` / `priority` / `needsReview` |
 | `DELETE` | `/api/assignments/:id` | 删除本地作业（不删除学习通数据） |
+| `POST` | `/api/assignments/batch` | 批量 `done` / `dismiss` / `delete` |
+| `POST` | `/api/sync` | 立即同步一轮，不等轮询周期 |
 | `GET` | `/api/status` | 运行状态：`credentialSource`、`login`、`now`、最近错误 |
+| `GET` | `/api/settings` | 账号设置视图（脱敏，永不回密码） |
+| `PUT` | `/api/settings` | 保存账号；`.env` 已配置时返回 400 |
 
 `POST /api/assignments/:id/answers` 已在 ADR 0010 中删除：qtaskdo 不内置 AI，
 取题只走 `/questions`，答案由 agent 自己生成后交给 `/draft` 或 `/submit`。
+
+#### 批量操作
+
+```http
+POST /api/assignments/batch
+{ "action": "done" | "dismiss" | "delete", "ids": [1, 2, 3] }
+```
+
+逐条处理，不因一条失败中断整批；一次最多 200 条。响应：
+
+```json
+{ "ok": true, "action": "done", "succeeded": [1, 2], "failed": [{ "id": 3, "message": "作业不存在" }],
+  "note": "只改了本地状态，学习通上的作业不受影响" }
+```
+
+`delete` 只删本地记录，不动学习通。
+
+#### 立即同步
+
+```http
+POST /api/sync
+```
+
+返回 `{ ok, inserted, updated, skipped, ignored }`。还没配置学习通账号时返回 **409**
+`chaoxing_not_configured`——这是「你先去填账号」而不是错误。
+
+#### 账号设置
+
+```http
+GET  /api/settings
+PUT  /api/settings   { "username": "...", "password": "...", "fid": null }
+```
+
+`GET` 只返回脱敏视图：
+
+```json
+{ "source": "env" | "settings" | "none", "locked": false, "configured": true,
+  "username": "13800138000", "usernameMasked": "138*****000", "fid": null,
+  "path": "data/settings.json" }
+```
+
+密码**永远不出现在响应里**。`locked: true` 表示 `.env` 已给账号，面板不能覆盖；
+此时 `PUT` 返回 400 并提示先清空 `CHAOXING_USERNAME` / `CHAOXING_PASSWORD`。
+`fid` 只接受数字，账号密码拒绝控制字符。
 
 ## 5. 答案格式
 
@@ -302,6 +350,13 @@ Content-Type: application/json
 | 502 | `upstream` | 学习通明确拒绝或上游错误；看 `message` |
 | 502 | `unknown` | 提交结果未知；先去学习通网页确认，禁止重试 |
 | 503 | `chaoxing_not_configured` | 服务未初始化学习通 |
+| 409 | `chaoxing_not_configured` | `POST /api/sync` 时还没配置账号；先填账号 |
+| 400 | `invalid_action` | 批量操作的 `action` 不是 `done`/`dismiss`/`delete` |
+| 400 | `invalid_ids` | 批量操作的 `ids` 不是非空正整数数组 |
+| 400 | `too_many_ids` | 批量操作一次超过 200 条 |
+| 400 | `invalid_fid` | `PUT /api/settings` 的 `fid` 不是数字 |
+| 400 | `settings_rejected` | 账号设置被拒（例如 `.env` 已锁定）；看 `message` |
+| 503 | `settings_unavailable` | 该部署没接设置存储 |
 
 ## 8. Agent 的安全规则
 
