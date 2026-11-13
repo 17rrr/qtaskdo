@@ -38,7 +38,7 @@ async function start(options: { password?: string | null; staticDir?: string } =
     api: {
       store,
       timeZone: TZ,
-      status: () => tracker.snapshot({ aiEnabled: false, timeZone: TZ }),
+      status: () => tracker.snapshot({ timeZone: TZ }),
     },
   });
   const port = await server.start();
@@ -209,10 +209,12 @@ test('/api/status 反映运行状态', async () => {
   try {
     const response = await fetch(`${h.baseUrl}/api/status`);
     const status = (await response.json()) as {
-      aiEnabled: boolean;
+      credentialSource: string;
+      login: { kind: string };
       now: string;
     };
-    assert.equal(status.aiEnabled, false);
+    assert.equal(status.credentialSource, 'none');
+    assert.equal(status.login.kind, 'unknown');
     assert.match(status.now, /\+08:00$/, '时间应带本时区偏移');
   } finally {
     await h.stop();

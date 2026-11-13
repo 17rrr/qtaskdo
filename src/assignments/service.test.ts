@@ -6,8 +6,7 @@ import type {
   ChaoxingQuestionClient,
   ChaoxingQuestionTarget,
 } from '../sources/chaoxing/question-client.ts';
-import type { AnswerSolver } from './solver.ts';
-import { buildQuestionTarget, createAssignmentAnswerService } from './service.ts';
+import { buildQuestionTarget, createAssignmentQuestionService } from './service.ts';
 
 const HTML = `
   <div class="TiMu" data-question-id="q1">
@@ -103,44 +102,10 @@ test('从作业还原 workId/courseId/classId，workId 可从链接兜底', () =
   assert.equal(buildQuestionTarget(assignment({ courseId: null })), null);
 });
 
-test('抓题 + AI 答案成功，返回题目与草稿', async () => {
+test('取题返回题目与警告，不调用任何模型', async () => {
   const { client, targets } = questionClient({ ok: true, html: HTML, url: 'u' });
-  const solver: AnswerSolver = {
-    model: 'test-model',
-    async solve() {
-      return [{ question_id: 'q1', answer: 'B', explanation: '1+1=2', confidence: 0.99 }];
-    },
-  };
-  const service = createAssignmentAnswerService({
+  const service = createAssignmentQuestionService({
     questionClient: client,
-    solver,
-    baseUrl: 'https://mooc1.chaoxing.com',
-  });
-
-  const result = await service.answer(assignment());
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  assert.equal(result.questions.length, 1);
-  assert.equal(result.drafts[0]?.answer, 'B');
-  assert.equal(result.aiEnabled, true);
-  assert.equal(result.model, 'test-model');
-  assert.equal(result.aiError, null);
-  assert.equal(targets[0]?.workId, '42');
-});
-
-test('模式 B：只取题目，不调用服务端 AI', async () => {
-  const { client } = questionClient({ ok: true, html: HTML, url: 'u' });
-  let solved = false;
-  const solver: AnswerSolver = {
-    model: 'test-model',
-    async solve() {
-      solved = true;
-      return [];
-    },
-  };
-  const service = createAssignmentAnswerService({
-    questionClient: client,
-    solver,
     baseUrl: 'https://mooc1.chaoxing.com',
   });
 
@@ -149,118 +114,70 @@ test('模式 B：只取题目，不调用服务端 AI', async () => {
   if (!result.ok) return;
   assert.equal(result.questions.length, 1);
   assert.equal(result.questions[0]?.externalId, 'q1');
-  assert.equal(solved, false, 'questions() 不应调用 AI');
+  assert.equal(targets[0]?.workId, '42');
 });
 
-test('AI 未配置时仍返回题目，方便人工作答', async () => {
-  const { client } = questionClient({ ok: true, html: HTML, url: 'u' });
-  const service = createAssignmentAnswerService({
-    questionClient: client,
-    solver: null,
-    baseUrl: 'https://mooc1.chaoxing.com',
+test('同一道作业并发取题时返回 busy，避免重复请求学习通', async () => {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
   });
-
-  const result = await service.answer(assignment());
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  assert.equal(result.questions.length, 1);
-  assert.equal(result.drafts.length, 0);
-  assert.equal(result.aiEnabled, false);
-  assert.match(result.aiError ?? '', /未配置 AI/);
-});
-
-test('AI 第一次格式错误时带 feedback 重试一次', async () => {
-  const { client } = questionClient({ ok: true, html: HTML, url: 'u' });
-  const feedbacks: Array<string | undefined> = [];
-  const solver: AnswerSolver = {
-    model: 'm',
-    async solve(_questions, feedback) {
-      feedbacks.push(feedback);
-      if (feedback === undefined) return { not: 'an array' };
-      return [{ question_id: 'q1', answer: 'B', confidence: 0.8 }];
+  const service = createAssignmentQuestionService({
+    questionClient: {
+      async fetchQuestions() {
+        await gate;
+        return { ok: true, html: HTML, url: 'u' };
+      },
     },
-  };
-  const service = createAssignmentAnswerService({
-    questionClient: client,
-    solver,
     baseUrl: 'https://mooc1.chaoxing.com',
   });
 
-  const result = await service.answer(assignment());
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  assert.equal(result.drafts.length, 1);
-  assert.equal(feedbacks.length, 2);
-  assert.match(feedbacks[1] ?? '', /不是 JSON 数组/);
-});
+  const first = service.questions(assignment());
+  const second = await service.questions(assignment());
+  assert.equal(second.ok, false);
+  if (!second.ok) assert.equal(second.code, 'busy');
 
-test('AI 两次都失败时保留题目并回报错误', async () => {
-  const { client } = questionClient({ ok: true, html: HTML, url: 'u' });
-  const errors: string[] = [];
-  let calls = 0;
-  const solver: AnswerSolver = {
-    model: 'm',
-    async solve() {
-      calls += 1;
-      throw new Error('model down');
-    },
-  };
-  const service = createAssignmentAnswerService({
-    questionClient: client,
-    solver,
-    baseUrl: 'https://mooc1.chaoxing.com',
-    onAiError: (message) => errors.push(message),
-  });
-
-  const result = await service.answer(assignment());
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  assert.equal(result.questions.length, 1);
-  assert.equal(result.drafts.length, 0);
-  assert.match(result.aiError ?? '', /model down/);
-  assert.equal(errors.length, 1);
-  assert.equal(calls, 1, '网络/传输错误不应重试');
+  release();
+  const settled = await first;
+  assert.equal(settled.ok, true);
 });
 
 test('抓题失败与解析失败分别返回结构化错误', async () => {
-  const fetchFail = createAssignmentAnswerService({
+  const fetchFail = createAssignmentQuestionService({
     questionClient: questionClient({
       ok: false,
       error: { kind: 'auth', message: '登录失效' },
     }).client,
-    solver: null,
     baseUrl: 'https://mooc1.chaoxing.com',
   });
-  const fetchResult = await fetchFail.answer(assignment());
+  const fetchResult = await fetchFail.questions(assignment());
   assert.equal(fetchResult.ok, false);
   if (!fetchResult.ok) {
     assert.equal(fetchResult.code, 'fetch');
     assert.match(fetchResult.message, /登录失效/);
   }
 
-  const parseFail = createAssignmentAnswerService({
+  const parseFail = createAssignmentQuestionService({
     questionClient: questionClient({ ok: true, html: '<p>无题目</p>', url: 'u' }).client,
-    solver: null,
     baseUrl: 'https://mooc1.chaoxing.com',
   });
-  const parseResult = await parseFail.answer(assignment());
+  const parseResult = await parseFail.questions(assignment());
   assert.equal(parseResult.ok, false);
   if (!parseResult.ok) assert.equal(parseResult.code, 'parse');
 });
 
 test('taskrefId 作业通过收件箱电脑端入口取题', async () => {
   const desktop = desktopClient({ ok: true, html: HTML, url: 'dowork' });
-  const service = createAssignmentAnswerService({
+  const service = createAssignmentQuestionService({
     questionClient: questionClient({
       ok: false,
       error: { kind: 'parse', message: '此作业已被老师删除' },
     }).client,
     desktopQuestionClient: desktop.client,
-    solver: null,
     baseUrl: 'https://mooc1.chaoxing.com',
   });
 
-  const result = await service.answer(
+  const result = await service.questions(
     assignment({
       externalId: '100',
       url:
@@ -271,23 +188,21 @@ test('taskrefId 作业通过收件箱电脑端入口取题', async () => {
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.equal(result.questions.length, 1);
-  assert.equal(result.aiEnabled, false);
   assert.deepEqual(desktop.workIds, ['100']);
 });
 
 test('普通作业的登录失败不会触发电脑端降级', async () => {
   const desktop = desktopClient({ ok: true, html: HTML, url: 'dowork' });
-  const service = createAssignmentAnswerService({
+  const service = createAssignmentQuestionService({
     questionClient: questionClient({
       ok: false,
       error: { kind: 'auth', message: '登录失效' },
     }).client,
     desktopQuestionClient: desktop.client,
-    solver: null,
     baseUrl: 'https://mooc1.chaoxing.com',
   });
 
-  const result = await service.answer(assignment());
+  const result = await service.questions(assignment());
   assert.equal(result.ok, false);
   if (!result.ok) {
     assert.equal(result.code, 'fetch');
@@ -297,12 +212,11 @@ test('普通作业的登录失败不会触发电脑端降级', async () => {
 });
 
 test('没有电脑端题目源时 taskrefId 作业返回 missing_target', async () => {
-  const service = createAssignmentAnswerService({
+  const service = createAssignmentQuestionService({
     questionClient: questionClient({ ok: true, html: HTML, url: 'u' }).client,
-    solver: null,
     baseUrl: 'https://mooc1.chaoxing.com',
   });
-  const result = await service.answer(
+  const result = await service.questions(
     assignment({
       externalId: '100',
       url:

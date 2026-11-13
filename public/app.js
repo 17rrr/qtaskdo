@@ -8,9 +8,22 @@ import { createAnswerPanel } from './answers.js';
 const STATUS_LABELS = { pending: '待办', done: '已完成', dismissed: '已忽略' };
 const PRIORITY_LABELS = { low: '低', normal: '普通', high: '高' };
 
+/** 登录状态文案：面板据此告诉用户「为什么没有作业」。 */
+const LOGIN_LABELS = {
+  unconfigured: '未配置账号',
+  unknown: '未知',
+  ok: '已登录',
+  auth: '账号或密码错误',
+  verification: '需要验证码',
+  network: '网络不通',
+};
+
+const CREDENTIAL_LABELS = { env: '.env', settings: '面板设置', none: '未配置' };
+
 const els = {
   status: document.getElementById('status'),
-  aiState: document.getElementById('aiState'),
+  loginState: document.getElementById('loginState'),
+  credentialSource: document.getElementById('credentialSource'),
   serverTime: document.getElementById('serverTime'),
   errorsBox: document.getElementById('errorsBox'),
   errors: document.getElementById('errors'),
@@ -292,8 +305,10 @@ async function loadAssignments() {
 async function loadStatus() {
   const status = await api('/api/status');
 
-  els.aiState.textContent = status.aiEnabled ? '已启用' : '未配置';
-  els.aiState.className = `value ${status.aiEnabled ? 'ok' : 'off'}`;
+  els.loginState.textContent = LOGIN_LABELS[status.login.kind] ?? status.login.kind;
+  els.loginState.className = `value ${status.login.kind === 'ok' ? 'ok' : 'off'}`;
+  els.credentialSource.textContent =
+    CREDENTIAL_LABELS[status.credentialSource] ?? status.credentialSource;
   els.serverTime.textContent = formatClock(status.now);
 
   const hasErrors = status.recentErrors.length > 0;

@@ -1,5 +1,6 @@
 import type { Store } from '../../store/index.ts';
 import type { ChaoxingClient } from './client.ts';
+import { ChaoxingLoginError, type ChaoxingLoginErrorKind } from './auth.ts';
 import { parseHomeworkHtml } from './parse.ts';
 import { importChaoxingAssignments } from './sync.ts';
 
@@ -22,6 +23,11 @@ export interface ChaoxingPollerOptions {
   includeOverdue?: boolean;
   onInfo?: (message: string) => void;
   onError?: (message: string) => void;
+  /**
+   * 登录失败时单独上报，让面板区分「账号密码错 / 需要验证码 / 网络不通」。
+   * 与 onError 并存：onError 负责日志与最近错误列表，这个负责登录状态。
+   */
+  onLoginError?: (kind: ChaoxingLoginErrorKind, message: string) => void;
 }
 
 export interface ChaoxingTickResult {
@@ -51,7 +57,7 @@ export function createChaoxingPoller(options: ChaoxingPollerOptions): ChaoxingPo
     try {
       const fetched = await options.client.fetchHomeworkHtml();
       if (!fetched.ok) {
-        options.onError?.(`学习通同步失败：${fetched.error.message}`);
+        reportFetchError(fetched.error);
         return emptyResult(false);
       }
 
@@ -85,8 +91,26 @@ export function createChaoxingPoller(options: ChaoxingPollerOptions): ChaoxingPo
         ignored: imported.ignored,
       };
     } catch (error) {
+      if (error instanceof ChaoxingLoginError) {
+        reportFetchError(error);
+        return emptyResult(false);
+      }
       options.onError?.(`学习通同步异常：${messageOf(error)}`);
       return emptyResult(false);
+    }
+  }
+
+  /** 把同步/登录失败同时喂给日志与登录状态两条通道。 */
+  function reportFetchError(error: { kind?: string; message: string }): void {
+    options.onError?.(`学习通同步失败：${error.message}`);
+    const kind = error.kind;
+    if (
+      kind === 'auth' ||
+      kind === 'verification' ||
+      kind === 'network' ||
+      kind === 'http'
+    ) {
+      options.onLoginError?.(kind as ChaoxingLoginErrorKind, error.message);
     }
   }
 

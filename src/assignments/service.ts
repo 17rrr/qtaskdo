@@ -6,62 +6,43 @@ import type {
 } from '../sources/chaoxing/question-client.ts';
 import { parseQuestionPage } from '../sources/chaoxing/question-parse.ts';
 import type { ChaoxingError } from '../sources/chaoxing/types.ts';
-import type { AnswerSolver } from './solver.ts';
-import type {
-  AnswerAssignmentResult,
-  AssignmentQuestion,
-  AssignmentQuestionsResult,
-} from './types.ts';
-import {
-  AnswerValidationError,
-  validateAnswerDrafts,
-  type ValidateAnswersResult,
-} from './validate.ts';
+import type { AssignmentQuestionsResult } from './types.ts';
 
 /**
- * 「学习通作业 → 抓题 → AI 草稿」的编排层。
+ * 「学习通作业 → 取题」的编排层。
  *
- * 它只依赖两个接缝：题目客户端（学习通）与答案生成器（AI）。HTTP、HTML 解析、
- * AI 传输分别在各自模块里；这一层负责：
+ * qtaskdo 不生成答案，也不持有任何模型凭据：它只是 agent 与学习通之间的
+ * 通信层。这一层负责：
  * - 从 Assignment 里还原 externalId / courseId / classId
  * - 题目抓取失败/解析失败时返回结构化错误
- * - AI 未配置时仍返回题目，方便人工作答
- * - AI 返回格式错误时带 feedback 重试一次，之后保留题目并给出错误
+ * - taskrefId 作业走收件箱电脑端入口
  *
  * 永远不提交作业，也不把答案写回学习通。
  */
 
-export interface AssignmentAnswerService {
-  answer(assignment: Assignment): Promise<AnswerAssignmentResult>;
+export interface AssignmentQuestionService {
   /**
-   * 模式 B：只抓题、不调用服务端 AI。外部 agent 拿到题目后自己作答，
+   * 只抓题。外部 agent 拿到题目后自己作答，
    * 再通过 `/draft` 或 `/submit` 把答案交回来。
    */
   questions(assignment: Assignment): Promise<AssignmentQuestionsResult>;
 }
 
-export interface AssignmentAnswerServiceOptions {
+export interface AssignmentQuestionServiceOptions {
   questionClient: ChaoxingQuestionClient;
   /**
    * taskrefId 作业的电脑端题目源。`selectWorkQuestion` 不认 taskrefId；
    * 传 null 时这类作业返回 missing_target。
    */
   desktopQuestionClient?: ChaoxingDesktopQuestionClient | null;
-  solver: AnswerSolver | null;
   baseUrl: string;
-  /** 最终 AI 失败时通知状态栏；题目抓取失败由调用方根据返回值处理 */
-  onAiError?: (message: string) => void;
 }
 
-export function createAssignmentAnswerService(
-  options: AssignmentAnswerServiceOptions,
-): AssignmentAnswerService {
+export function createAssignmentQuestionService(
+  options: AssignmentQuestionServiceOptions,
+): AssignmentQuestionService {
   const inFlight = new Set<number>();
 
-  /**
-   * 只抓题、解析；不调用 AI。`answer` 和 `questions` 共用这一段，
-   * 避免外部 agent 取题时被迫消耗服务端 AI 额度。
-   */
   async function fetchQuestionsOnce(assignment: Assignment): Promise<AssignmentQuestionsResult> {
     const target = buildQuestionTarget(assignment);
     const desktop = options.desktopQuestionClient ?? null;
@@ -111,76 +92,20 @@ export function createAssignmentAnswerService(
     return { ok: true, questions: parsed.questions, warnings: parsed.warnings };
   }
 
-  async function answerOnce(assignment: Assignment): Promise<AnswerAssignmentResult> {
-    const fetched = await fetchQuestionsOnce(assignment);
-    if (!fetched.ok) return fetched;
-    const { questions } = fetched;
-    const warnings = [...fetched.warnings];
-
-    if (options.solver === null) {
-      return {
-        ok: true,
-        questions,
-        drafts: [],
-        warnings,
-        aiEnabled: false,
-        model: null,
-        aiError: '未配置 AI，已只获取题目；请配置 AI_BASE_URL / AI_API_KEY / AI_MODEL',
-      };
-    }
-
-    const solved = await solveWithRetry(options.solver, questions);
-    if (!solved.ok) {
-      options.onAiError?.(solved.message);
-      return {
-        ok: true,
-        questions,
-        drafts: [],
-        warnings,
-        aiEnabled: true,
-        model: options.solver.model,
-        aiError: solved.message,
-      };
-    }
-
-    return {
-      ok: true,
-      questions,
-      drafts: solved.drafts,
-      warnings: [...warnings, ...solved.warnings],
-      aiEnabled: true,
-      model: options.solver.model,
-      aiError: null,
-    };
-  }
-
-  async function runExclusive<T>(
-    assignment: Assignment,
-    action: () => Promise<T>,
-    busy: T,
-  ): Promise<T> {
-    if (inFlight.has(assignment.id)) return busy;
-    inFlight.add(assignment.id);
-    try {
-      return await action();
-    } finally {
-      inFlight.delete(assignment.id);
-    }
-  }
-
   return {
-    answer(assignment: Assignment): Promise<AnswerAssignmentResult> {
-      return runExclusive(assignment, () => answerOnce(assignment), {
-        ok: false,
-        code: 'busy',
-        message: '正在获取题目/生成答案，请稍候再试',
-      });
-    },
     questions(assignment: Assignment): Promise<AssignmentQuestionsResult> {
-      return runExclusive(assignment, () => fetchQuestionsOnce(assignment), {
-        ok: false,
-        code: 'busy',
-        message: '正在获取题目/生成答案，请稍候再试',
+      // 同一道作业同时只允许一个取题请求：学习通有风控，重复请求既浪费
+      // 又容易触发验证码。
+      if (inFlight.has(assignment.id)) {
+        return Promise.resolve({
+          ok: false,
+          code: 'busy',
+          message: '正在获取题目，请稍候再试',
+        });
+      }
+      inFlight.add(assignment.id);
+      return fetchQuestionsOnce(assignment).finally(() => {
+        inFlight.delete(assignment.id);
       });
     },
   };
@@ -246,31 +171,6 @@ function desktopWorkIdOf(
   );
 }
 
-async function solveWithRetry(
-  solver: AnswerSolver,
-  questions: AssignmentQuestion[],
-): Promise<
-  | ({ ok: true } & ValidateAnswersResult)
-  | { ok: false; message: string }
-> {
-  let feedback: string | undefined;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const raw = await solver.solve(questions, feedback);
-      return { ok: true, ...validateAnswerDrafts(raw, questions, solver.model) };
-    } catch (error) {
-      // 只对「格式不对」重试：网络/401/超时重试一次只会把等待时间和
-      // AI 费用翻倍，而且把传输错误当 feedback 对模型没有帮助。
-      if (attempt === 0 && error instanceof AnswerValidationError) {
-        feedback = error.feedback;
-        continue;
-      }
-      return { ok: false, message: `AI 答案生成失败：${messageOf(error)}` };
-    }
-  }
-  return { ok: false, message: 'AI 答案生成失败' };
-}
-
 function digitsOf(value: string | null): string | null {
   if (value === null) return null;
   const trimmed = value.trim();
@@ -299,8 +199,4 @@ function safeReferer(url: string | null): string | null {
   } catch {
     return null;
   }
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

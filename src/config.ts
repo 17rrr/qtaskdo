@@ -1,14 +1,5 @@
 import { isValidTimeZone } from './time.ts';
 
-/** AI 服务配置。未配置时仍可取题，只是不自动生成答案草稿。 */
-export interface AiConfig {
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-  /** 单次调用超时（毫秒） */
-  timeoutMs: number;
-}
-
 /**
  * 学习通认证方式。
  *
@@ -42,10 +33,13 @@ export interface Config {
   dataDir: string;
   /** 时区，决定相对时间换算与展示 */
   timeZone: string;
-  /** AI 配置；null 表示未配置，仍可只取题 */
-  ai: AiConfig | null;
-  /** 学习通作业同步配置。当前产品只服务学习通，因此必填 */
-  chaoxing: ChaoxingConfig;
+  /**
+   * 学习通作业同步配置。
+   *
+   * 可以为 null：qtaskdo 是 agent 与学习通之间的通信层，没配置账号时
+   * 进程仍要能起来，好让用户在面板里把账号填进去。
+   */
+  chaoxing: ChaoxingConfig | null;
 }
 
 export interface LoadResult {
@@ -56,7 +50,6 @@ export interface LoadResult {
 const DEFAULT_HTTP_PORT = 8787;
 const DEFAULT_DATA_DIR = 'data';
 const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
-const DEFAULT_AI_TIMEOUT_MS = 60 * 1000;
 const DEFAULT_HTTP_HOST = '127.0.0.1';
 const DEFAULT_CHAOXING_BASE_URL = 'https://mooc1.chaoxing.com';
 const DEFAULT_CHAOXING_LOGIN_BASE_URL = 'https://passport2.chaoxing.com';
@@ -162,34 +155,6 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
     errors.push(`配置 TZ 不是合法时区名，当前为 "${timeZone}"`);
   }
 
-  const aiTimeoutMs = positiveInt('AI_TIMEOUT_MS', DEFAULT_AI_TIMEOUT_MS, 1);
-
-  // AI 是可选层：三项齐全才启用，缺任一项则只能取题、不能自动生成答案。
-  // 不把 AI 设为必填，是为了让「只想先跑通取题链路」和测试环境都能启动。
-  const aiBaseUrl = optional('AI_BASE_URL');
-  const aiApiKey = optional('AI_API_KEY');
-  const aiModel = optional('AI_MODEL');
-
-  let ai: AiConfig | null = null;
-  // 用显式 && 连判而不是 filter 计数 + 类型断言：这样三个变量在同一处被收窄成 string，
-  // 不需要 `as string`，将来加字段也不会漏判。
-  if (aiBaseUrl !== undefined && aiApiKey !== undefined && aiModel !== undefined) {
-    ai = {
-      baseUrl: aiBaseUrl,
-      apiKey: aiApiKey,
-      model: aiModel,
-      timeoutMs: aiTimeoutMs,
-    };
-  } else if (aiBaseUrl !== undefined || aiApiKey !== undefined || aiModel !== undefined) {
-    // 配一半比不配更危险：会静默不生成答案且没人知道。直接判配置错误。
-    const missing = [
-      aiBaseUrl === undefined ? 'AI_BASE_URL' : null,
-      aiApiKey === undefined ? 'AI_API_KEY' : null,
-      aiModel === undefined ? 'AI_MODEL' : null,
-    ].filter((k): k is string => k !== null);
-    errors.push(`AI 配置不完整，缺少 ${missing.join(', ')}（三项都填才启用 AI，否则请全部留空）`);
-  }
-
   // 学习通是唯一来源：账号密码是产品默认，Cookie 保留为兼容/调试模式。
   // 两者互斥，避免「Cookie 已过期但账号密码可用」时行为取决于实现细节。
   const chaoxingUsername = optional('CHAOXING_USERNAME');
@@ -261,18 +226,9 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
     };
   }
 
-  // 已经有具体的 Chaoxing 配置错误时，不再补一条「必须配置」，否则会给用户
-  // 一个与真实修复动作相矛盾的提示（例如「账号密码与 Cookie 只能留一种」）。
-  if (
-    chaoxing === null &&
-    !errors.some((error) => error.includes('学习通') || error.includes('CHAOXING_'))
-  ) {
-    errors.push(
-      '必须配置学习通账号密码（CHAOXING_USERNAME / CHAOXING_PASSWORD）或 CHAOXING_COOKIE',
-    );
-  }
-
-  if (errors.length > 0 || chaoxing === null) return { config: null, errors };
+  // 没配置凭据不是启动错误：进程要能起来，好让用户在面板里填账号。
+  // 真正的「必须配置」由面板首屏的配置引导承担。
+  if (errors.length > 0) return { config: null, errors };
 
   return {
     config: {
@@ -281,7 +237,6 @@ export function loadConfig(env: Record<string, string | undefined>): LoadResult 
       httpPassword,
       dataDir,
       timeZone,
-      ai,
       chaoxing,
     },
     errors,

@@ -1,14 +1,13 @@
-// 学习通 AI 答案草稿的请求状态与渲染。
+// 学习通作业题目与答案的渲染与提交。
 //
-// 从 app.js 抽出来，原因有两个：
-// - app.js 已经接近单文件可维护上限；
-// - 答案草稿有自己的缓存/请求状态，和「作业列表怎么渲染」不是同一件事。
+// qtaskdo 不生成答案：题目从 `/questions` 取回，答案由人（或 DSH 里的 agent）
+// 填进来，再通过 `/draft` 或 `/submit` 交回学习通。
 //
 // 仍然无构建、无框架；通过 list/api/setStatus 注入依赖，不读全局变量。
 
 export function createAnswerPanel({ list, api, setStatus }) {
   const cache = new Map();
-  const answering = new Set();
+  const loading = new Set();
   const saving = new Set();
   const submitting = new Set();
   // 本次会话已成功正式提交的作业；列表 15 秒刷新后不能把提交按钮重新启用。
@@ -19,26 +18,30 @@ export function createAnswerPanel({ list, api, setStatus }) {
   // 最近一次草稿/提交结果；列表 15 秒重绘后仍要能看到成功或逐题失败原因。
   const outcomes = new Map();
 
+  function articleFor(todoId) {
+    return list.querySelector(`.todo[data-id="${String(todoId)}"]`);
+  }
+
   function containerFor(todoId) {
-    const article = list.querySelector(`.todo[data-id="${String(todoId)}"]`);
+    const article = articleFor(todoId);
     return article === null ? null : article.querySelector('.todo-answers');
   }
 
   function setButtonState(todoId) {
-    const article = list.querySelector(`.todo[data-id="${String(todoId)}"]`);
+    const article = articleFor(todoId);
     const button = article === null ? null : article.querySelector('.act-answer');
     if (button === null) return;
-    const busy = answering.has(todoId) || saving.has(todoId) || submitting.has(todoId);
+    const busy = loading.has(todoId) || saving.has(todoId) || submitting.has(todoId);
     button.disabled = busy;
-    button.textContent = answering.has(todoId)
-      ? '抓题中…'
+    button.textContent = loading.has(todoId)
+      ? '取题中…'
       : submitting.has(todoId)
         ? '提交中…'
         : saving.has(todoId)
           ? '保存中…'
           : cache.has(todoId)
-            ? '重新生成'
-            : 'AI 答题';
+            ? '收起题目'
+            : '取题作答';
   }
 
   function renderForTodo(todoId, data) {
@@ -135,49 +138,62 @@ export function createAnswerPanel({ list, api, setStatus }) {
     container.prepend(error);
   }
 
-  async function answer(todo) {
-    if (answering.has(todo.id) || saving.has(todo.id) || submitting.has(todo.id)) return;
-    answering.add(todo.id);
-    setButtonState(todo.id);
-
-    const previous = cache.get(todo.id);
+  /** 取题：只读，不写学习通。缓存命中时只切换展开/收起。 */
+  async function loadQuestions(todo) {
+    if (loading.has(todo.id) || saving.has(todo.id) || submitting.has(todo.id)) return;
     const container = containerFor(todo.id);
-    if (container !== null && previous === undefined) {
+    if (cache.has(todo.id)) {
+      if (container !== null) container.hidden = !container.hidden;
+      setButtonState(todo.id);
+      return;
+    }
+
+    loading.add(todo.id);
+    setButtonState(todo.id);
+    if (container !== null) {
       container.hidden = false;
       container.textContent = '';
-      const loading = document.createElement('p');
-      loading.className = 'answer-missing';
-      loading.textContent = '正在获取题目并请求 AI 生成草稿…';
-      container.append(loading);
+      const waiting = document.createElement('p');
+      waiting.className = 'answer-missing';
+      waiting.textContent = '正在从学习通获取题目…';
+      container.append(waiting);
     }
 
     try {
-      const data = await api(`/api/assignments/${encodeURIComponent(String(todo.id))}/answers`, {
-        method: 'POST',
-        body: JSON.stringify({}),
-      });
-      cache.set(todo.id, data);
-      // 重新生成后答案集变了，允许再次正式提交。
-      submitted.delete(todo.id);
-      unknown.delete(todo.id);
-      outcomes.delete(todo.id);
-      renderForTodo(todo.id, data);
-      setStatus('AI 草稿已生成，请人工核对');
+      const data = await api(
+        `/api/assignments/${encodeURIComponent(String(todo.id))}/questions`,
+      );
+      // 把题目整理成「题目 + 可编辑答案」的视图状态。
+      const view = {
+        questions: data.questions,
+        warnings: data.warnings ?? [],
+        answers: {},
+      };
+      cache.set(todo.id, view);
+      renderForTodo(todo.id, view);
+      setStatus(`已获取 ${String(view.questions.length)} 道题`);
     } catch (error) {
-      // 重新生成失败时保留上一次草稿，不能让一次失败把已有结果清空。
-      if (previous !== undefined) {
-        renderForTodo(todo.id, previous);
-      } else {
-        const current = containerFor(todo.id);
-        if (current !== null) current.textContent = '';
-      }
+      if (container !== null) container.textContent = '';
       showError(todo.id, error.message);
       outcomes.set(todo.id, { kind: 'error', message: error.message });
       setStatus(error.message, true);
     } finally {
-      answering.delete(todo.id);
+      loading.delete(todo.id);
       setButtonState(todo.id);
     }
+  }
+
+  /** 读取面板上当前填写的答案。 */
+  function currentAnswers(todoId) {
+    const view = cache.get(todoId);
+    if (view === undefined) return [];
+    const answers = [];
+    for (const question of view.questions) {
+      const value = (view.answers[question.externalId] ?? '').trim();
+      if (value === '') continue;
+      answers.push({ questionId: question.externalId, index: question.index, answer: value });
+    }
+    return answers;
   }
 
   /**
@@ -185,7 +201,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
    * 服务端还要求 confirm=true，并且只构造 tempSave=true 的请求。
    */
   async function saveDraft(todoId) {
-    if (saving.has(todoId) || submitting.has(todoId) || answering.has(todoId)) return;
+    if (saving.has(todoId) || submitting.has(todoId) || loading.has(todoId)) return;
     if (submitted.has(todoId) || unknown.has(todoId)) {
       setStatus('这条作业已正式提交或提交结果未知，不能再写草稿', true);
       return;
@@ -194,17 +210,14 @@ export function createAnswerPanel({ list, api, setStatus }) {
       setStatus('作业已完成或已忽略，不能保存草稿', true);
       return;
     }
-    const data = cache.get(todoId);
-    if (data === undefined) return;
-
-    const answers = draftAnswers(data);
+    const answers = currentAnswers(todoId);
     if (answers.length === 0) {
-      setStatus('没有可保存的 AI 答案', true);
+      setStatus('还没有填写任何答案', true);
       return;
     }
 
     const confirmed = window.confirm(
-      `将把 ${String(answers.length)} 道题的 AI 答案保存到学习通草稿。\n\n` +
+      `将把 ${String(answers.length)} 道题的答案保存到学习通草稿。\n\n` +
         '只保存草稿，不会正式提交。保存后请到学习通网页人工核对并手动提交。\n\n继续？',
     );
     if (!confirmed) return;
@@ -221,7 +234,6 @@ export function createAnswerPanel({ list, api, setStatus }) {
       if (container !== null) showSaveResult(container, result);
       setStatus(result.message ?? '已保存到学习通草稿');
     } catch (error) {
-      // 保存失败时保留已有 AI 草稿，只在容器顶部补一条错误说明。
       outcomes.set(todoId, { kind: 'error', message: error.message });
       showError(todoId, error.message);
       setStatus(error.message, true);
@@ -232,11 +244,11 @@ export function createAnswerPanel({ list, api, setStatus }) {
   }
 
   /**
-   * 正式提交：不可撤回。要求每一题都有非空 AI 草稿，并由用户二次确认。
+   * 正式提交：不可撤回。要求每一题都有非空答案，并由用户二次确认。
    * 服务端还会再次要求 confirm=true，且只构造 pyFlag=3 的表单。
    */
   async function submitAll(todoId) {
-    if (submitting.has(todoId) || saving.has(todoId) || answering.has(todoId)) return;
+    if (submitting.has(todoId) || saving.has(todoId) || loading.has(todoId)) return;
     if (unknown.has(todoId)) {
       setStatus('上次提交结果未知，请先到学习通网页确认，不能直接重试', true);
       return;
@@ -245,15 +257,15 @@ export function createAnswerPanel({ list, api, setStatus }) {
       setStatus('作业已忽略，不能正式提交；如需提交请先恢复为待办状态', true);
       return;
     }
-    const data = cache.get(todoId);
-    if (data === undefined) return;
+    const view = cache.get(todoId);
+    if (view === undefined) return;
 
-    const answers = draftAnswers(data);
+    const answers = currentAnswers(todoId);
     if (answers.length === 0) {
-      setStatus('没有可提交的 AI 答案', true);
+      setStatus('还没有填写任何答案', true);
       return;
     }
-    const missing = data.questions.length - answers.length;
+    const missing = view.questions.length - answers.length;
     if (missing > 0) {
       setStatus(`还有 ${String(missing)} 道题没有答案，不能正式提交`, true);
       return;
@@ -285,7 +297,6 @@ export function createAnswerPanel({ list, api, setStatus }) {
       if (container !== null) showSaveResult(container, result, 'submit');
       setStatus(result.message ?? '已正式提交到学习通');
     } catch (error) {
-      // 正式提交失败时保留 AI 草稿和页面状态，只补一条错误说明。
       if (error.code === 'unknown') {
         unknown.add(todoId);
         submitted.delete(todoId);
@@ -307,7 +318,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
   }
 
   return {
-    /** 给学习通作业追加答案容器和按钮；缓存命中时直接恢复上次草稿。 */
+    /** 给学习通作业追加题目容器和按钮；缓存命中时直接恢复上次视图。 */
     decorate(article, todo) {
       statusById.set(todo.id, todo.status);
       const answers = document.createElement('div');
@@ -325,13 +336,13 @@ export function createAnswerPanel({ list, api, setStatus }) {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'act-answer';
-      button.textContent = answering.has(todo.id)
-        ? '抓题中…'
+      button.textContent = loading.has(todo.id)
+        ? '取题中…'
         : cached === undefined
-          ? 'AI 答题'
-          : '重新生成';
-      button.disabled = answering.has(todo.id);
-      button.addEventListener('click', () => void answer(todo));
+          ? '取题作答'
+          : '收起题目';
+      button.disabled = loading.has(todo.id);
+      button.addEventListener('click', () => void loadQuestions(todo));
       article.querySelector('.todo-actions').prepend(button);
     },
   };
@@ -343,26 +354,14 @@ function renderAnswers(container, data, options = {}) {
   const header = document.createElement('div');
   header.className = 'answer-header';
   const title = document.createElement('span');
-  title.textContent = data.aiEnabled
-    ? `AI 草稿${data.model === null ? '' : ` · ${data.model}`}`
-    : '未配置 AI，仅显示题目';
+  title.textContent = `题目 · ${String(data.questions.length)} 道`;
   const disclaimer = document.createElement('span');
   disclaimer.textContent = '请人工核对 · 提交需二次确认';
   header.append(title, disclaimer);
   container.append(header);
 
-  if (data.drafts.length > 0 && options.onSaveDraft !== undefined) {
-    container.append(buildSaveBar(options));
-  }
+  container.append(buildSaveBar(options));
 
-  if (data.aiError !== null) {
-    const error = document.createElement('p');
-    error.className = 'answer-warning';
-    error.textContent = data.aiError;
-    container.append(error);
-  }
-
-  const draftById = new Map(data.drafts.map((draft) => [draft.questionExternalId, draft]));
   for (const question of data.questions) {
     const card = document.createElement('article');
     card.className = 'answer-card';
@@ -372,46 +371,48 @@ function renderAnswers(container, data, options = {}) {
     stem.textContent = `${String(question.index)}. ${question.stem}`;
     card.append(stem);
 
+    if (question.typeLabel !== null && question.typeLabel !== '') {
+      const type = document.createElement('div');
+      type.className = 'answer-meta';
+      type.textContent = question.typeLabel;
+      card.append(type);
+    }
+
     if (question.options.length > 0) {
-      const options = document.createElement('div');
-      options.className = 'answer-options';
+      const optionList = document.createElement('div');
+      optionList.className = 'answer-options';
       for (const option of question.options) {
         const row = document.createElement('div');
         row.textContent = `${option.label}. ${option.text}`;
-        options.append(row);
+        optionList.append(row);
       }
-      card.append(options);
+      card.append(optionList);
     }
 
-    const draft = draftById.get(question.externalId);
-    if (draft === undefined) {
-      const missing = document.createElement('p');
-      missing.className = 'answer-missing';
-      missing.textContent = data.aiEnabled ? '没有 AI 答案，请人工作答' : 'AI 未配置';
-      card.append(missing);
-    } else {
-      const answer = document.createElement('div');
-      answer.className = 'answer-value';
-      const label = document.createElement('strong');
-      label.textContent = 'AI 答案：';
-      answer.append(label, draft.answer);
-      card.append(answer);
-
-      if (draft.explanation !== null) {
-        const explanation = document.createElement('p');
-        explanation.className = 'answer-explanation';
-        explanation.textContent = draft.explanation;
-        card.append(explanation);
+    // 题目图片：文本 agent 读不到，但人能看到，所以直接给链接。
+    if (question.images.length > 0) {
+      const images = document.createElement('div');
+      images.className = 'answer-meta';
+      for (const src of question.images) {
+        const link = document.createElement('a');
+        link.href = src;
+        link.target = '_blank';
+        link.rel = 'noreferrer noopener';
+        link.textContent = '题目图片';
+        images.append(link, ' ');
       }
-
-      const meta = document.createElement('div');
-      meta.className = 'answer-meta';
-      const confidence = document.createElement('span');
-      confidence.className = 'badge';
-      confidence.textContent = `置信度 ${String(Math.round(draft.confidence * 100))}%`;
-      meta.append(confidence);
-      card.append(meta);
+      card.append(images);
     }
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'answer-input';
+    input.placeholder = '填写答案（单选如 A，多选如 A,C，判断如 对/错）';
+    input.value = data.answers[question.externalId] ?? '';
+    input.addEventListener('input', () => {
+      data.answers[question.externalId] = input.value;
+    });
+    card.append(input);
 
     container.append(card);
   }
@@ -491,26 +492,6 @@ function buildSaveBar(options) {
 
   bar.append(draftGroup, submitGroup);
   return bar;
-}
-
-/**
- * 把面板上的草稿转成 API 形状。
- * questionId 用题目 externalId（学习通页面里的题目标识），index 供服务端兜底匹配。
- */
-function draftAnswers(data) {
-  const questionById = new Map(data.questions.map((question) => [question.externalId, question]));
-  const answers = [];
-  for (const draft of data.drafts) {
-    const answer = typeof draft.answer === 'string' ? draft.answer.trim() : '';
-    const question = questionById.get(draft.questionExternalId);
-    if (answer === '' || question === undefined) continue;
-    answers.push({
-      questionId: question.externalId,
-      index: question.index,
-      answer,
-    });
-  }
-  return answers;
 }
 
 function showSaveResult(container, result, mode = 'draft') {

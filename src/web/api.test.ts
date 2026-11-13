@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   createStatusTracker,
   handleApiRequest,
+  loginStateFromError,
   type ApiDeps,
   type ApiRequest,
   type ApiResponse,
@@ -13,7 +14,7 @@ import type {
   DraftSubmissionService,
 } from '../assignments/draft-service.ts';
 import type { SubmitSubmissionService } from '../assignments/submit-service.ts';
-import type { AssignmentAnswerService } from '../assignments/service.ts';
+import type { AssignmentQuestionService } from '../assignments/service.ts';
 import type { AssignmentQuestion } from '../assignments/types.ts';
 import type { NewAssignment } from '../domain.ts';
 
@@ -26,7 +27,7 @@ function deps(store?: Store): ApiDeps {
   return {
     store: s,
     timeZone: TZ,
-    status: () => tracker.snapshot({ aiEnabled: false, timeZone: TZ }),
+    status: () => tracker.snapshot({ timeZone: TZ }),
   };
 }
 
@@ -266,7 +267,8 @@ test('GET /api/status 返回运行状态快照', () => {
   assert.equal(response.status, 200);
   const status = response.json as Record<string, unknown>;
   assert.deepEqual(status.recentErrors, []);
-  assert.equal(status.aiEnabled, false);
+  assert.equal(status.credentialSource, 'none', '默认没有凭据');
+  assert.deepEqual(status.login, { kind: 'unknown' });
   assert.equal(status.now, '2025-10-27T18:00:00+08:00');
   d.store.close();
 });
@@ -275,10 +277,29 @@ test('状态收集器只保留最近若干条错误，且最新的在前', () =>
   const tracker = createStatusTracker(() => new Date('2025-10-27T10:00:00Z'));
   for (let i = 0; i < 30; i += 1) tracker.recordError('chaoxing', `错误 ${String(i)}`);
 
-  const snapshot = tracker.snapshot({ aiEnabled: true, timeZone: TZ });
+  const snapshot = tracker.snapshot({ timeZone: TZ });
   assert.equal(snapshot.recentErrors.length, 20, '应截断到上限');
   assert.equal(snapshot.recentErrors[0]?.message, '错误 29', '最新的排在最前');
-  assert.equal(snapshot.aiEnabled, true);
+});
+
+test('状态收集器区分凭据来源与登录失败类型', () => {
+  const tracker = createStatusTracker(() => new Date('2025-10-27T10:00:00Z'));
+  tracker.setCredentialSource('settings');
+  tracker.recordLogin({ kind: 'ok', at: '2025-10-27T10:00:00.000Z' });
+  assert.equal(tracker.snapshot({ timeZone: TZ }).login.kind, 'ok');
+  assert.equal(tracker.snapshot({ timeZone: TZ }).credentialSource, 'settings');
+
+  tracker.recordLogin(loginStateFromError('verification', '需要验证码'));
+  const failed = tracker.snapshot({ timeZone: TZ });
+  assert.equal(failed.login.kind, 'verification');
+  if (failed.login.kind === 'verification') {
+    assert.match(failed.login.message, /验证码/);
+  }
+
+  tracker.recordLogin(loginStateFromError('auth', '账号密码错误'));
+  assert.equal(tracker.snapshot({ timeZone: TZ }).login.kind, 'auth');
+  tracker.recordLogin(loginStateFromError('network', '请求超时'));
+  assert.equal(tracker.snapshot({ timeZone: TZ }).login.kind, 'network');
 });
 
 test('未知路径与方法返回 404 / 405', () => {
@@ -289,71 +310,9 @@ test('未知路径与方法返回 404 / 405', () => {
   d.store.close();
 });
 
-// ── 学习通答题 ─────────────────────────────────────────────
+// ── 取题 ───────────────────────────────────────────────────
 
-test('POST /api/assignments/:id/answers 抓题并返回 AI 草稿，不存在的服务返回 503', async () => {
-  const d = deps();
-  const assignment = insertAssignment(d.store);
-
-  const withoutService = await handleApiRequest(
-    req('POST', `/api/assignments/${String(assignment.id)}/answers`),
-    d,
-  );
-  assert.equal(withoutService.status, 503);
-
-  const assignments: AssignmentAnswerService = {
-    async answer(target) {
-      assert.equal(target.id, assignment.id);
-      return {
-        ok: true,
-        questions: QUESTIONS,
-        drafts: [
-          {
-            questionExternalId: 'q1',
-            answer: 'B',
-            explanation: null,
-            confidence: 0.9,
-            model: 'm',
-          },
-        ],
-        warnings: [],
-        aiEnabled: true,
-        model: 'm',
-        aiError: null,
-      };
-    },
-    async questions() {
-      return { ok: true, questions: QUESTIONS, warnings: [] };
-    },
-  };
-  d.assignments = assignments;
-
-  const response = await handleApiRequest(
-    req('POST', `/api/assignments/${String(assignment.id)}/answers`),
-    d,
-  );
-  assert.equal(response.status, 200);
-  const body = response.json as { ok: boolean; drafts: Array<{ answer: string }> };
-  assert.equal(body.ok, true);
-  assert.equal(body.drafts[0]?.answer, 'B');
-
-  const wrongMethod = await handleApiRequest(
-    req('GET', `/api/assignments/${String(assignment.id)}/answers`),
-    d,
-  );
-  assert.equal(wrongMethod.status, 405);
-
-  const wrongType = await handleApiRequest(
-    req('POST', `/api/assignments/${String(assignment.id)}/answers`, {
-      contentType: 'application/x-www-form-urlencoded',
-    }),
-    d,
-  );
-  assert.equal(wrongType.status, 415);
-  d.store.close();
-});
-
-test('GET /api/assignments/:id/questions 只返回题目，不调用 AI 草稿', async () => {
+test('GET /api/assignments/:id/questions 只返回题目，答案由外部 agent 生成', async () => {
   const d = deps();
   const assignment = insertAssignment(d.store);
   const path = `/api/assignments/${String(assignment.id)}/questions`;
@@ -361,15 +320,10 @@ test('GET /api/assignments/:id/questions 只返回题目，不调用 AI 草稿',
   const withoutService = await handleApiRequest(req('GET', path), d);
   assert.equal(withoutService.status, 503);
 
-  let answered = false;
   d.assignments = {
-    async answer() {
-      answered = true;
-      return { ok: false, code: 'fetch', message: '不应调用 AI 草稿' };
-    },
     async questions(target) {
       assert.equal(target.id, assignment.id);
-      return { ok: true, questions: QUESTIONS, warnings: ['模式 B'] };
+      return { ok: true, questions: QUESTIONS, warnings: ['题目图片未解析'] };
     },
   };
 
@@ -382,53 +336,60 @@ test('GET /api/assignments/:id/questions 只返回题目，不调用 AI 草稿',
   };
   assert.equal(body.ok, true);
   assert.equal(body.questions[0]?.externalId, 'q1');
-  assert.deepEqual(body.warnings, ['模式 B']);
-  assert.equal(answered, false, '取题接口不应触发服务端 AI');
+  assert.deepEqual(body.warnings, ['题目图片未解析']);
 
   const wrongMethod = await handleApiRequest(req('POST', path), d);
   assert.equal(wrongMethod.status, 405);
   d.store.close();
 });
 
-test('AI 答题路由把抓题失败映射成 502，把非法目标映射成 400', async () => {
+test('qtaskdo 不再暴露 /answers 路由（不内置 AI）', async () => {
   const d = deps();
   const assignment = insertAssignment(d.store);
-
   d.assignments = {
-    async answer() {
-      return { ok: false, code: 'fetch', message: '登录失效' };
-    },
     async questions() {
-      return { ok: false, code: 'fetch', message: '登录失效' };
+      return { ok: true, questions: QUESTIONS, warnings: [] };
     },
   };
-  const upstream = await handleApiRequest(
-    req('POST', `/api/assignments/${String(assignment.id)}/answers`),
-    d,
-  );
-  assert.equal(upstream.status, 502);
-  const upstreamQuestions = await handleApiRequest(
-    req('GET', `/api/assignments/${String(assignment.id)}/questions`),
-    d,
-  );
-  assert.equal(upstreamQuestions.status, 502);
 
-  d.assignments = {
-    async answer() {
-      return { ok: false, code: 'missing_target', message: '缺少 workId' };
-    },
-    async questions() {
-      return { ok: false, code: 'missing_target', message: '缺少 workId' };
-    },
-  };
-  const badTarget = await handleApiRequest(
-    req('POST', `/api/assignments/${String(assignment.id)}/answers`),
+  const response = await handleApiRequest(
+    req('POST', `/api/assignments/${String(assignment.id)}/answers`, { body: {} }),
     d,
   );
-  assert.equal(badTarget.status, 400);
+  assert.equal(response.status, 404);
   d.store.close();
 });
 
+test('取题路由把抓题失败映射成 502，把非法目标映射成 400', async () => {
+  const d = deps();
+  const assignment = insertAssignment(d.store);
+  const path = `/api/assignments/${String(assignment.id)}/questions`;
+
+  d.assignments = {
+    async questions() {
+      return { ok: false, code: 'fetch', message: '登录失效' };
+    },
+  };
+  const upstream = await handleApiRequest(req('GET', path), d);
+  assert.equal(upstream.status, 502);
+
+  d.assignments = {
+    async questions() {
+      return { ok: false, code: 'missing_target', message: '缺少 workId' };
+    },
+  };
+  const badTarget = await handleApiRequest(req('GET', path), d);
+  assert.equal(badTarget.status, 400);
+
+  d.assignments = {
+    async questions() {
+      return { ok: false, code: 'busy', message: '正在获取题目' };
+    },
+  };
+  const busy = await handleApiRequest(req('GET', path), d);
+  assert.equal(busy.status, 409);
+  d.store.close();
+});
 test('POST /api/assignments/:id/draft 需要显式确认，并调用草稿保存服务', async () => {
   const d = deps();
   const assignment = insertAssignment(d.store);

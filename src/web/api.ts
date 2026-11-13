@@ -1,7 +1,7 @@
 import type { DraftSubmissionService } from '../assignments/draft-service.ts';
 import type { SubmissionAnswer } from '../assignments/submission-answers.ts';
 import type { SubmitSubmissionService } from '../assignments/submit-service.ts';
-import type { AssignmentAnswerService } from '../assignments/service.ts';
+import type { AssignmentQuestionService } from '../assignments/service.ts';
 import type { AssignmentFilter, Store } from '../store/index.ts';
 import {
   ASSIGNMENT_PRIORITIES,
@@ -22,8 +22,7 @@ import { parseIso, toIsoWithOffset } from '../time.ts';
  *   GET    /api/assignments/:id           读取单条
  *   PATCH  /api/assignments/:id           局部更新（标题/详情/截止/优先级/状态）
  *   DELETE /api/assignments/:id           删除
- *   GET    /api/assignments/:id/questions 只取题目，不调用服务端 AI（模式 B）
- *   POST   /api/assignments/:id/answers   学习通抓题 + AI 答案草稿（只读，不提交）
+ *   GET    /api/assignments/:id/questions 只取题目（答案由外部 agent 生成）
  *   POST   /api/assignments/:id/draft     人工确认后保存学习通草稿（tempSave=true）
  *   POST   /api/assignments/:id/submit    人工确认后正式提交（pyFlag=3）
  *   GET    /api/status                    运行状态
@@ -51,21 +50,40 @@ export interface ApiResponse {
 
 /** 运行状态快照，供面板展示服务是否正常。 */
 export interface RuntimeStatus {
-  /** 最近错误（AI / 学习通 / HTTP 分类） */
+  /** 最近错误（学习通 / HTTP 分类） */
   recentErrors: Array<{ at: string; source: string; message: string }>;
-  /** AI 是否启用 */
-  aiEnabled: boolean;
+  /** 学习通凭据来源：env / settings / none；none 表示还没配置账号 */
+  credentialSource: CredentialSource;
+  /** 当前登录状态，供面板显示可读文案 */
+  login: LoginState;
   /** 当前时间 */
   now: string;
 }
+
+/** 凭据来源。`.env` 优先于面板保存的设置。 */
+export type CredentialSource = 'env' | 'settings' | 'none';
+
+/**
+ * 登录状态。
+ *
+ * qtaskdo 只是 agent 与学习通之间的通信层，所以「没配账号」是一种正常状态，
+ * 不是启动错误；面板据此显示配置引导。
+ */
+export type LoginState =
+  | { kind: 'unconfigured' }
+  | { kind: 'unknown' }
+  | { kind: 'ok'; at: string }
+  | { kind: 'auth'; at: string; message: string }
+  | { kind: 'verification'; at: string; message: string }
+  | { kind: 'network'; at: string; message: string };
 
 export interface ApiDeps {
   store: Store;
   timeZone: string;
   /** 读取当前运行状态；由 main 提供，面板每轮轮询 */
   status: () => RuntimeStatus;
-  /** 学习通 AI 答题服务 */
-  assignments?: AssignmentAnswerService | null;
+  /** 取题服务（qtaskdo 不生成答案，答案由外部 agent 生成） */
+  assignments?: AssignmentQuestionService | null;
   /** 人工确认后保存到学习通草稿 */
   assignmentsDraft?: DraftSubmissionService | null;
   /** 人工确认后正式提交到学习通 */
@@ -152,26 +170,11 @@ export function handleApiRequest(
     const id = Number(idPart);
     if (!Number.isInteger(id) || id <= 0) return json(400, { error: 'invalid_id' });
 
-    // GET /api/assignments/:id/questions：只取题目，答案由外部 AI/agent 自己生成
+    // GET /api/assignments/:id/questions：只取题目，答案由外部 agent 自己生成
     if (segments[3] === 'questions') {
       if (segments.length > 4) return json(404, { error: 'not_found' });
       if (method !== 'GET') return json(405, { error: 'method_not_allowed' });
       return questionAssignment(id, deps);
-    }
-
-    // POST /api/assignments/:id/answers：抓题并生成 AI 答案草稿（只读，不提交）
-    if (segments[3] === 'answers') {
-      if (segments.length > 4) return json(404, { error: 'not_found' });
-      if (method !== 'POST') return json(405, { error: 'method_not_allowed' });
-      // 有副作用的接口要求 JSON：跨站表单发不出这个 Content-Type，
-      // 而跨站 fetch 会被 CORS 预检拦住，避免任意网页触发学习通/AI 调用。
-      if (!(request.contentType ?? '').toLowerCase().startsWith('application/json')) {
-        return json(415, {
-          error: 'unsupported_media_type',
-          message: '该接口只接受 application/json 请求',
-        });
-      }
-      return answerAssignment(id, deps);
     }
 
     // POST /api/assignments/:id/draft：人工确认后保存到学习通草稿（tempSave=true）
@@ -228,25 +231,6 @@ async function questionAssignment(id: number, deps: ApiDeps): Promise<ApiRespons
   }
 
   const result = await deps.assignments.questions(assignment);
-  if (result.ok) return json(200, result);
-
-  const status =
-    result.code === 'busy' ? 409 : result.code === 'missing_target' ? 400 : 502;
-  return json(status, { error: result.code, message: result.message });
-}
-
-async function answerAssignment(id: number, deps: ApiDeps): Promise<ApiResponse> {
-  const assignment = deps.store.getAssignment(id);
-  if (assignment === null) return json(404, { error: 'not_found' });
-
-  if (deps.assignments === undefined || deps.assignments === null) {
-    return json(503, {
-      error: 'chaoxing_not_configured',
-      message: '学习通服务未初始化，无法获取题目。',
-    });
-  }
-
-  const result = await deps.assignments.answer(assignment);
   if (result.ok) return json(200, result);
 
   const status =
@@ -496,11 +480,17 @@ function updateAssignment(id: number, request: ApiRequest, deps: ApiDeps): ApiRe
  */
 export interface StatusTracker {
   recordError(source: string, message: string): void;
-  snapshot(options: { aiEnabled: boolean; timeZone: string }): RuntimeStatus;
+  /** 记一次登录结果；成功后清掉之前的失败状态。 */
+  recordLogin(state: LoginState): void;
+  /** 记一次凭据来源（env / settings / none）。 */
+  setCredentialSource(source: CredentialSource): void;
+  snapshot(options: { timeZone: string }): RuntimeStatus;
 }
 
 export function createStatusTracker(now: () => Date = () => new Date()): StatusTracker {
   const errors: Array<{ at: string; source: string; message: string }> = [];
+  let login: LoginState = { kind: 'unknown' };
+  let credentialSource: CredentialSource = 'none';
 
   return {
     recordError(source: string, message: string): void {
@@ -508,12 +498,32 @@ export function createStatusTracker(now: () => Date = () => new Date()): StatusT
       // 只保留最近若干条：面板是排障入口，不是日志系统。
       if (errors.length > MAX_ERRORS) errors.splice(0, errors.length - MAX_ERRORS);
     },
+    recordLogin(state: LoginState): void {
+      login = state;
+    },
+    setCredentialSource(source: CredentialSource): void {
+      credentialSource = source;
+    },
     snapshot(options): RuntimeStatus {
       return {
         recentErrors: [...errors].reverse(),
-        aiEnabled: options.aiEnabled,
+        credentialSource,
+        login,
         now: toIsoWithOffset(now(), options.timeZone),
       };
     },
   };
+}
+
+/** 把学习通登录错误映射成面板能读懂的状态。 */
+export function loginStateFromError(
+  kind: string,
+  message: string,
+  at: Date = new Date(),
+): LoginState {
+  const stamp = at.toISOString();
+  if (kind === 'verification') return { kind: 'verification', at: stamp, message };
+  if (kind === 'auth') return { kind: 'auth', at: stamp, message };
+  if (kind === 'network' || kind === 'http') return { kind: 'network', at: stamp, message };
+  return { kind: 'unknown' };
 }

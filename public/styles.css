@@ -408,7 +408,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
   text-decoration: underline;
 }
 
-/* AI 答案草稿：题目 + 答案 + 置信度，全部保持可读、可核对。 */
+/* 题目与答案：题目来自学习通，答案由人（或 agent）填写后交回。 */
 .todo-answers {
   display: grid;
   gap: 10px;
@@ -539,26 +539,30 @@ button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
   color: var(--text-dim);
 }
 
-.answer-value {
-  margin-top: 8px;
-  font-size: 13px;
-  line-height: 1.5;
+.answer-input {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 9px;
+  padding: 7px 9px;
+  font: 13px/1.5 var(--sans);
+  color: var(--text);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+}
+
+.answer-input:focus {
+  outline: none;
+  border-color: var(--accent-dim);
+}
+
+.answer-meta a {
   color: var(--accent);
-  overflow-wrap: anywhere;
+  text-decoration: none;
 }
 
-.answer-value strong {
-  font-weight: 500;
-  color: var(--text-dim);
-}
-
-.answer-explanation {
-  margin: 6px 0 0;
-  font-size: 12px;
-  line-height: 1.55;
-  color: var(--text-dim);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+.answer-meta a:hover {
+  text-decoration: underline;
 }
 
 .answer-meta {
