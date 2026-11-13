@@ -1,0 +1,25 @@
+{
+  "//": "打包用：把仓库的 src/ 编译成插件包 runtime/src 下的 JavaScript。",
+  "//why": "Node 禁止在 node_modules 里做 TypeScript 类型剥离（ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING），而插件就装在 node_modules 下，所以必须预编译成 .js。",
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+
+    "noEmit": false,
+    "rootDir": "../../src",
+    "outDir": "../runtime/src",
+    "rewriteRelativeImportExtensions": true,
+    "sourceMap": false,
+    "declaration": false
+  },
+  "include": ["../../src/**/*.ts"]
+}

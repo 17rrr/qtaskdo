@@ -215,17 +215,22 @@ function dataDirOf(cfg) {
 }
 
 /**
- * 内嵌运行时：qtaskdo 的 `src/` 与 `public/` 就打在插件包里。
+ * 内嵌运行时：qtaskdo 的服务代码就打在插件包里。
  *
- * 这样插件从 npm/Git 装进 profile 后**不需要**旁边有 qtaskdo 源码：
- * 服务代码就在 `runtime/` 里，Node 24+ 直接跑 TypeScript（原生类型剥离，
- * 不需要 tsx/ts-node，qtaskdo 本身零运行时依赖）。
+ * 这样插件从 npm/Git 装进 profile 后**不需要**旁边有 qtaskdo 源码。
+ *
+ * 注意是 `main.js` 而不是 `main.ts`：Node 禁止在 `node_modules` 里做
+ * TypeScript 类型剥离（`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`），
+ * 而插件正装在 `node_modules` 下，所以打包时预编译成 JS。
  */
 function embeddedRuntime(cfg) {
   // 显式配置优先：测试与特殊部署可以指向别处。
   const root = cfg.runtimeDir ? cfg.runtimeDir : join(pluginDirOf(), 'runtime');
-  const entry = join(root, 'src', 'main.ts');
-  return existsSync(entry) ? { root, entry } : null;
+  // 兼容两种产物：编译后的 .js（正式包），以及开发时可能留下的 .ts。
+  for (const entry of [join(root, 'src', 'main.js'), join(root, 'src', 'main.ts')]) {
+    if (existsSync(entry)) return { root, entry };
+  }
+  return null;
 }
 
 /**
@@ -313,9 +318,14 @@ function makeSidecar(cfg) {
   }
 
   function scheduleRestart() {
-    if (disposed || !cfg.autoStart || !cfg.qtaskdoDir) return;
+    // 不要在这里要求 cfg.qtaskdoDir：插件自带 runtime 时它本来就是空的，
+    // 那个条件会让自包含安装永远不自动重启。
+    if (disposed || !cfg.autoStart) return;
     if (restartAttempts >= MAX_RESTART_ATTEMPTS) {
-      log.write(`sidecar 连续退出 ${String(restartAttempts)} 次，停止自动重启；请手动检查`);
+      log.write(
+        `sidecar 连续退出 ${String(restartAttempts)} 次，停止自动重启；` +
+          `下次请求会再试。端口被占用（EADDRINUSE）通常等对方退出就好`,
+      );
       return;
     }
     const delay = RESTART_BACKOFF_MS[Math.min(restartAttempts, RESTART_BACKOFF_MS.length - 1)];
@@ -341,24 +351,30 @@ function makeSidecar(cfg) {
     //   2. 回退到 cfg.qtaskdoDir/src/main.ts —— 开发者本地链接装法
     let cwd;
     let script;
-    let envFile;
     if (embedded !== null) {
       cwd = embedded.root;
       script = embedded.entry;
-      envFile = join(dataDir, '.env');
     } else if (cfg.qtaskdoDir) {
       cwd = cfg.qtaskdoDir;
       script = join(cfg.qtaskdoDir, 'src', 'main.ts');
-      envFile = join(cfg.qtaskdoDir, '.env');
     } else {
       throw new Error('找不到 qtaskdo 运行时：插件包缺 runtime/，也没有配置 qtaskdoDir');
     }
+
+    // `.env` 是高级覆盖（账号密码、端口、时区）。从多个候选位置找：
+    //   1. 数据目录 —— 装好后的规范位置，用户想改就放这儿
+    //   2. qtaskdo 源码目录 —— 从本地 clone 迁移过来的旧位置
+    // 找到哪个用哪个，并在日志里写明，省得用户猜为什么账号没生效。
+    const envFile = [join(dataDir, '.env'), cfg.qtaskdoDir ? join(cfg.qtaskdoDir, '.env') : null]
+      .filter((p) => p !== null && existsSync(p))
+      .at(0);
+    if (envFile !== undefined) log.write(`读取 .env：${envFile}`);
 
     log.write(`启动 sidecar：${node} ${script}（cwd=${cwd}）`);
     const spawned = spawn(
       node,
       [
-        existsSync(envFile) ? `--env-file-if-exists=${envFile}` : '--env-file-if-exists=.env',
+        envFile === undefined ? '--env-file-if-exists=.env' : `--env-file-if-exists=${envFile}`,
         script,
       ],
       {
@@ -404,10 +420,20 @@ function makeSidecar(cfg) {
       restartAttempts = 0;
       return;
     }
-    if (!cfg.autoStart) {
-      throw new Error('qtaskdo 不在运行。请先启动 qtaskdo，或在插件设置里打开 autoStart 并配置 qtaskdoDir。');
+    // 额度用完之后，用户手动触发一次（点面板、调工具）应当重新给机会：
+    // 否则端口占用这类暂时问题会让插件永久失效，只能重启 DSH。
+    if (restartAttempts >= MAX_RESTART_ATTEMPTS) {
+      log.write('手动触发，重置 sidecar 重启计数');
+      restartAttempts = 0;
     }
-    if (!cfg.qtaskdoDir) throw new Error('qtaskdoDir 未配置，无法自动启动 qtaskdo。');
+    if (!cfg.autoStart) {
+      throw new Error('qtaskdo 不在运行。请先启动 qtaskdo，或在插件设置里打开 autoStart。');
+    }
+    // 注意：这里**不能**要求 cfg.qtaskdoDir。插件自带 runtime/ 时它是空的，
+    // 那种情况下 sidecar 从插件包内启动，照样能自包含运行。
+    if (embeddedRuntime(cfg) === null && !cfg.qtaskdoDir) {
+      throw new Error('找不到 qtaskdo 运行时：插件包缺 runtime/，也没有配置 qtaskdoDir。');
+    }
 
     // 端口不通但进程还活着：说明它卡住了（例如登录卡在验证码页），
     // 杀掉重来比干等 20 秒报超时更有用。

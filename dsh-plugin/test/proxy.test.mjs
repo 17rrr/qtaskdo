@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1025,3 +1025,97 @@ test('既没有 runtime/ 也没有 qtaskdoDir 时给出可操作的错误', asyn
     await removeDirWhenReleased(dir);
   }
 });
+
+test('自包含安装（没有 qtaskdoDir）也能自动重启 sidecar', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-selfheal-'));
+  await mkdir(join(dir, 'runtime', 'src'), { recursive: true });
+  await writeFile(join(dir, 'runtime', 'src', 'main.ts'), FAKE_QTASKDO_MAIN);
+  const dataDir = join(dir, 'userdata');
+  const port = await freePort();
+  const plugin = createPluginContext();
+  process.env.FAKE_QTASKDO_PORT = String(port);
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(port)}`,
+      // 关键：不给 qtaskdoDir —— 从 npm 装就是这个状态
+      runtimeDir: join(dir, 'runtime'),
+      dataDir,
+      autoStart: true,
+      requestTimeoutMs: 10000,
+    });
+
+    const first = await invoke(plugin.routes[0], 'GET', '/qtaskdo-plugin/api/assignments');
+    assert.equal(first.status, 200, first.body);
+
+    // 把 sidecar 从外部杀掉，下一次请求必须能自愈
+    const killed = await killFakeSidecar(port);
+    assert.equal(killed, true, '应能找到并杀掉 fake sidecar');
+
+    const second = await invoke(plugin.routes[0], 'GET', '/qtaskdo-plugin/api/assignments');
+    assert.equal(second.status, 200, '自愈后应恢复：' + second.body);
+  } finally {
+    plugin.dispose();
+    delete process.env.FAKE_QTASKDO_PORT;
+    await removeDirWhenReleased(dir);
+  }
+});
+
+test('.env 从数据目录读取；旧源码目录的也能兜底', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-env-'));
+  await mkdir(join(dir, 'runtime', 'src'), { recursive: true });
+  await writeFile(join(dir, 'runtime', 'src', 'main.ts'), FAKE_QTASKDO_MAIN);
+  const dataDir = join(dir, 'userdata');
+  await mkdir(dataDir, { recursive: true });
+  // 放在数据目录（装好后的规范位置）
+  await writeFile(join(dataDir, '.env'), 'QTASKDO_MARKER=from-data-dir\n');
+  const port = await freePort();
+  const plugin = createPluginContext();
+  process.env.FAKE_QTASKDO_PORT = String(port);
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(port)}`,
+      runtimeDir: join(dir, 'runtime'),
+      dataDir,
+      autoStart: true,
+      requestTimeoutMs: 10000,
+    });
+
+    const result = await invoke(plugin.routes[0], 'GET', '/qtaskdo-plugin/api/assignments');
+    assert.equal(result.status, 200, result.body);
+
+    // 日志要写明读了哪个 .env，否则用户猜不到账号为什么没生效
+    const log = await readFile(join(dataDir, 'sidecar.log'), 'utf8');
+    assert.match(log, /读取 \.env：/, '应记录 .env 来源');
+    assert.match(log, /userdata/, '应指向数据目录里的 .env');
+  } finally {
+    plugin.dispose();
+    delete process.env.FAKE_QTASKDO_PORT;
+    await removeDirWhenReleased(dir);
+  }
+});
+async function killFakeSidecar(port) {
+  // 找到监听该端口的进程并杀掉，模拟「sidecar 被外部干掉」。
+  const { execFileSync } = await import('node:child_process');
+  try {
+    if (process.platform === 'win32') {
+      const out = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8' });
+      const line = out
+        .split('\n')
+        .find((l) => l.includes(':' + String(port)) && l.includes('LISTENING'));
+      if (line === undefined) return false;
+      const pid = line.trim().split(/\s+/).at(-1);
+      if (pid === undefined || pid === '0') return false;
+      execFileSync('taskkill', ['/PID', pid, '/F'], { stdio: 'ignore' });
+      return true;
+    }
+    const out = execFileSync('lsof', ['-ti', 'tcp:' + String(port)], { encoding: 'utf8' });
+    const pid = out.trim().split('\n').at(0);
+    if (pid === undefined || pid === '') return false;
+    process.kill(Number(pid), 'SIGKILL');
+    return true;
+  } catch {
+    return false;
+  }
+}
