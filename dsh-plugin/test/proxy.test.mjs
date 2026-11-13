@@ -666,3 +666,44 @@ test('prompt 失败时把已创建的 sessionId 报出来，便于排查', async
     await stub.close();
   }
 });
+
+test('prompt 必须带 AbortSignal 参数（否则内部 throwIfAborted 会炸）', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const signals = [];
+  plugin.ctx.get = (name) => {
+    if (name === 'sessionController') {
+      return {
+        async create() { return { sessionId: 'sess-sig' }; },
+        async prompt(request, signal) {
+          signals.push(signal);
+          // 复刻真实实现：Host 内部第一件事就是 signal.throwIfAborted()
+          if (signal === undefined || signal === null) throw new Error("Cannot read properties of undefined (reading 'throwIfAborted')");
+          return { accepted: true };
+        },
+      };
+    }
+    return undefined;
+  };
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: 'D:/project/qtaskdo',
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 11 }),
+    });
+    assert.equal(result.status, 200, '应成功：' + result.body);
+    assert.equal(signals.length, 1);
+    assert.ok(signals[0] instanceof AbortSignal, 'prompt 必须收到真实 AbortSignal');
+    assert.equal(signals[0].aborted, false);
+  } finally {
+    plugin.dispose();
+    await stub.close();
+  }
+});

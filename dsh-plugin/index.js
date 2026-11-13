@@ -505,12 +505,17 @@ function registerAgentRoute(ctx, cfg, sidecar) {
 
           try {
             await withTimeout(
-              sessionController.prompt({
-                requestId: 'qtaskdo-' + String(assignmentId) + '-' + String(Date.now()),
-                sessionId: created.sessionId,
-                mode: 'queue',
-                content: [{ type: 'text', text: prompt }],
-              }),
+              sessionController.prompt(
+                {
+                  requestId: 'qtaskdo-' + String(assignmentId) + '-' + String(Date.now()),
+                  sessionId: created.sessionId,
+                  mode: 'queue',
+                  content: [{ type: 'text', text: prompt }],
+                },
+                // prompt 的第二个参数是必需的 AbortSignal：不传会在内部
+                // `signal.throwIfAborted()` 上炸成 "Cannot read properties of undefined"。
+                AbortSignal.timeout(Math.max(1000, cfg.requestTimeoutMs)),
+              ),
               cfg.requestTimeoutMs,
               '送入提示超时',
             );
