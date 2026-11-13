@@ -30,6 +30,9 @@ const MAX_RESTART_ATTEMPTS = 5;
 /** sidecar 日志滚动上限；超过就换成 .1 再写新的。 */
 const LOG_MAX_BYTES = 2 * 1024 * 1024;
 
+/** 作业目录注册成 DSH 工作区时的分组标题。 */
+const HOMEWORK_WORKSPACE_TITLE = '作业';
+
 export const name = 'qtaskdo-dsh-plugin';
 export const inject = ['tools', 'webServer'];
 
@@ -96,16 +99,22 @@ export const Config = z === null
 /**
  * 从插件自身位置推导 qtaskdo 源码目录。
  *
- * 插件装在 `<qtaskdo>/dsh-plugin`，而 `dsh plugin add` 装的是符号链接——
- * Node 会把 `import.meta.url` 解析到**真实路径**，所以这里拿到的是
- * `D:\project\qtaskdo\dsh-plugin\index.js`，父目录的父目录就是源码目录。
+ * 只在**开发布局**下成立：插件在 `<qtaskdo>/dsh-plugin`，父目录的父目录就是
+ * 源码目录。`dsh plugin add` 装的是符号链接，Node 会把 `import.meta.url`
+ * 解析到真实路径，所以开发时这条也照样命中。
+ *
+ * **安装形态下必须返回空。** 装进 profile 后路径是
+ * `.../node_modules/qtaskdo-dsh-plugin/index.js`，父目录的父目录是
+ * `node_modules`——把它当 qtaskdoDir 会让 `.env` 兜底和报错文案指向一个
+ * 根本不是源码的地方。判据是那个目录里真的有 `src/main.ts`。
  *
  * 为什么要推导而不是写死：换电脑后盘符/路径都会变，写死的 `D:/project/qtaskdo`
  * 会让 autoStart 直接失效，而用户不会想到要去改插件配置。
  */
 function deriveQtaskdoDir() {
   try {
-    return dirname(dirname(fileURLToPath(import.meta.url)));
+    const candidate = dirname(dirname(fileURLToPath(import.meta.url)));
+    return existsSync(join(candidate, 'src', 'main.ts')) ? candidate : '';
   } catch {
     return '';
   }
@@ -281,6 +290,32 @@ function createLogSink(cfg) {
   };
 }
 
+/**
+ * 启动 sidecar 用哪个 Node。
+ *
+ * 不能只写 `node`：别人装了 DSH 不等于装了 Node，而 qtaskdo 要求 Node 24+
+ * （`node:sqlite`、`--env-file-if-exists`）。只依赖 PATH 的话，换台机器就是
+ * 「插件装上了但服务永远起不来」，而且错误只是 ENOENT。
+ *
+ * 兜底顺序：
+ *   1. `QTASKDO_NODE` —— 显式覆盖，测试也用它
+ *   2. 宿主自己的 Electron 运行时（`process.execPath` +
+ *      `ELECTRON_RUN_AS_NODE=1`）—— 实测 node 24.x，`node:sqlite` 可用，
+ *      装完 DSH 就一定存在，不需要用户另外装 Node
+ *   3. PATH 里的 `node` —— 最后兜底（例如 web profile 跑在普通 Node 上）
+ */
+function resolveNodeRunner() {
+  const override = process.env.QTASKDO_NODE;
+  if (override) return { command: override, args: [], env: {} };
+
+  // 宿主跑在 Electron 里时，同一个可执行文件加上这个环境变量就是纯 Node。
+  if (process.versions.electron) {
+    return { command: process.execPath, args: [], env: { ELECTRON_RUN_AS_NODE: '1' } };
+  }
+
+  return { command: 'node', args: [], env: {} };
+}
+
 function makeSidecar(cfg) {
   const log = createLogSink(cfg);
   let child = null;
@@ -342,20 +377,25 @@ function makeSidecar(cfg) {
   }
 
   function spawnSidecar() {
-    const node = process.env.QTASKDO_NODE || 'node';
+    const runner = resolveNodeRunner();
     const embedded = embeddedRuntime(cfg);
     const dataDir = dataDirOf(cfg);
 
     // 两种启动方式：
     //   1. 内嵌 runtime/ —— 插件包自带服务代码，装完即用（正常情况）
     //   2. 回退到 cfg.qtaskdoDir/src/main.ts —— 开发者本地链接装法
+    //
+    // **cwd 不能设在插件包里。** Windows 上进程的当前目录会锁住那个目录，
+    // pnpm 升级时要整个替换插件包，rename 会直接 EPERM 失败——实测装不上新版。
+    // 服务不依赖 cwd（代码用 import.meta.url 定位，数据走 DATA_DIR），
+    // 所以把 cwd 放到包外的数据目录。
     let cwd;
     let script;
     if (embedded !== null) {
-      cwd = embedded.root;
+      cwd = dataDir;
       script = embedded.entry;
     } else if (cfg.qtaskdoDir) {
-      cwd = cfg.qtaskdoDir;
+      cwd = dataDir;
       script = join(cfg.qtaskdoDir, 'src', 'main.ts');
     } else {
       throw new Error('找不到 qtaskdo 运行时：插件包缺 runtime/，也没有配置 qtaskdoDir');
@@ -370,10 +410,14 @@ function makeSidecar(cfg) {
       .at(0);
     if (envFile !== undefined) log.write(`读取 .env：${envFile}`);
 
-    log.write(`启动 sidecar：${node} ${script}（cwd=${cwd}）`);
+    // cwd 用数据目录，所以它必须先在。日志写入通常已经建过，但不依赖那个副作用。
+    mkdirSync(dataDir, { recursive: true });
+
+    log.write(`启动 sidecar：${runner.command} ${script}（cwd=${cwd}）`);
     const spawned = spawn(
-      node,
+      runner.command,
       [
+        ...runner.args,
         envFile === undefined ? '--env-file-if-exists=.env' : `--env-file-if-exists=${envFile}`,
         script,
       ],
@@ -381,6 +425,7 @@ function makeSidecar(cfg) {
         cwd,
         env: {
           ...process.env,
+          ...runner.env,
           // 数据落在插件包外面，升级不会丢
           DATA_DIR: dataDir,
         },
@@ -753,9 +798,13 @@ async function ensureHomeworkDir(cfg) {
 /**
  * 新会话该挂到哪。
  *
- * 工作目录永远是作业目录（见 homeworkDirOf 的注释）。工作区分组则尽量挂到
- * 那个目录上——传 workspaceId 时 Host 会自动 attachSession；拿不到就退回 cwd
- * （会话仍可见，只是在 Ungrouped）。
+ * 工作目录永远是作业目录（见 homeworkDirOf 的注释）。
+ *
+ * **工作区必须主动注册。** `resolveByPath()` 只查不建：作业目录是插件自己
+ * 新建的，注册表里当然没有它，于是永远解析失败、会话掉进 Ungrouped——
+ * 用户装完插件在左侧栏根本看不到「作业」这个分组。
+ * 所以先用 `create(path, title)`（同一个目录重复调用是幂等的），
+ * 拿不到这个能力时才退回只读解析，再不行才用 cwd。
  */
 async function resolveSessionTarget(ctx, cfg) {
   const dir = await ensureHomeworkDir(cfg);
@@ -764,11 +813,24 @@ async function resolveSessionTarget(ctx, cfg) {
 
   const registry = ctx.get('workspaceRegistry');
   if (registry !== undefined && registry !== null) {
-    try {
-      const workspace = await registry.resolveByPath(dir);
-      if (workspace !== undefined && workspace !== null) return { workspaceId: workspace.id };
-    } catch {
-      // resolveByPath 对不存在/不可 realpath 的路径会 reject，退回 cwd。
+    // create 是幂等的：已有同规范路径的记录会原样返回，标题不变。
+    // 插件加载时调过一次，交活时再调一次，代价可忽略，换来的是
+    // 「用户手动删掉那个工作区后，下次交活会重新建出来」。
+    if (typeof registry.create === 'function') {
+      try {
+        const workspace = await registry.create(dir, HOMEWORK_WORKSPACE_TITLE);
+        if (workspace !== undefined && workspace !== null) return { workspaceId: workspace.id };
+      } catch {
+        // 目录不可 realpath（被占用/权限）时 create 会 reject，继续往下兜底。
+      }
+    }
+    if (typeof registry.resolveByPath === 'function') {
+      try {
+        const workspace = await registry.resolveByPath(dir);
+        if (workspace !== undefined && workspace !== null) return { workspaceId: workspace.id };
+      } catch {
+        // resolveByPath 对不存在/不可 realpath 的路径会 reject，退回 cwd。
+      }
     }
   }
   return { cwd: dir };
@@ -915,6 +977,23 @@ export function apply(ctx, config) {
     });
     return () => {};
   }, 'qtaskdo: start sidecar with the host');
+
+  // 装完就把作业目录注册成工作区，用户不用先点「交给 agent 作答」才看得到分组。
+  // 注册失败只记日志：工作区是便利性，不该拦住插件加载。
+  const logWorkspaceFailure = (error) => {
+    const message = error instanceof Error ? error.message : String(error);
+    sidecar.logLine(`注册作业工作区失败：${message}`);
+  };
+  if (typeof ctx.inject === 'function') {
+    // apply() 执行时 workspaceRegistry 未必已经就绪（它是带 init 的 Service），
+    // 直接 ctx.get 可能拿到 undefined，于是「装完就有分组」变成永远不成立。
+    // ctx.inject 会等服务可用后再跑回调，服务换了还会重跑。
+    ctx.inject(['workspaceRegistry'], (injected) => {
+      void resolveSessionTarget(injected, cfg).catch(logWorkspaceFailure);
+    });
+  } else {
+    void resolveSessionTarget(ctx, cfg).catch(logWorkspaceFailure);
+  }
 
   const wrap = (label, fn) => async (args, exec) => {
     await sidecar.ensure();

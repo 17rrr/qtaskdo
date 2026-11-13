@@ -78,8 +78,8 @@ Client 改动支持 HMR；**Host `index.js` 改动需要重启 DSH** 才生效�
 
 ```powershell
 cd dsh-plugin
-npm pack                                   # 生成 qtaskdo-dsh-plugin-0.2.0.tgz
-dsh plugin --profile desktop add ./qtaskdo-dsh-plugin-0.2.0.tgz
+npm pack                                   # 生成 qtaskdo-dsh-plugin-0.3.0.tgz
+dsh plugin --profile desktop add ./qtaskdo-dsh-plugin-0.3.0.tgz
 ```
 
 装完验证形态：
@@ -118,6 +118,23 @@ dsh plugin --profile desktop add ./qtaskdo-dsh-plugin-0.2.0.tgz
 用**插件安装目录**而不是源码目录的好处是**对别人也成立**：别人装完插件，那个目录
 天然没有 `.git`、没有 `AGENTS.md`、没有开发 skill，也不受开发者仓库布局影响。
 
+#### 这个目录会被注册成 DSH 工作区
+
+插件加载时（以及每次交活前）调用 `workspaceRegistry.create(<作业目录>, '作业')`，
+把作业目录注册成一个工作区。所以**装完重启 DSH，左侧栏就能看到「作业」分组**，
+不用先点按钮。
+
+为什么必须主动注册：`resolveByPath()` 只查不建。作业目录是插件自己新建的，
+注册表里当然没有它，只查的话永远解析不到，会话会掉进 Ungrouped——这正是
+0.2.0 的真实行为。`create()` 对同一路径是幂等的，重复调用不会产生重复分组。
+
+`create` 不可用或抛错时退回 `resolveByPath`，再不行才传 `cwd`：
+分组不理想好过交活失败。
+
+> ⚠️ **升级会清空作业产物。** pnpm 升级插件是整个替换包目录，
+> `homework/` 里的实验报告、脚本产物会一起没。要长期保留就配 `homeworkDir`
+> 指到包外（例如 `DSH_HOME/storages/qtaskdo/homework`）。
+
 #### 那个 `.git` 目录是干什么的
 
 DSH 判断「项目根」是**从 cwd 向上找 `.git`**，再把项目根到 cwd 整条链上的
@@ -153,6 +170,13 @@ cwd = 任意目录 + .git 标记            项目根 = 该目录本身         
 - 端口不通但进程还在（例如卡在验证码页）时，杀掉重来而不是干等超时。
 - 输出写到 `<qtaskdoDir>/data/sidecar.log`，超过 2 MiB 滚动为 `.1`；
   启动超时时会把最近几行贴进错误信息。
+- **sidecar 的 cwd 是数据目录，不是插件包。** Windows 上进程的当前目录会锁住
+  那个目录，pnpm 升级要整个替换插件包时 `rename` 会直接 `EPERM`——实测装不上
+  新版。服务本身不依赖 cwd（代码用 `import.meta.url` 定位，数据走 `DATA_DIR`）。
+- **用哪个 Node**：优先 `QTASKDO_NODE`，其次宿主自己的 Electron 运行时
+  （`process.execPath` + `ELECTRON_RUN_AS_NODE=1`，实测 node 24.x，
+  `node:sqlite` 可用），最后才用 PATH 里的 `node`。所以**只装 DSH、不装 Node
+  的机器也能跑**。
 
 ## 边界
 

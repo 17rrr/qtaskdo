@@ -598,6 +598,98 @@ test('「交给 agent 作答」优先按工作区归组，拿不到才退回 cwd
   }
 });
 
+test('作业目录没注册过工作区时会主动 create，而不是掉进 Ungrouped', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const created = [];
+  const createCalls = [];
+
+  // 复刻真实 registry：resolveByPath 只查不建，作业目录是新目录所以永远查不到。
+  plugin.ctx.get = (name) => {
+    if (name === 'workspaceRegistry') {
+      return {
+        async resolveByPath() { return undefined; },
+        async create(path, title) {
+          createCalls.push({ path, title });
+          return { id: 'ws-created' };
+        },
+      };
+    }
+    if (name === 'sessionController') {
+      return {
+        async create(request) { created.push(request); return { sessionId: 'sess-new' }; },
+        async prompt() { return { accepted: true }; },
+      };
+    }
+    return undefined;
+  };
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: 'D:/project/qtaskdo',
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 12 }),
+    });
+    assert.equal(result.status, 200, result.body);
+    assert.ok(createCalls.length >= 1, '必须调用 create 注册作业目录');
+    for (const call of createCalls) {
+      assert.match(call.path.replace(/\\/g, '/'), /\/homework$/, '注册的应是作业目录: ' + call.path);
+      assert.equal(call.title, '作业');
+    }
+    assert.deepEqual(created, [{ workspaceId: 'ws-created' }], '创建出的工作区 id 应传给会话');
+  } finally {
+    plugin.dispose();
+    await stub.close();
+  }
+});
+
+test('registry.create 抛错时退回 resolveByPath，不阻断交活', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const created = [];
+
+  plugin.ctx.get = (name) => {
+    if (name === 'workspaceRegistry') {
+      return {
+        async create() { throw new Error('EPERM: realpath failed'); },
+        async resolveByPath() { return { id: 'ws-fallback' }; },
+      };
+    }
+    if (name === 'sessionController') {
+      return {
+        async create(request) { created.push(request); return { sessionId: 'sess-fb' }; },
+        async prompt() { return { accepted: true }; },
+      };
+    }
+    return undefined;
+  };
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: 'D:/project/qtaskdo',
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 13 }),
+    });
+    assert.equal(result.status, 200, result.body);
+    assert.deepEqual(created, [{ workspaceId: 'ws-fallback' }]);
+  } finally {
+    plugin.dispose();
+    await stub.close();
+  }
+});
+
 test('工作区解析失败时退回 cwd，不阻断交活', async () => {
   const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
   const plugin = createPluginContext();
@@ -1002,8 +1094,97 @@ test('插件包自带 runtime/ 时，sidecar 从包内启动、数据落在包�
   }
 });
 
-test('既没有 runtime/ 也没有 qtaskdoDir 时给出可操作的错误', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-nort-'));
+test('插件加载时通过 ctx.inject 等 workspaceRegistry 就绪再注册作业工作区', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-inject-'));
+  const created = [];
+  const routes = [];
+  let injectedDeps = null;
+
+  const ctx = {
+    tools: { register() { return () => {}; } },
+    webServer: { register(r) { routes.push(r); return () => {}; } },
+    effect(cb) { return cb(); },
+    get() { return undefined; },
+    inject(deps, callback) {
+      injectedDeps = deps;
+      // 模拟服务就绪后回调才被调用
+      callback({
+        get(name) {
+          if (name === 'workspaceRegistry') {
+            return {
+              async create(path, title) { created.push({ path, title }); return { id: 'ws-injected' }; },
+            };
+          }
+          return undefined;
+        },
+      });
+    },
+  };
+
+  try {
+    apply(ctx, {
+      autoStart: false,
+      homeworkDir: join(dir, 'homework'),
+    });
+
+    assert.deepEqual(injectedDeps, ['workspaceRegistry'], '必须显式等待 workspaceRegistry');
+    // 回调是异步的，等它落定
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(created.length, 1, '插件加载时就应注册作业工作区');
+    assert.match(created[0].path.replace(/\\/g, '/'), /\/homework$/);
+  } finally {
+    await removeDirWhenReleased(dir);
+  }
+});
+
+test('sidecar 的 cwd 在插件包外，否则 Windows 上会锁住包目录导致升级 EPERM', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-cwd-'));
+  await mkdir(join(dir, 'runtime', 'src'), { recursive: true });
+  // 这个假服务把 cwd 打出来，测试据此断言
+  await writeFile(
+    join(dir, 'runtime', 'src', 'main.ts'),
+    `
+import { createServer } from 'node:http';
+const port = Number(process.env.FAKE_QTASKDO_PORT);
+const server = createServer((request, response) => {
+  response.writeHead(200, { 'content-type': 'application/json' });
+  response.end(JSON.stringify({ cwd: process.cwd() }));
+});
+server.listen(port, '127.0.0.1');
+`,
+  );
+  const dataDir = join(dir, 'userdata');
+  const port = await freePort();
+  const plugin = createPluginContext();
+  process.env.FAKE_QTASKDO_PORT = String(port);
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(port)}`,
+      runtimeDir: join(dir, 'runtime'),
+      dataDir,
+      autoStart: true,
+      requestTimeoutMs: 10000,
+    });
+
+    const result = await invoke(plugin.routes[0], 'GET', '/qtaskdo-plugin/api/status');
+    assert.equal(result.status, 200, result.body);
+    const { cwd } = JSON.parse(result.body);
+    const normalized = String(cwd).replace(/\\/g, '/');
+    assert.equal(
+      normalized.startsWith(join(dir, 'runtime').replace(/\\/g, '/')),
+      false,
+      'sidecar 的 cwd 不能落在插件包内（会锁目录，pnpm 升级 EPERM）: ' + cwd,
+    );
+    assert.equal(normalized, dataDir.replace(/\\/g, '/'), 'cwd 应在数据目录');
+  } finally {
+    plugin.dispose();
+    delete process.env.FAKE_QTASKDO_PORT;
+    await removeDirWhenReleased(dir);
+  }
+});
+
+test('既没有 runtime/ 也没有 qtaskdoDir 时给出可操作的错误', async () => {  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-nort-'));
   const plugin = createPluginContext();
   const port = await freePort();
 
