@@ -1,0 +1,3 @@
+
+# 发布 tarball 不进版本库（每次 npm pack 重新生成）
+qtaskdo-dsh-plugin-*.tgz
