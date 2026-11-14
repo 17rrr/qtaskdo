@@ -1,14 +1,16 @@
 # qtaskdo DSH 插件：Host 工具 + Web UI 作业面板。
 #
-# 插件包**自带 qtaskdo 服务代码**（runtime/），所以装完就能用：
-#   - 服务从插件包内的 runtime/src/main.ts 启动（Node 24+ 直接跑 TypeScript）
+# 插件包**自带 qtaskdo 服务代码**（runtime/，已预编译成 .js），所以装完就能用：
+#   - 服务从插件包内的 runtime/src/main.js 启动，用宿主自带的 Node 运行时
 #   - 数据写 DSH_HOME/storages/qtaskdo，升级插件不会丢
-#   - 作业会话在插件包内的 homework/ 下，自带 .git 标记隔离项目指令
+#   - 作业会话在插件包内的 homework/ 下，自带 .git 标记隔离项目指令，
+#     并被注册成「作业」工作区（建不出来时回退到 DSH 默认工作区）
 #
-# 这里刻意不写任何绝对路径。只有这些情况才需要覆盖：
+# 这里刻意不写任何绝对路径，默认值在任何机器上都成立。只有这些情况才需要覆盖：
 #   - 想用本地已 clone 的 qtaskdo 源码而不是内置运行时 → 配 qtaskdoDir
 #   - 想换数据目录 → 配 dataDir
 #   - 想换作业产物目录 → 配 homeworkDir
+#   - 想直接用某个已有工作区 → 配 workspaceId
 - insert:
     - id: qtaskdo-dsh-plugin
       name: 'qtaskdo-dsh-plugin'
