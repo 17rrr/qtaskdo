@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <title>qtaskdo · 学习通作业面板</title>
+    <!--
+      无构建前端：原生 ES 模块 + fetch，直接由后端静态托管。
+      这个项目保持「零构建步骤、零运行时依赖」。
+    -->
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">qtaskdo <small>学习通作业面板</small></div>
+      <div class="topbar-spacer"></div>
+      <div class="status" id="status" role="status" aria-live="polite">正在连接</div>
+    </header>
+
+    <main>
+      <!-- 左主区：作业 -->
+      <div class="col-main">
+        <!-- 未配置账号时的首屏引导：这是唯一的必填项，所以放在最显眼的位置 -->
+        <section class="panel setup" id="setupPanel" hidden>
+          <div class="panel-head">
+            <h2>连接学习通</h2>
+            <span class="count-chip">首次配置</span>
+          </div>
+          <p class="setup-lead">
+            qtaskdo 只是 agent 与学习通之间的通信层：它保存你的学习通登录态，
+            不保存任何 AI 密钥。账号密码只写到本机
+            <code>data/settings.json</code>，不进日志、不进数据库。
+          </p>
+          <form id="setupForm" class="setup-form" autocomplete="off">
+            <label class="field">
+              <span>学习通账号</span>
+              <input id="setupUsername" name="username" type="text" placeholder="手机号" required />
+            </label>
+            <label class="field">
+              <span>密码</span>
+              <input id="setupPassword" name="password" type="password" placeholder="学习通密码" required />
+            </label>
+            <label class="field">
+              <span>学校 fid（可选）</span>
+              <input id="setupFid" name="fid" type="text" inputmode="numeric" placeholder="个人账号留空" />
+            </label>
+            <div class="setup-actions">
+              <button id="setupSave" type="submit">保存并同步</button>
+              <span class="setup-note" id="setupNote"></span>
+            </div>
+          </form>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>作业</h2>
+            <span class="count-chip" id="assignmentCount">0</span>
+          </div>
+
+          <div class="filters" role="search">
+            <label class="sr-only" for="filterStatus">状态</label>
+            <select id="filterStatus">
+              <option value="pending">待办</option>
+              <option value="done">已完成</option>
+              <option value="dismissed">已忽略</option>
+              <option value="all">全部</option>
+            </select>
+
+            <label class="sr-only" for="filterKeyword">搜索</label>
+            <input id="filterKeyword" placeholder="搜索标题或详情" />
+
+            <button id="syncNow" type="button">立即同步</button>
+            <button id="refresh" type="button">刷新</button>
+          </div>
+
+          <!-- 批量操作条：只有勾选了作业才出现 -->
+          <div class="batchbar" id="batchBar" hidden>
+            <span class="batch-count" id="batchCount">已选 0 条</span>
+            <button id="batchDone" type="button">标记完成</button>
+            <button id="batchDismiss" type="button">忽略</button>
+            <button id="batchDelete" type="button" class="danger">删除本地记录</button>
+            <button id="batchClear" type="button">取消选择</button>
+          </div>
+
+          <div id="list" aria-live="polite" aria-busy="true">
+            <div class="skeleton">
+              <div class="skeleton-row"></div>
+              <div class="skeleton-row"></div>
+              <div class="skeleton-row"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 右侧栏：状态与设置 -->
+      <div class="col-side">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>运行状态</h2>
+          </div>
+          <div class="health-grid">
+            <div>
+              <span class="label">学习通</span>
+              <span class="value off" id="loginState">未知</span>
+            </div>
+            <div>
+              <span class="label">账号来源</span>
+              <span class="value" id="credentialSource">未配置</span>
+            </div>
+            <div>
+              <span class="label">服务时间</span>
+              <span class="value" id="serverTime">—</span>
+            </div>
+          </div>
+
+          <div class="relogin-row">
+            <button id="relogin" type="button">重新登录</button>
+            <span class="relogin-note" id="reloginNote"></span>
+          </div>
+
+          <details id="errorsBox" hidden>
+            <summary>最近错误</summary>
+            <ul id="errors"></ul>
+          </details>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>账号设置</h2>
+          </div>
+          <div class="settings-grid" id="settingsView">
+            <div>
+              <span class="label">账号</span>
+              <span class="value" id="settingsUsername">—</span>
+            </div>
+            <div>
+              <span class="label">来源</span>
+              <span class="value" id="settingsSource">—</span>
+            </div>
+          </div>
+          <p class="settings-note" id="settingsNote"></p>
+          <button id="settingsEdit" type="button">修改账号</button>
+        </section>
+      </div>
+    </main>
+
+    <template id="todoTemplate">
+      <article class="todo">
+        <div class="todo-main">
+          <label class="todo-select">
+            <input type="checkbox" class="act-select" />
+            <span class="sr-only">选择这条作业</span>
+          </label>
+          <h3 class="todo-title"></h3>
+          <div class="todo-detail"></div>
+          <div class="todo-meta"></div>
+          <div class="todo-source"></div>
+        </div>
+        <div class="todo-actions">
+          <button class="act-done" type="button">完成</button>
+          <button class="act-dismiss" type="button">忽略</button>
+          <button class="act-edit" type="button">编辑</button>
+          <button class="act-delete danger" type="button">删除</button>
+        </div>
+      </article>
+    </template>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

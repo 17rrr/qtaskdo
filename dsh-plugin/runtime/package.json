@@ -1,0 +1,7 @@
+{
+  "name": "qtaskdo-runtime",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "qtaskdo 服务运行时（由 dsh-plugin 打包生成，请勿直接编辑）"
+}

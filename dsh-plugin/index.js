@@ -803,8 +803,12 @@ async function ensureHomeworkDir(cfg) {
  * **工作区必须主动注册。** `resolveByPath()` 只查不建：作业目录是插件自己
  * 新建的，注册表里当然没有它，于是永远解析失败、会话掉进 Ungrouped——
  * 用户装完插件在左侧栏根本看不到「作业」这个分组。
- * 所以先用 `create(path, title)`（同一个目录重复调用是幂等的），
- * 拿不到这个能力时才退回只读解析，再不行才用 cwd。
+ * 所以先用 `create(path, title)`（同一个目录重复调用是幂等的）。
+ *
+ * 三级兜底，目标是**永远不掉进 Ungrouped**：
+ *   1. 自己的作业工作区
+ *   2. 解析/创建一个都失败时，用 DSH 的默认工作区
+ *   3. 连默认工作区都拿不到，才退回 cwd
  */
 async function resolveSessionTarget(ctx, cfg) {
   const dir = await ensureHomeworkDir(cfg);
@@ -813,27 +817,61 @@ async function resolveSessionTarget(ctx, cfg) {
 
   const registry = ctx.get('workspaceRegistry');
   if (registry !== undefined && registry !== null) {
-    // create 是幂等的：已有同规范路径的记录会原样返回，标题不变。
-    // 插件加载时调过一次，交活时再调一次，代价可忽略，换来的是
-    // 「用户手动删掉那个工作区后，下次交活会重新建出来」。
-    if (typeof registry.create === 'function') {
-      try {
-        const workspace = await registry.create(dir, HOMEWORK_WORKSPACE_TITLE);
-        if (workspace !== undefined && workspace !== null) return { workspaceId: workspace.id };
-      } catch {
-        // 目录不可 realpath（被占用/权限）时 create 会 reject，继续往下兜底。
-      }
-    }
-    if (typeof registry.resolveByPath === 'function') {
-      try {
-        const workspace = await registry.resolveByPath(dir);
-        if (workspace !== undefined && workspace !== null) return { workspaceId: workspace.id };
-      } catch {
-        // resolveByPath 对不存在/不可 realpath 的路径会 reject，退回 cwd。
-      }
-    }
+    const own = await findOrCreateWorkspace(registry, dir);
+    if (own !== null) return { workspaceId: own };
+
+    // 作业目录注册不上（权限、realpath 失败）时，宁可挂到 DSH 默认工作区，
+    // 也不要让会话变成 Ungrouped——用户在左侧栏找不到它，等于按钮没反应。
+    const fallback = defaultWorkspaceIdOf(registry);
+    if (fallback !== null) return { workspaceId: fallback };
   }
   return { cwd: dir };
+}
+
+/**
+ * 把作业目录变成工作区，返回 id；做不到返回 null。
+ *
+ * `create` 是幂等的：已有同规范路径的记录会原样返回，标题不变。
+ * 插件加载时调过一次，交活时再调一次，代价可忽略，换来的是
+ * 「用户手动删掉那个工作区后，下次交活会重新建出来」。
+ */
+async function findOrCreateWorkspace(registry, dir) {
+  if (typeof registry.create === 'function') {
+    try {
+      const workspace = await registry.create(dir, HOMEWORK_WORKSPACE_TITLE);
+      if (workspace !== undefined && workspace !== null) return workspace.id;
+    } catch {
+      // 目录不可 realpath（被占用/权限）时 create 会 reject，继续往下兜底。
+    }
+  }
+  if (typeof registry.resolveByPath === 'function') {
+    try {
+      const workspace = await registry.resolveByPath(dir);
+      if (workspace !== undefined && workspace !== null) return workspace.id;
+    } catch {
+      // resolveByPath 对不存在/不可 realpath 的路径会 reject。
+    }
+  }
+  return null;
+}
+
+/**
+ * DSH 的默认工作区 id。
+ *
+ * 取自 `list()` 里标记为默认的那条；注册表没暴露标记时退而用第一条。
+ * 只读、不创建：拿不到就返回 null，由调用方决定下一步。
+ */
+function defaultWorkspaceIdOf(registry) {
+  try {
+    if (typeof registry.list !== 'function') return null;
+    const workspaces = registry.list();
+    if (!Array.isArray(workspaces) || workspaces.length === 0) return null;
+    const preferred = workspaces.find((workspace) => workspace?.isDefault === true);
+    const chosen = preferred ?? workspaces[0];
+    return chosen?.id ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /** Host 的 create/prompt 没有内置超时；不给上限就会一直挂着。 */

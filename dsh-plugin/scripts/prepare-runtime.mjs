@@ -13,7 +13,7 @@
  *
  * qtaskdo 零运行时依赖，所以不需要 node_modules。
  */
-import { cpSync, existsSync, rmSync, statSync, readdirSync } from 'node:fs';
+import { cpSync, existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -22,6 +22,16 @@ const here = dirname(fileURLToPath(import.meta.url));
 const pluginDir = resolve(here, '..');
 const repoDir = resolve(pluginDir, '..');
 const runtimeDir = join(pluginDir, 'runtime');
+
+/** 运行时的版本号跟插件保持一致，方便用户对着日志报版本。 */
+function runtimeVersion() {
+  try {
+    const plugin = JSON.parse(readFileSync(join(pluginDir, 'package.json'), 'utf8'));
+    return typeof plugin.version === 'string' ? plugin.version : '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
 
 function must(path, label) {
   if (!existsSync(path)) {
@@ -58,7 +68,29 @@ cpSync(pub, join(runtimeDir, 'public'), { recursive: true });
 
 // 3) 插件包内是 ESM 运行时：显式声明 type=module，
 //    否则 Node 会按最近的 package.json 猜，容易出意外。
-cpSync(join(repoDir, 'package.json'), join(runtimeDir, 'package.json'));
+//    这里写一个**最小**的 manifest，不要复制仓库的 package.json：
+//    仓库那份带着 devDependencies（typescript 等），装进用户机器后会让人以为
+//    运行时需要装依赖，而 qtaskdo 是零运行时依赖的。
+writeFileSync(
+  join(runtimeDir, 'package.json'),
+  JSON.stringify(
+    {
+      name: 'qtaskdo-runtime',
+      version: runtimeVersion(),
+      private: true,
+      type: 'module',
+      description: 'qtaskdo 服务运行时（由 dsh-plugin 打包生成，请勿直接编辑）',
+    },
+    null,
+    2,
+  ) + '\n',
+);
+
+// 4) 测试文件不随包发布：它们是开发期产物，装到用户机器上只是噪音。
+for (const name of readdirSync(runtimeDir, { recursive: true })) {
+  if (!name.endsWith('.test.js')) continue;
+  rmSync(join(runtimeDir, name), { force: true });
+}
 
 const count = (dir) =>
   readdirSync(dir, { recursive: true }).filter((name) => statSync(join(dir, name)).isFile()).length;

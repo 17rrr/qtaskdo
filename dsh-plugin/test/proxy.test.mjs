@@ -87,13 +87,21 @@ async function freePort() {
   return port;
 }
 
+/**
+ * 删掉测试目录，容忍 Windows 上的「进程刚退出、句柄还没释放」。
+ *
+ * sidecar 的 cwd 现在就是数据目录，`dispose()` 之后子进程不一定立刻退出，
+ * 目录会短暂被占用：既可能报 EBUSY/EPERM，也可能因为还有文件没删完报 ENOTEMPTY。
+ * 这些都是「稍等就好」，不是测试失败。
+ */
 async function removeDirWhenReleased(dir) {
+  const retryable = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY', 'EACCES']);
   for (let attempt = 0; attempt < 50; attempt += 1) {
     try {
       await rm(dir, { recursive: true, force: true });
       return;
     } catch (error) {
-      if (error?.code !== 'EBUSY' && error?.code !== 'EPERM') throw error;
+      if (!retryable.has(error?.code)) throw error;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }
@@ -448,6 +456,15 @@ async function startQuestionsStub(questions) {
   return { port, close: () => new Promise((resolve) => httpServer.close(() => resolve())) };
 }
 
+/**
+ * 测试里用的「源码目录」。
+ *
+ * 这些测试要验证「作业会话不能落在 qtaskdo 源码目录」，需要一个**看起来像
+ * 源码目录**的路径，但绝不能写死开发者本机的路径——别人 clone 下来跑测试，
+ * 断言里出现别人的盘符既没意义也容易误判。
+ */
+const FAKE_SOURCE_DIR = join(tmpdir(), 'qtaskdo-src-fixture');
+
 const SAMPLE_QUESTIONS = [
   {
     externalId: 'q1',
@@ -478,7 +495,7 @@ test('「交给 agent 作答」创建会话并投喂题目与作业 ID', async (
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(stub.port)}`,
-      qtaskdoDir: 'D:/project/qtaskdo',
+      qtaskdoDir: FAKE_SOURCE_DIR,
       autoStart: false,
       requestTimeoutMs: 10000,
     });
@@ -581,7 +598,7 @@ test('「交给 agent 作答」优先按工作区归组，拿不到才退回 cwd
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(stub.port)}`,
-      qtaskdoDir: 'D:/project/qtaskdo',
+      qtaskdoDir: FAKE_SOURCE_DIR,
       autoStart: false,
       requestTimeoutMs: 10000,
     });
@@ -627,7 +644,7 @@ test('作业目录没注册过工作区时会主动 create，而不是掉进 Ung
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(stub.port)}`,
-      qtaskdoDir: 'D:/project/qtaskdo',
+      qtaskdoDir: FAKE_SOURCE_DIR,
       autoStart: false,
       requestTimeoutMs: 10000,
     });
@@ -673,7 +690,7 @@ test('registry.create 抛错时退回 resolveByPath，不阻断交活', async ()
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(stub.port)}`,
-      qtaskdoDir: 'D:/project/qtaskdo',
+      qtaskdoDir: FAKE_SOURCE_DIR,
       autoStart: false,
       requestTimeoutMs: 10000,
     });
@@ -710,7 +727,7 @@ test('工作区解析失败时退回 cwd，不阻断交活', async () => {
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(stub.port)}`,
-      qtaskdoDir: 'D:/project/qtaskdo',
+      qtaskdoDir: FAKE_SOURCE_DIR,
       autoStart: false,
       requestTimeoutMs: 10000,
     });
@@ -747,7 +764,7 @@ test('prompt 失败时把已创建的 sessionId 报出来，便于排查', async
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(stub.port)}`,
-      qtaskdoDir: 'D:/project/qtaskdo',
+      qtaskdoDir: FAKE_SOURCE_DIR,
       autoStart: false,
       requestTimeoutMs: 10000,
     });
@@ -789,7 +806,7 @@ test('prompt 必须带 AbortSignal 参数（否则内部 throwIfAborted 会炸�
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(stub.port)}`,
-      qtaskdoDir: 'D:/project/qtaskdo',
+      qtaskdoDir: FAKE_SOURCE_DIR,
       autoStart: false,
       requestTimeoutMs: 10000,
     });
@@ -825,7 +842,7 @@ test('默认不指定 agentPreset，保留全部工具（实验作业要操作�
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(stub.port)}`,
-      qtaskdoDir: 'D:/project/qtaskdo',
+      qtaskdoDir: FAKE_SOURCE_DIR,
       autoStart: false,
       requestTimeoutMs: 10000,
     });
@@ -859,7 +876,7 @@ test('显式配了 agentPreset 才传给会话', async () => {
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(stub.port)}`,
-      qtaskdoDir: 'D:/project/qtaskdo',
+      qtaskdoDir: FAKE_SOURCE_DIR,
       autoStart: false,
       requestTimeoutMs: 10000,
       agentPreset: 'minimal',
@@ -894,7 +911,7 @@ test('prompt 明确允许实验作业操作电脑', async () => {
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(stub.port)}`,
-      qtaskdoDir: 'D:/project/qtaskdo',
+      qtaskdoDir: FAKE_SOURCE_DIR,
       autoStart: false,
       requestTimeoutMs: 10000,
     });
@@ -932,7 +949,7 @@ test('作业会话的工作目录绝不能是 qtaskdo 源码目录', async () =>
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(stub.port)}`,
-      qtaskdoDir: 'D:/project/qtaskdo',
+      qtaskdoDir: FAKE_SOURCE_DIR,
       autoStart: false,
       requestTimeoutMs: 10000,
     });
@@ -945,8 +962,13 @@ test('作业会话的工作目录绝不能是 qtaskdo 源码目录', async () =>
     const cwd = created[0].cwd;
     // 源码目录里有 AGENTS.md（"Private project repository"）+ 开发 skill，
     // agent 一进去就以为自己是仓库维护者。这是真实发生过的 bug。
-    assert.ok(!/^[A-Za-z]:[\\/]project[\\/]qtaskdo$/i.test(cwd), '不能等于 qtaskdoDir 本身: ' + cwd);
-    assert.match(cwd.replace(/\\/g, '/'), /\/dsh-plugin\/homework$/, '应落在插件目录的 homework 下: ' + cwd);
+    assert.notEqual(cwd, FAKE_SOURCE_DIR, '不能等于 qtaskdoDir 本身: ' + cwd);
+    assert.equal(
+      cwd.startsWith(FAKE_SOURCE_DIR),
+      false,
+      '作业目录不能落在源码目录里面: ' + cwd,
+    );
+    assert.match(cwd.replace(/\\/g, '/'), /\/homework$/, '应落在插件目录的 homework 下: ' + cwd);
   } finally {
     plugin.dispose();
     await stub.close();
@@ -971,7 +993,7 @@ test('homeworkDir 可配置，且目录会被真的建出来', async () => {
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(stub.port)}`,
-      qtaskdoDir: 'D:/project/qtaskdo',
+      qtaskdoDir: FAKE_SOURCE_DIR,
       homeworkDir: custom,
       autoStart: false,
       requestTimeoutMs: 10000,
@@ -1032,7 +1054,7 @@ test('作业目录必须自成一个项目根，否则会读到 qtaskdo 的 AGEN
   try {
     apply(plugin.ctx, {
       baseUrl: `http://127.0.0.1:${String(stub.port)}`,
-      qtaskdoDir: 'D:/project/qtaskdo',
+      qtaskdoDir: FAKE_SOURCE_DIR,
       homeworkDir: dir,
       autoStart: false,
       requestTimeoutMs: 10000,
@@ -1134,6 +1156,92 @@ test('插件加载时通过 ctx.inject 等 workspaceRegistry 就绪再注册作�
     assert.match(created[0].path.replace(/\\/g, '/'), /\/homework$/);
   } finally {
     await removeDirWhenReleased(dir);
+  }
+});
+
+test('作业工作区建不出来时挂到 DSH 默认工作区，而不是掉进 Ungrouped', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const created = [];
+
+  plugin.ctx.get = (name) => {
+    if (name === 'workspaceRegistry') {
+      return {
+        // 作业目录完全注册不上
+        async create() { throw new Error('EPERM: realpath failed'); },
+        async resolveByPath() { return undefined; },
+        list() { return [{ id: 'ws-default', isDefault: true }, { id: 'ws-other' }]; },
+      };
+    }
+    if (name === 'sessionController') {
+      return {
+        async create(request) { created.push(request); return { sessionId: 'sess-default-ws' }; },
+        async prompt() { return { accepted: true }; },
+      };
+    }
+    return undefined;
+  };
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: FAKE_SOURCE_DIR,
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 51 }),
+    });
+    assert.equal(result.status, 200, result.body);
+    assert.deepEqual(created, [{ workspaceId: 'ws-default' }], '应回退到默认工作区');
+  } finally {
+    plugin.dispose();
+    await stub.close();
+  }
+});
+
+test('默认工作区也拿不到时才退回 cwd', async () => {
+  const stub = await startQuestionsStub(SAMPLE_QUESTIONS);
+  const plugin = createPluginContext();
+  const created = [];
+
+  plugin.ctx.get = (name) => {
+    if (name === 'workspaceRegistry') {
+      return {
+        async create() { throw new Error('EPERM'); },
+        async resolveByPath() { return undefined; },
+        list() { return []; },
+      };
+    }
+    if (name === 'sessionController') {
+      return {
+        async create(request) { created.push(request); return { sessionId: 'sess-cwd-last' }; },
+        async prompt() { return { accepted: true }; },
+      };
+    }
+    return undefined;
+  };
+
+  try {
+    apply(plugin.ctx, {
+      baseUrl: `http://127.0.0.1:${String(stub.port)}`,
+      qtaskdoDir: FAKE_SOURCE_DIR,
+      autoStart: false,
+      requestTimeoutMs: 10000,
+    });
+    const route = plugin.routes.find((r) => r.path === '/qtaskdo-plugin/agent');
+    const result = await invoke(route, 'POST', '/qtaskdo-plugin/agent', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assignmentId: 52 }),
+    });
+    assert.equal(result.status, 200, result.body);
+    assert.equal(created.length, 1);
+    assert.match(String(created[0].cwd).replace(/\\/g, '/'), /\/homework$/);
+  } finally {
+    plugin.dispose();
+    await stub.close();
   }
 });
 
