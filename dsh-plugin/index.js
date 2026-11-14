@@ -108,7 +108,7 @@ export const Config = z === null
  * `node_modules`——把它当 qtaskdoDir 会让 `.env` 兜底和报错文案指向一个
  * 根本不是源码的地方。判据是那个目录里真的有 `src/main.ts`。
  *
- * 为什么要推导而不是写死：换电脑后盘符/路径都会变，写死的 `D:/project/qtaskdo`
+ * 为什么要推导而不是写死：换电脑后盘符/路径都会变，写死的源码绝对路径
  * 会让 autoStart 直接失效，而用户不会想到要去改插件配置。
  */
 function deriveQtaskdoDir() {
