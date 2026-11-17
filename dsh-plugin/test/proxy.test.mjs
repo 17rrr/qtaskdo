@@ -1116,30 +1116,32 @@ test('插件包自带 runtime/ 时，sidecar 从包内启动、数据落在包�
   }
 });
 
+/**
+ * 复刻真实 DSH 的 ctx.inject 形态。
+ *
+ * 真实故障（sidecar.log 里十几条 `ctx.get is not a function`）：DSH 传给回调的
+ * 那个 context **没有 `.get`**，只有属性访问；外层 ctx 两者都有。
+ * 早先的测试给回调参数伪造了 `.get`，正好把这个 bug 遮住了。
+ */
 test('插件加载时通过 ctx.inject 等 workspaceRegistry 就绪再注册作业工作区', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-inject-'));
   const created = [];
   const routes = [];
   let injectedDeps = null;
 
+  const registry = {
+    async create(path, title) { created.push({ path, title }); return { id: 'ws-injected' }; },
+  };
+
   const ctx = {
     tools: { register() { return () => {}; } },
     webServer: { register(r) { routes.push(r); return () => {}; } },
     effect(cb) { return cb(); },
-    get() { return undefined; },
+    get(name) { return name === 'workspaceRegistry' ? registry : undefined; },
     inject(deps, callback) {
       injectedDeps = deps;
-      // 模拟服务就绪后回调才被调用
-      callback({
-        get(name) {
-          if (name === 'workspaceRegistry') {
-            return {
-              async create(path, title) { created.push({ path, title }); return { id: 'ws-injected' }; },
-            };
-          }
-          return undefined;
-        },
-      });
+      // 关键：回调参数**没有 .get**，与真实 DSH 一致
+      callback(Object.create(null));
     },
   };
 
@@ -1155,6 +1157,58 @@ test('插件加载时通过 ctx.inject 等 workspaceRegistry 就绪再注册作�
     assert.equal(created.length, 1, '插件加载时就应注册作业工作区');
     assert.match(created[0].path.replace(/\\/g, '/'), /\/homework$/);
   } finally {
+    await removeDirWhenReleased(dir);
+  }
+});
+
+test('ctx 只有属性访问、没有 get() 时也能注册作业工作区', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-propaccess-'));
+  const created = [];
+
+  const ctx = {
+    tools: { register() { return () => {}; } },
+    webServer: { register() { return () => {}; } },
+    effect(cb) { return cb(); },
+    // 完全没有 get：只有服务属性
+    workspaceRegistry: {
+      async create(path, title) { created.push({ path, title }); return { id: 'ws-prop' }; },
+    },
+    inject(deps, callback) { callback(Object.create(null)); },
+  };
+
+  try {
+    apply(ctx, { autoStart: false, homeworkDir: join(dir, 'homework') });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(created.length, 1, '属性访问也应拿到 workspaceRegistry');
+    assert.match(created[0].path.replace(/\\/g, '/'), /\/homework$/);
+  } finally {
+    await removeDirWhenReleased(dir);
+  }
+});
+
+test('工作区注册失败不会把错误变成未处理的 rejection', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'qtaskdo-injectfail-'));
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+
+  const ctx = {
+    tools: { register() { return () => {}; } },
+    webServer: { register() { return () => {}; } },
+    effect(cb) { return cb(); },
+    get() { return undefined; },
+    inject(deps, callback) {
+      // 回调里抛错，插件必须自己吞掉并记日志
+      callback(Object.create(null));
+    },
+  };
+
+  try {
+    apply(ctx, { autoStart: false, homeworkDir: join(dir, 'homework') });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(unhandled, [], '不能留下未处理的 rejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
     await removeDirWhenReleased(dir);
   }
 });

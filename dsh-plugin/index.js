@@ -796,6 +796,35 @@ async function ensureHomeworkDir(cfg) {
 }
 
 /**
+ * 取 workspaceRegistry。
+ *
+ * **不能假定 `ctx.get` 一定存在。** 实测 DSH 里 `ctx.inject(deps, cb)` 回调收到的
+ * 那个 context 没有 `.get`，只有属性访问（`cb.workspaceRegistry`）；而外层 `ctx`
+ * 两者都有。真实故障是 `ctx.get is not a function`，每次插件加载都报一遍，
+ * 工作区因此从未注册成功——日志里留下了十几条。
+ *
+ * 所以两种形态都试，顺序是「有 get 就用 get，没有就读属性」。
+ */
+function workspaceRegistryOf(ctxLike) {
+  if (ctxLike === undefined || ctxLike === null) return null;
+  try {
+    if (typeof ctxLike.get === 'function') {
+      const registry = ctxLike.get('workspaceRegistry');
+      if (registry !== undefined && registry !== null) return registry;
+    }
+  } catch {
+    // 没有 inject 权限时 get 会抛，继续试属性访问。
+  }
+  try {
+    const registry = ctxLike.workspaceRegistry;
+    if (registry !== undefined && registry !== null) return registry;
+  } catch {
+    // 属性访问同样可能抛，交给调用方兜底。
+  }
+  return null;
+}
+
+/**
  * 新会话该挂到哪。
  *
  * 工作目录永远是作业目录（见 homeworkDirOf 的注释）。
@@ -815,8 +844,8 @@ async function resolveSessionTarget(ctx, cfg) {
 
   if (cfg.workspaceId) return { workspaceId: cfg.workspaceId };
 
-  const registry = ctx.get('workspaceRegistry');
-  if (registry !== undefined && registry !== null) {
+  const registry = workspaceRegistryOf(ctx);
+  if (registry !== null) {
     const own = await findOrCreateWorkspace(registry, dir);
     if (own !== null) return { workspaceId: own };
 
@@ -1024,10 +1053,14 @@ export function apply(ctx, config) {
   };
   if (typeof ctx.inject === 'function') {
     // apply() 执行时 workspaceRegistry 未必已经就绪（它是带 init 的 Service），
-    // 直接 ctx.get 可能拿到 undefined，于是「装完就有分组」变成永远不成立。
+    // 直接取可能拿到 undefined，于是「装完就有分组」变成永远不成立。
     // ctx.inject 会等服务可用后再跑回调，服务换了还会重跑。
-    ctx.inject(['workspaceRegistry'], (injected) => {
-      void resolveSessionTarget(injected, cfg).catch(logWorkspaceFailure);
+    //
+    // 回调里**用外层 ctx** 取服务，不要用回调参数：实测那个 context 没有 `.get`，
+    // 只有属性访问。外层 ctx 两种形态都在，且 DSH 自己的插件（dshmarket）也是
+    // 这么写的。回调参数仍然可以传进去，由 workspaceRegistryOf 兼容。
+    ctx.inject(['workspaceRegistry'], () => {
+      void resolveSessionTarget(ctx, cfg).catch(logWorkspaceFailure);
     });
   } else {
     void resolveSessionTarget(ctx, cfg).catch(logWorkspaceFailure);
