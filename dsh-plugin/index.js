@@ -798,28 +798,30 @@ async function ensureHomeworkDir(cfg) {
 /**
  * 取 workspaceRegistry。
  *
- * **不能假定 `ctx.get` 一定存在。** 实测 DSH 里 `ctx.inject(deps, cb)` 回调收到的
- * 那个 context 没有 `.get`，只有属性访问（`cb.workspaceRegistry`）；而外层 `ctx`
- * 两者都有。真实故障是 `ctx.get is not a function`，每次插件加载都报一遍，
- * 工作区因此从未注册成功——日志里留下了十几条。
+ * 三种宿主形态都要支持，因为 DSH 里它们都真实出现过：
+ *   - 外层 ctx：`.get('name')` 与 `ctx.name` 都可用
+ *   - `ctx.inject` 回调参数：`cb.name` 可用；某些加载路径下没有 `.get`
  *
- * 所以两种形态都试，顺序是「有 get 就用 get，没有就读属性」。
+ * 真实故障是 `ctx.get is not a function`，每次插件加载都报一遍，工作区因此
+ * 从未注册成功。所以这里按「谁有就用谁」的顺序逐个试，全部失败返回 null。
  */
-function workspaceRegistryOf(ctxLike) {
-  if (ctxLike === undefined || ctxLike === null) return null;
-  try {
-    if (typeof ctxLike.get === 'function') {
-      const registry = ctxLike.get('workspaceRegistry');
-      if (registry !== undefined && registry !== null) return registry;
+function workspaceRegistryOf(...candidates) {
+  for (const ctxLike of candidates) {
+    if (ctxLike === undefined || ctxLike === null) continue;
+    try {
+      if (typeof ctxLike.get === 'function') {
+        const registry = ctxLike.get('workspaceRegistry');
+        if (registry !== undefined && registry !== null) return registry;
+      }
+    } catch {
+      // 没有 inject 权限时 get 会抛，继续试属性访问。
     }
-  } catch {
-    // 没有 inject 权限时 get 会抛，继续试属性访问。
-  }
-  try {
-    const registry = ctxLike.workspaceRegistry;
-    if (registry !== undefined && registry !== null) return registry;
-  } catch {
-    // 属性访问同样可能抛，交给调用方兜底。
+    try {
+      const registry = ctxLike.workspaceRegistry;
+      if (registry !== undefined && registry !== null) return registry;
+    } catch {
+      // 属性访问同样可能抛，换下一个候选。
+    }
   }
   return null;
 }
@@ -838,13 +840,15 @@ function workspaceRegistryOf(ctxLike) {
  *   1. 自己的作业工作区
  *   2. 解析/创建一个都失败时，用 DSH 的默认工作区
  *   3. 连默认工作区都拿不到，才退回 cwd
+ *
+ * @param candidates 一个或多个 context；按顺序找 workspaceRegistry。
  */
-async function resolveSessionTarget(ctx, cfg) {
+async function resolveSessionTarget(candidates, cfg) {
   const dir = await ensureHomeworkDir(cfg);
 
   if (cfg.workspaceId) return { workspaceId: cfg.workspaceId };
 
-  const registry = workspaceRegistryOf(ctx);
+  const registry = workspaceRegistryOf(...(Array.isArray(candidates) ? candidates : [candidates]));
   if (registry !== null) {
     const own = await findOrCreateWorkspace(registry, dir);
     if (own !== null) return { workspaceId: own };
@@ -1056,11 +1060,11 @@ export function apply(ctx, config) {
     // 直接取可能拿到 undefined，于是「装完就有分组」变成永远不成立。
     // ctx.inject 会等服务可用后再跑回调，服务换了还会重跑。
     //
-    // 回调里**用外层 ctx** 取服务，不要用回调参数：实测那个 context 没有 `.get`，
-    // 只有属性访问。外层 ctx 两种形态都在，且 DSH 自己的插件（dshmarket）也是
-    // 这么写的。回调参数仍然可以传进去，由 workspaceRegistryOf 兼容。
-    ctx.inject(['workspaceRegistry'], () => {
-      void resolveSessionTarget(ctx, cfg).catch(logWorkspaceFailure);
+    // 回调参数优先，外层 ctx 兜底：DSH 自己的插件两种写法都有
+    // （liveshare 用 `scope.remoteAccess` 属性访问，也用外层 `ctx.get(...)`）。
+    // 两个都传进去，workspaceRegistryOf 按顺序试，任一可用即可。
+    ctx.inject(['workspaceRegistry'], (scope) => {
+      void resolveSessionTarget([scope, ctx], cfg).catch(logWorkspaceFailure);
     });
   } else {
     void resolveSessionTarget(ctx, cfg).catch(logWorkspaceFailure);

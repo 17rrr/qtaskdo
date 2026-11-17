@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "qtaskdo Homework",
-    "description": "View Chaoxing homework and save answers as drafts inside DSH; final submission stays manual."
+    "description": "Chaoxing (学习通) homework inside DSH. Open it from the 作业 icon in the left sidebar: sign in, sync assignments, read questions, hand a paper to an agent, and save answers as drafts. Final submission stays manual — the agent has no submit tool, and submitting needs two confirmations in the panel. Data stays on this machine under DSH_HOME/storages/qtaskdo. A local service starts automatically with DSH; turning the plugin off stops it."
   }
 }
