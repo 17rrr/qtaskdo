@@ -20,7 +20,7 @@ qtaskdo 的定位是 **AI agent 与学习通之间的通信层**（对标 `gh` C
 | `qtaskdo_status` | 查看是否在线、学习通登录状态、账号来源、最近错误 |
 | `qtaskdo_list_assignments` | 列出作业（默认只列 pending） |
 | `qtaskdo_get_questions` | 只读取题，不调用模型、不写学习通 |
-| `qtaskdo_sync` | 立即触发一轮同步 |
+| `qtaskdo_sync` | 立即同步；仅成功返回计数，失败或取消不伪装成零新增 |
 | `qtaskdo_save_draft` | 把答案保存为学习通草稿（`tempSave=true`） |
 
 ### 面板
@@ -29,32 +29,45 @@ qtaskdo 的定位是 **AI agent 与学习通之间的通信层**（对标 `gh` C
 - **账号设置卡**：已配置时显示脱敏账号与来源；`.env` 里有账号时只读。
 - **状态条**：学习通登录状态（未配置 / 未验证 / 已登录 / 账号或密码错误 / 需要验证码 / 网络不通）。
 - **立即同步**：不等 30 分钟轮询。
+- **拉取范围**：列表上方可选「仅未完成」或「全部作业」，选择存在浏览器本地；
+  只改变面板读取的本地作业范围，不改变学习通同步只导入可行动作业的规则。
+- **显示条数**：列表上方可选全部 / 10 / 50 / 100，选择存在浏览器本地。
+  只截断**显示**——作业照常全量入库，agent 工具与 API 不受影响；排序沿用
+  截止时间由近到远，所以「10 条」是最紧急的 10 份。截断时会显示
+  「显示前 10 条（待办共 47 条）」，被藏起来的作业不会留在批量勾选里。
 - **批量操作**：多选后标记完成 / 忽略 / 删除本地记录。
+- **操作可用性**：详情按服务端的草稿/正式提交规则显示按钮及禁用原因。无法取得规则时保持只读；保存草稿、启动会写草稿的 agent 和正式提交不会绕过服务端校验。
 - **交给 agent 作答**：新建一个会话，把题目和作业 ID 一起投给它，用户在会话列表里
   能看到它逐题作答并保存草稿。
+- **预览学习通草稿**：打开待办作业的详情，点击「预览学习通草稿」逐题查看题干、选项和学习通已保存的答案。Agent 保存后可在这里刷新，也可以关闭详情后重新打开。填空题会保留每个空的位置。
 
 ## 安装
 
-**别人拿到这个包，只需要一条命令**，不需要 qtaskdo 源码、不需要 Node：
+**DSH Desktop：** 从侧栏打开 **插件 → 添加插件（Plugins → Add plugin）**，输入发布包
+`.tgz` 的绝对路径，核对预览中的包名 `qtaskdo-dsh-plugin` 后安装、启用。若桌面版本只接受
+已发布的包地址，使用同一产物的 tarball URL 或已发布的 registry 包；不要选择源码目录或
+手改 profile。检查安装结果的 `application`/`warnings`；若提示需重启，完全退出并重新打开 DSH。
+
+**从本仓库制作安装包：** 在仓库根目录安装开发依赖后执行：
 
 ```powershell
-dsh plugin --profile desktop add qtaskdo-dsh-plugin
+npm --prefix dsh-plugin run pack:local
+Get-ChildItem -LiteralPath .\dsh-plugin -Filter 'qtaskdo-dsh-plugin-*.tgz' | Select-Object FullName
 ```
 
-还没发布到 npm 时，从 git 或本地 tarball 装：
+**CLI 管理的 profile：** 仅在目标 DSH CLI 版本支持 `plugin add` 且你使用的是 CLI 管理的
+profile 时使用下面的命令；`$archive` 是上面产物的绝对路径。不要把它作为安装到当前 Desktop
+profile 的默认命令，保留的桌面 profile 有初始化和完全退出等前置条件。
 
 ```powershell
-# 从仓库子目录装（runtime/ 已随包提交，不需要构建）
-dsh plugin --profile desktop add github:17rrr/qtaskdo#path:dsh-plugin
-# 或
-npm pack && dsh plugin --profile desktop add ./qtaskdo-dsh-plugin-0.3.0.tgz
+$profileName = Read-Host 'CLI 管理的 profile 名称'
+$archive = (Resolve-Path (Read-Host 'tarball 路径')).Path
+dsh plugin --profile $profileName add $archive
 ```
 
-安装后 profile 的 `dsh.profile.bundles` 会自动加入 `qtaskdo-dsh-plugin`。
-Client 改动支持 HMR；**Host `index.js` 改动需要重启 DSH** 才生效。
-
-**装完应该看到什么**：重启 DSH 后，左侧栏出现「作业」分组，面板显示作业列表。
-不需要先点任何按钮，也不需要配任何路径。
+安装后查看侧栏的「作业」入口。在新会话中测试只读的 `qtaskdo_status`；不需要先触发真实作业写入。
+依据：[同版插件管理页](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.3/packages/client/ui-plugin-manager/README.md)、
+[安装来源解析](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.3/packages/boot/plugin-manager/src/install-spec.ts)。
 
 ### 为什么不需要额外安装 Node
 
@@ -70,50 +83,39 @@ sidecar 用宿主自己的 Electron 运行时启动（`process.execPath` +
 | `qtaskdoDir` | **自动推导** | 仅开发布局（插件在 `<qtaskdo>/dsh-plugin`）下推导；装进 profile 后为空，走内置 `runtime/` |
 | `autoStart` | `true` | 8787 不在跑时由插件启动 qtaskdo |
 | `requestTimeoutMs` | `120000` | HTTP 请求超时（也用作创建会话的超时） |
-| `httpPassword` | 空 | 可改用环境变量 `QTASKDO_HTTP_PASSWORD` |
 | `workspaceId` | 空 | 「交给 agent 作答」时新会话所属工作区；留空用作业工作区 |
 | `agentPreset` | 空 | 作业会话的 agent 预设；**留空用默认预设**，保留全部工具 |
 | `homeworkDir` | `<插件安装目录>/homework` | 作业会话的工作目录；**不要指向 qtaskdo 源码目录** |
 
 **全部默认值都可用。** 换电脑、换用户名、换盘符都不用改配置。
 
-## 安装方式：为什么必须用包安装，而不是指向本地目录
+### qtaskdo HTTP 认证（不是学习通账号）
 
-**不要用 `dsh plugin add <本地目录>`**，那样装出来是**符号链接**，指向你的开发目录。
-结果：装的那份和源码是同一份文件，改代码即时生效（开发方便），但
+默认回环服务不需要密码。需要认证时，在**启动 DSH 的环境**注入 `QTASKDO_HTTP_PASSWORD`，
+不要写进插件普通配置。插件自启的子进程会得到相同的 `HTTP_PASSWORD`；若复用独立服务，
+请在该服务端另行设置一致的 `HTTP_PASSWORD`。已运行的外部进程不会被修改；鉴权失败不会
+误判为离线、另起一个进程。未配置插件凭据时仍保留 sidecar 自己的环境和数据目录 `.env`。
 
-- 依赖解析按 realpath 走，插件内 `import '@deepseek-ai/*'` 会 `ERR_MODULE_NOT_FOUND`；
-- 作业目录（`import.meta.url` 推导）会落回你的源码树；
-- **别人拿不到**——链接指向你的机器。
+**从旧版本迁移：** 升级并重新加载插件。旧行存在非空 `httpPassword` 时仍使用原口令；
+Host 会把它导入当前实例和服务地址专属的 DSH 凭据记录，独立读回核对无误后，才通过
+`configEditor` 把同一行的原值替换成非密钥引用。配置编辑可能使本插件重新激活一次。
+此后显式的 `QTASKDO_HTTP_PASSWORD` 优先于受管记录；改了地址不能沿用另一地址的记录。
+已有受管引用但凭据未能读取时会报错，而不是启动匿名服务。
 
-正确做法是装**打包产物**，pnpm 会在 profile 自己的 `.pnpm` 里复制一份，
-再建一个**相对**符号链接：
+若现有记录或环境与旧口令冲突、行被修改、口令继承自上层、或服务不可用，原配置不删，
+原因记在数据目录的 `sidecar.log`（不含口令）。恢复 DSH 的 credentials/configEditor 后重新
+加载即可重试。自行管理部署的用户也可以把同一口令持久放入启动器的秘密环境配置，经
+`qtaskdo_status` 验证连通后，从**原来声明该配置的部署源**移除旧字段并重新部署；不要
+直接改正在运行的桌面 profile。仅设置环境变量不代表原配置已被清除。学习通凭据不参与这项迁移。
 
-```powershell
-cd dsh-plugin
-npm pack                                   # 生成 qtaskdo-dsh-plugin-0.3.0.tgz
-dsh plugin --profile desktop add ./qtaskdo-dsh-plugin-0.3.0.tgz
-```
+官方契约：[credentials](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.3/packages/credentials/credentials/README.md)、
+[configEditor](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.3/packages/boot/config-editor/README.md)。
 
-装完验证形态：
+### 为什么分发 tarball
 
-```powershell
-(Get-Item "$env:DSH_PROFILE_DIR\node_modules\qtaskdo-dsh-plugin").LinkType
-# 期望为空 → 真实目录
-```
-
-| 来源 | 装出来 | 别人能用 |
-| --- | --- | --- |
-| `link:<本地目录>` | 符号链接指向开发目录 | ✗ |
-| `file:...tgz`（本地 tarball） | profile 内 `.pnpm` 复制 + 相对链接 | ✓ |
-| npm registry | profile 内真实目录 | ✓ |
-| git URL（`github:...#path:dsh-plugin`） | profile 内真实目录 | ✓ |
-
-> 注意：用 `tar -czf` 手工打包**会丢掉 `package/` 根前缀**，导致 `locale/` 被扁平化到根目录。
-> 必须用 `npm pack` 生成规范 tarball。
-
-发布到 npm 还需要：`private` 改成 `false`（已改）、`npm login`、然后 `npm publish`。
-包名 `qtaskdo-dsh-plugin` 在 npmjs 上目前未被占用。
+本地目录安装链接到开发树，`files` 白名单不会过滤开发文件；换机器后这个链接也不存在。
+`npm pack` 生成的 tarball 保持 npm 需要的 `package/` 布局，并内含 Host、Client 和运行时；
+安装后不依赖源码目录。开发者发布前可用 `npm pack --dry-run --ignore-scripts` 核对已有产物。
 
 ### `runtime/` 为什么在版本库里
 
@@ -217,8 +219,8 @@ cwd = 任意目录 + .git 标记            项目根 = 该目录本身  ← 干
 
 ## 边界
 
-- **正式提交只能由人做**：没有 agent 提交工具。`POST .../submit` 必须带
-  `x-qtaskdo-ui: 1`（跨站表单发不出自定义头），且 qtaskdo 服务端仍要求 `confirm=true`，
+- **正式提交只能由人做**：没有 agent 提交工具。Host 代理与 qtaskdo 服务端都会要求
+  `x-qtaskdo-ui: 1`（跨站表单发不出自定义头），同时还要求 `confirm=true`，
   界面上还要在「正式提交」之后再点「确认提交」。
 - 代理白名单按风险分级：只读不需要标记；`sync` / 批量 / `PATCH` / `DELETE` / `settings`
   需要界面标记；`submit` 也需要。

@@ -75,13 +75,14 @@ GET /api/assignments?status=pending&courseId=&keyword=&limit=
       "status": "pending",
       "priority": null,
       "needsReview": false,
-      "externalId": "work123456",
-      "courseId": "course789",
+      "externalId": "123456",
+      "courseId": "789",
       "courseName": "操作系统",
       "summary": "未交",
       "url": "https://mooc1.chaoxing.com/...",
       "createdAt": "2026-11-09T10:00:00+08:00",
-      "updatedAt": "2026-11-12T11:00:00+08:00"
+      "updatedAt": "2026-11-12T11:00:00+08:00",
+      "actions": { "draft": { "allowed": true }, "submit": { "allowed": true } }
     }
   ]
 }
@@ -98,6 +99,21 @@ GET /api/assignments?status=pending&courseId=&keyword=&limit=
 | `needsReview` | 平台状态或截止时间不确定，建议人工复核 |
 | `summary` | 平台状态摘要，最多 200 字 |
 | `url` | 学习通作业页面链接，可能为 `null` |
+
+列表每行、`GET /api/assignments/:id` 详情及成功的 `PATCH` 响应都有相同的 `actions`。
+例如已完成的作业可以再次人工确认提交，但不能用草稿覆盖：
+
+```json
+{
+  "draft": { "allowed": false, "code": "not_savable", "message": "只有待办状态的作业可以保存草稿" },
+  "submit": { "allowed": true }
+}
+```
+
+这是服务端根据当前状态、作业定位信息和服务是否已配置返回的快照，不是授权令牌。
+客户端按 `allowed` 和禁用原因展示操作，缺少规则时只读；「交给 agent 作答」会写草稿，因此也要求 `draft.allowed`。
+写请求不接受客户端规则作为依据；服务端读取当前记录并再次校验。答案完整性、并发锁、
+未知回执后的核验，以及正式提交的 `confirm: true` 和 `x-qtaskdo-ui: 1` 均保持独立。
 
 ### 4.2 取题
 
@@ -145,7 +161,20 @@ GET /api/assignments/:id/questions
 - 取题只发 GET，不会提交；`taskrefId` 作业会打开电脑端作答页，学习通可能把它记为「开始作答」。
 - 加密字体页面等无法解析的页面会明确报错，不会猜。
 
-### 4.3 保存草稿
+### 4.3 读取和保存学习通草稿
+
+`GET /api/assignments/:id/draft` 逐题读取学习通当前保存的学生答案。可以在其他会话保存后重新读取。成功响应形如：
+
+```json
+{
+  "ok": true,
+  "questions": [
+    { "questionId": "42", "index": 1, "stem": "请填写两个城市", "options": [], "answers": ["北京", ""] }
+  ]
+}
+```
+
+`index` 从 1 开始。普通题未填时 `answers` 为 `[]`，填空题逐空返回，空字符串表示该位置未填写。`questionId` 来自手机草稿页。正式提交使用电脑端题目 ID。预览适用于 `pending` 作业，其他状态返回 `409 not_pending`。该作业正在读写草稿或提交时返回 `409 busy`，可稍后刷新预览。
 
 ```http
 POST /api/assignments/:id/draft
@@ -259,8 +288,17 @@ POST /api/assignments/batch
 POST /api/sync
 ```
 
-返回 `{ ok, inserted, updated, skipped, ignored }`。还没配置学习通账号时返回 **409**
-`chaoxing_not_configured`——这是「你先去填账号」而不是错误。
+`Content-Type: application/json`。只在整轮成功时使用计数：
+
+| 结果 | HTTP | 响应 |
+| --- | --- | --- |
+| 成功（包括没有作业、没有新增） | 200 | `{ "ok": true, "status": "success", "inserted": 0, "updated": 0, "skipped": 0, "ignored": 0 }` |
+| 抓取、登录、验证或解析失败 | 502 | `{ "ok": false, "status": "failed", "error": "sync_failed", "reason": "auth", "message": "…" }`。原因可为 `auth / verification / network / upstream / parse` |
+| 本地处理异常 | 500 | 同上，`reason: "internal"` |
+| 会话停止或切换，旧轮作废 | 409 | `{ "ok": false, "status": "cancelled", "error": "sync_cancelled", "message": "…" }` |
+| 未配置账号 / 未接入同步服务 | 409 / 503 | `status: "failed"`，`error: "chaoxing_not_configured"` |
+
+失败和取消都不携带计数；不要当成「同步完成，新增 0 条」。成功仍保留旧版的 `ok` 和四个计数字段。
 
 #### 账号设置
 
@@ -269,17 +307,26 @@ GET  /api/settings
 PUT  /api/settings   { "username": "...", "password": "...", "fid": null }
 ```
 
-`GET` 只返回脱敏视图：
+`GET` 只返回以下六个字段。示例：
 
 ```json
-{ "source": "env" | "settings" | "none", "locked": false, "configured": true,
-  "username": "13800138000", "usernameMasked": "138*****000", "fid": null,
-  "path": "data/settings.json" }
+{
+  "source": "settings",
+  "locked": false,
+  "configured": true,
+  "usernameMasked": "138*****000",
+  "fid": "503",
+  "path": "data/settings.json"
+}
 ```
 
-密码**永远不出现在响应里**。`locked: true` 表示 `.env` 已给账号，面板不能覆盖；
-此时 `PUT` 返回 400 并提示先清空 `CHAOXING_USERNAME` / `CHAOXING_PASSWORD`。
-`fid` 只接受数字，账号密码拒绝控制字符。
+`PUT` 成功返回 `{ "ok": true, "settings": … }`，其中 `settings` 与 `GET` 是同一公开视图。
+完整账号 `username` 和密码只作为写入参数；两个响应都不返回 `username`、密码或 Cookie。
+已有客户端若读取 `username`，展示时请改读 `usernameMasked`，不要把脱敏值用于登录。
+
+`source` 为 `none`、`settings` 或 `env`。未配置或使用 Cookie 登录时，`usernameMasked` 为 `null`。
+`locked: true` 表示环境变量已配置凭据，面板不可覆盖；此时 `PUT` 返回 400。
+`fid` 可填数字或留空，读视图只返回面板保存的 `fid`，环境变量模式下为 `null`。账号和密码不接受控制字符。
 
 ## 5. 答案格式
 
@@ -350,6 +397,8 @@ PUT  /api/settings   { "username": "...", "password": "...", "fid": null }
 | 502 | `upstream` | 学习通明确拒绝或上游错误；看 `message` |
 | 502 | `unknown` | 提交结果未知；先去学习通网页确认，禁止重试 |
 | 503 | `chaoxing_not_configured` | 服务未初始化学习通 |
+| 409 | `sync_cancelled` | 此轮已作废，没有有效计数 |
+| 502 / 500 | `sync_failed` | 上游或本地同步失败，见 `reason` 和 `message` |
 | 409 | `chaoxing_not_configured` | `POST /api/sync` 时还没配置账号；先填账号 |
 | 400 | `invalid_action` | 批量操作的 `action` 不是 `done`/`dismiss`/`delete` |
 | 400 | `invalid_ids` | 批量操作的 `ids` 不是非空正整数数组 |

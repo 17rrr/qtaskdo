@@ -92,7 +92,7 @@ assignments
 | `CHAOXING_USERNAME` / `CHAOXING_PASSWORD` | 否 | — | 学习通账号密码；两项齐全才启用，填一半会拒绝启动，与 Cookie 互斥。留空时用面板设置 |
 | `CHAOXING_FID` | 否 | `-1` | 学校/机构 fid；个人手机号登录留空 |
 | `CHAOXING_COOKIE` | 否 | — | 兼容/调试用 Cookie；与账号密码互斥 |
-| `CHAOXING_POLL_MS` | 否 | `1800000` | 学习通轮询间隔；最低 `60000` |
+| `CHAOXING_POLL_MS` | 否 | `1800000` | 学习通轮询间隔（毫秒），范围 `60000`–`2147483647` |
 | `CHAOXING_BASE_URL` | 否 | `https://mooc1.chaoxing.com` | 学习通 Web 基址，测试/反代时可改 |
 | `CHAOXING_LOGIN_BASE_URL` | 否 | `https://passport2.chaoxing.com` | 登录服务基址，测试/反代时可改 |
 | `AI_*` | — | — | **已删除**：qtaskdo 不内置 AI，出现也不读取（见 ADR 0010） |
@@ -263,16 +263,17 @@ curl -s http://127.0.0.1:8787/api/assignments/12/questions
 | --- | --- |
 | `GET /api/status` | 运行状态：登录状态、账号来源、最近错误 |
 | `GET /api/assignments` | 作业列表（`status` / `keyword` / `limit`） |
-| `GET /api/assignments/:id` | 单条作业 |
+| `GET /api/assignments/:id` | 单条作业；与列表一样包含 `actions.draft`、`actions.submit` 的可用性和禁用原因 |
 | `PATCH /api/assignments/:id` | 改标题 / 详情 / 截止时间 / 优先级 |
 | `DELETE /api/assignments/:id` | 删除本地记录 |
 | `POST /api/assignments/batch` | 批量 `done` / `dismiss` / `delete`（上限 200 条，逐条回报） |
 | `GET /api/assignments/:id/questions` | 只读取题，不写学习通 |
+| `GET /api/assignments/:id/draft` | 逐题预览待办作业在学习通上已保存的答案，含未填空位 |
 | `POST /api/assignments/:id/draft` | 保存草稿（`confirm=true`，`tempSave=true`） |
-| `POST /api/assignments/:id/submit` | 正式提交（`confirm=true`，不可撤回） |
-| `POST /api/sync` | 立即同步一轮；未配置账号返回 409 |
-| `GET /api/settings` | 账号设置视图（只回脱敏账号，永不回密码） |
-| `PUT /api/settings` | 保存账号；`.env` 已配置时返回 400 |
+| `POST /api/assignments/:id/submit` | 正式提交（`confirm=true` + `x-qtaskdo-ui: 1`，不可撤回） |
+| `POST /api/sync` | 成功才返回计数（可以全零）；失败返回明确原因，已取消返回 409 `sync_cancelled`，未配置账号返回 409 `chaoxing_not_configured` |
+| `GET /api/settings` | 公开设置视图；账号只返回 `usernameMasked`，不返回完整账号、密码或 Cookie |
+| `PUT /api/settings` | 保存账号；成功响应的 `settings` 与 GET 相同，`.env` 锁定时返回 400 |
 
 ## 隐私
 
@@ -292,9 +293,14 @@ curl -s http://127.0.0.1:8787/api/assignments/12/questions
 ## 开发
 
 ```bash
+npm run check     # typecheck + 依赖规则 + 主项目测试 + 校验插件内嵌 runtime
 npm test          # 全部测试
 npm run typecheck # 类型检查
+npm run arch      # 依赖规则（dependency-cruiser）
 ```
+
+模块分层、依赖方向和“新代码放哪”见 [docs/architecture.md](docs/architecture.md)；
+边界由 `npm run arch` 自动检查，不靠口头约定。
 
 **没有构建步骤。** TypeScript 由 Node 直接运行（类型擦除），`node src/main.ts` 即可启动。
 

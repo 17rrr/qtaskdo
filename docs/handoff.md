@@ -2,6 +2,10 @@
 
 > 写给接手的人（或 AI agent）。读完这份就能继续干活，不用翻聊天记录。
 > 最后更新：2026-11-14 02:10，对应提交 `df2ba0c`。
+>
+> **2026-11-19 补注**：分层、依赖校验和测试入口已调整（见 `docs/architecture.md`、ADR 0012）。
+> 当前统一命令是 `npm run check`（typecheck + dependency-cruiser + tests）；
+> 本页表格里的「主 550/550、插件 29/29」是 2026-11-14 的快照，不是当前数字。
 
 ---
 
@@ -78,7 +82,7 @@ sidecar 自动启动 : 02:08:18   ← 3 秒，无需任何请求
 | 文件 | 作用 |
 |---|---|
 | `src/` | qtaskdo 服务本体（65 个 .ts，461KB，零运行时依赖） |
-| `dsh-plugin/index.js` | Host 插件：代理、工具、agent 唤醒、sidecar 生命周期 |
+| `dsh-plugin/index.js` + `host/` | 组合根注册 Host；代理、工具、工作区、agent 唤醒与 sidecar 生命周期分别位于 host 模块 |
 | `dsh-plugin/client.js` | Client UI：面板、详情、设置卡 |
 | `dsh-plugin/scripts/prepare-runtime.mjs` | **打包时**把 `src/`+`public/` 编译复制进 `runtime/` |
 | `dsh-plugin/scripts/tsconfig.runtime.json` | 编译用 tsconfig（`rewriteRelativeImportExtensions: true`） |
@@ -139,7 +143,7 @@ cwd = 任意目录 + .git 标记          项目根 = 该目录本身           
 | `baseUrl` | `http://127.0.0.1:8787` | qtaskdo 服务地址 |
 | `autoStart` | `true` | 不在跑时自动启动（含随宿主启动） |
 | `requestTimeoutMs` | `120000` | 单次请求超时 |
-| `httpPassword` | 空 | 也可用 `QTASKDO_HTTP_PASSWORD` |
+| HTTP 认证 | 默认无 | 由 `QTASKDO_HTTP_PASSWORD` 注入或从 DSH 凭据记录读取，不再是普通配置栏；见[旧值迁移说明](../dsh-plugin/README.md) |
 | `qtaskdoDir` | 空 | **通常不用配**；只有想用本地源码而非内置运行时才配 |
 | `dataDir` | 空 | 留空 = `DSH_HOME/storages/qtaskdo` |
 | `runtimeDir` | 空 | 留空 = 插件包内 `runtime/`；测试用 |
@@ -161,26 +165,9 @@ cwd = 任意目录 + .git 标记          项目根 = 该目录本身           
 
 ## 六、构建与安装
 
-```powershell
-cd D:\project\qtaskdo\dsh-plugin
-npm pack                      # prepack 自动跑 prepare-runtime（tsc 编译进 runtime/）
-dsh plugin --profile desktop add ./qtaskdo-dsh-plugin-0.2.0.tgz
-```
+在仓库的 `dsh-plugin/` 运行 `npm pack`，prepack 会生成内嵌运行时。使用实际输出的包名，按[插件安装说明](../dsh-plugin/README.md#安装)在目标 profile 安装；不要链接源码目录或手动清理 profile 的 `node_modules`。
 
-### ⚠️ 安装流程有坑，必须按顺序
-
-```powershell
-# 1. 卸载
-#    （用 plugin_manager remove_bundle 或 dsh plugin remove）
-# 2. 手动清空残留目录
-Remove-Item -Recurse -Force "$env:DSH_PROFILE_DIR\node_modules\qtaskdo-dsh-plugin"
-# 3. 重装
-# 4. 验证 hash（关键！）
-(Get-FileHash "$env:DSH_PROFILE_DIR\node_modules\qtaskdo-dsh-plugin\index.js").Hash
-(Get-FileHash "D:\project\qtaskdo\dsh-plugin\index.js").Hash   # 必须相等
-```
-
-**为什么必须验 hash**：同版本重装会静默返回 `already-installed`，新代码根本没进去。我因此让用户白重启过一次。
+检查插件管理器的 `application`、`warnings` 和版本，必要时按其提示重启。相同版本可能返回 `already-installed`；仅比较 `index.js` 不能证明 `host/`、Client 和 runtime 都已更新。新会话中打开「作业」并验证所需操作，再判定安装完成。
 
 其他拦截状态：`bundle-in-use`（插件运行中不能卸）、`restart-required`（需重启才替换）。
 

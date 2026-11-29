@@ -42,19 +42,14 @@ node --env-file-if-exists=.env src/main.ts
 **但要装打包产物，不能指向本地目录。** `dsh plugin add <本地目录>` 会装成
 指向开发目录的符号链接，换机器后那条链接就断了（指向旧绝对路径）。
 
+在新机器的仓库根目录：
+
 ```powershell
-cd <新路径>\dsh-plugin
+cd dsh-plugin
 npm pack
-dsh plugin --profile desktop add ./qtaskdo-dsh-plugin-0.2.0.tgz
 ```
 
-这样 pnpm 会在 profile 自己的 `.pnpm` 里复制一份，只建相对链接，换机器无影响。
-
-如果新机器上旧记录还在，先移除：
-
-```powershell
-dsh plugin --profile desktop remove qtaskdo-dsh-plugin
-```
+按[插件安装说明](../dsh-plugin/README.md#安装)将实际生成的 tarball 装入目标 DSH，而非链接本地源码。Desktop 使用插件管理界面；若已有旧包，按管理器返回的状态更新或移除并重装。不要手动删除 profile 目录。
 
 > 必须用 `npm pack`，不要 `tar -czf` 手工打包——后者丢掉 `package/` 根前缀，
 > 会把 `locale/` 扁平化到根目录。
@@ -75,8 +70,8 @@ dsh plugin --profile desktop remove qtaskdo-dsh-plugin
 cd <qtaskdo 目录>
 
 # 1) 类型检查与测试
-npx tsc --noEmit
-node --test                      # 应该全绿
+npm run check
+npm --prefix dsh-plugin test
 
 # 2) 单独起服务，确认能连学习通
 node --env-file-if-exists=.env src/main.ts
@@ -87,7 +82,7 @@ curl http://127.0.0.1:8787/api/status
 # 3) 打包并安装插件，然后重启 DSH
 cd dsh-plugin
 npm pack
-dsh plugin --profile desktop add ./qtaskdo-dsh-plugin-0.2.0.tgz
+# 在 DSH 插件管理界面安装上一步实际输出的包，按安装结果决定是否重启。
 ```
 
 重启 DSH 后在左侧栏打开「作业」面板，能看到作业列表就算通了。
