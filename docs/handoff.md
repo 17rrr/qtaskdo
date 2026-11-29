@@ -6,6 +6,10 @@
 > **2026-11-19 补注**：分层、依赖校验和测试入口已调整（见 `docs/architecture.md`、ADR 0012）。
 > 当前统一命令是 `npm run check`（typecheck + dependency-cruiser + tests）；
 > 本页表格里的「主 550/550、插件 29/29」是 2026-11-14 的快照，不是当前数字。
+>
+> **2026-11-30 补注**：架构拆分与草稿预览已随 `2df74a9` 推送到 `origin/main`，
+> `dsh-plugin/` 现在在远端；本机桌面 profile 已安装 `qtaskdo-dsh-plugin@0.4.0`。
+> 测试数量以 `npm run check` 和 `cd dsh-plugin && npm test` 的实际输出为准。
 
 ---
 
@@ -204,17 +208,15 @@ node --test dsh-plugin/test/proxy.test.mjs    # 29 项
 
 ### 必须做
 
-1. **`git push`** — 本地领先远端 **15 个提交**，`dsh-plugin/` 整个目录还没上 GitHub。所以 `github:17rrr/qtaskdo#path:dsh-plugin` 现在装不了（会报 `ERR_PNPM_INVALID_PATH`，因为远端没有那个目录）。
-
-2. **验证「交给 agent 作答」端到端** — 技术链路已证明能通（会话创建、prompt 送达、agent 调 `qtaskdo_get_questions`、19 个 step 连续工作），但**上一次真实测试 agent 跑偏了**（翻源码而非答题）。之后改了 prompt、换了干净工作目录、加了 `.git` 标记，**但还没在真实作业上重测过**。
+1. **验证「交给 agent 作答」端到端** — 技术链路已证明能通（会话创建、prompt 送达、agent 调 `qtaskdo_get_questions`、19 个 step 连续工作），但**上一次真实测试 agent 跑偏了**（翻源码而非答题）。之后改了 prompt、换了干净工作目录、加了 `.git` 标记，**但还没在真实作业上重测过**。
 
    验收标准：agent 第一个动作是答题（或跑实验脚本），不是翻 qtaskdo 源码；最后调用 `qtaskdo_save_draft` 存草稿。
 
 ### 可选
 
-3. **发布到 npm** — 包名 `qtaskdo-dsh-plugin` 未被占用，`private` 已改 `false`。需要 `npm login` 后 `npm publish`。发布后别人能像装其他插件一样装。
+2. **发布到 npm** — 包名 `qtaskdo-dsh-plugin` 未被占用，`private` 已改 `false`。需要 `npm login` 后 `npm publish`。发布后别人能像装其他插件一样装。
 
-4. **清理未跟踪文件** — `.dsh-meow/`（记忆库本地目录）、`docs/research/2026-11-12-dsh-harness-plugin.md`（旧调研，可能含过时信息）。
+3. **把 `homeworkDir` 挪出插件包** — 新版默认作业目录仍在插件包内（`<插件安装目录>/homework`），升级会整个替换包目录，agent 的作业产物会跟着丢。要长期保留就配 `homeworkDir` 指到包外。
 
 ### 已知限制
 
@@ -253,4 +255,5 @@ node --test dsh-plugin/test/proxy.test.mjs    # 29 项
 
 ## 十一、一句话交接
 
-服务能跑、面板能用、插件自包含且随 DSH 自动启动。**剩下的核心工作只有一件：在真实作业上确认 agent 会老老实实答题而不是研究代码。** 做完就关 #15，然后 `git push`。
+服务能跑、面板能用、插件自包含且随 DSH 自动启动，代码与插件已在 `origin/main`。
+**剩下的核心工作只有一件：在真实作业上确认 agent 会老老实实答题而不是研究代码。** 做完就关 #15。
