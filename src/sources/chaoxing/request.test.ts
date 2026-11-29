@@ -275,7 +275,7 @@ test('表单 POST 遇到 302 只重登一次再重试，并保留表单体', asy
   const result = await postChaoxingForm(
     'https://mooc1.chaoxing.com/save?tempSave=true',
     { tempSave: 'true', answerq1: 'B' },
-    { session, fetchImpl },
+    { intent: 'save-draft', session, fetchImpl },
   );
 
   assert.equal(result.ok, true);
@@ -288,7 +288,7 @@ test('表单 POST 遇到 302 只重登一次再重试，并保留表单体', asy
   assert.equal(body.get('answerq1'), 'B');
 });
 
-test('表单 POST 即使开启 followRedirects 也不跟随 Location', async () => {
+test('表单 POST 不跟随 Location', async () => {
   const calls: string[] = [];
   const session: ChaoxingSession = {
     async cookieHeader() {
@@ -306,8 +306,8 @@ test('表单 POST 即使开启 followRedirects 也不跟随 Location', async () 
     saveUrl,
     { tempSave: 'true' },
     {
+      intent: 'save-draft',
       session,
-      followRedirects: true,
       fetchImpl: async (input) => {
         calls.push(String(input));
         return new Response(null, {
@@ -328,6 +328,7 @@ test('表单返回 200 登录页或验证页时不能当成保存成功', async 
     'https://mooc1.chaoxing.com/save?tempSave=true',
     { tempSave: 'true' },
     {
+      intent: 'save-draft',
       session: loginSession.session,
       fetchImpl: async () => new Response('<html>请先登录</html>', { status: 200 }),
     },
@@ -341,6 +342,7 @@ test('表单返回 200 登录页或验证页时不能当成保存成功', async 
     'https://mooc1.chaoxing.com/save?tempSave=true',
     { tempSave: 'true' },
     {
+      intent: 'save-draft',
       session: verifySession.session,
       fetchImpl: async () => new Response('<html>请输入验证码</html>', { status: 200 }),
     },
@@ -348,4 +350,46 @@ test('表单返回 200 登录页或验证页时不能当成保存成功', async 
   assert.equal(verification.ok, false);
   if (!verification.ok) assert.equal(verification.error.kind, 'verification');
   assert.equal(verifySession.state.refreshes, 0, '验证页不应触发重登');
+});
+
+test('同一 401 按 POST 意图区分：收件箱查询/存草稿可重放，正式提交不可重放', async () => {
+  for (const intent of ['query', 'save-draft', 'final-submit'] as const) {
+    const { session, state } = fakeSession();
+    let calls = 0;
+    const result = await postChaoxingForm('https://mooc1.chaoxing.com/work', {}, {
+      intent,
+      session,
+      fetchImpl: async () => ++calls === 1
+        ? new Response(null, { status: 401 })
+        : new Response('{"status":true}'),
+    });
+
+    const replayable = intent !== 'final-submit';
+    assert.equal(state.refreshes, replayable ? 1 : 0, intent);
+    assert.equal(calls, replayable ? 2 : 1, intent);
+    assert.equal(result.ok, replayable, intent);
+    if (!result.ok) assert.equal(result.error.kind, 'auth');
+  }
+});
+
+test('正式提交发出后请求或响应读取中断都返回结果未知，不重发', async () => {
+  for (const stage of ['send', 'read']) {
+    const { session, state } = fakeSession();
+    let calls = 0;
+    const result = await postChaoxingForm('https://mooc1.chaoxing.com/work', {}, {
+      intent: 'final-submit',
+      session,
+      fetchImpl: async () => {
+        calls++;
+        if (stage === 'send') throw new Error('fixture: request interrupted');
+        return new Response(new ReadableStream({
+          start(controller) { controller.error(new Error('fixture: body interrupted')); },
+        }));
+      },
+    });
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.equal(result.error.kind, 'unknown', stage);
+    assert.equal(calls, 1);
+    assert.equal(state.refreshes, 0);
+  }
 });

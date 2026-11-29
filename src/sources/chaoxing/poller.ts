@@ -1,8 +1,10 @@
+import type { SyncResult, SyncSuccess } from '../../sync-result.ts';
 import type { Store } from '../../store/index.ts';
 import type { ChaoxingClient } from './client.ts';
 import { ChaoxingLoginError, type ChaoxingLoginErrorKind } from './auth.ts';
 import { parseHomeworkHtml } from './parse.ts';
 import { importChaoxingAssignments } from './sync.ts';
+import type { ChaoxingError } from './types.ts';
 
 /**
  * 学习通作业轮询器。
@@ -29,38 +31,30 @@ export interface ChaoxingPollerOptions {
    */
   onLoginError?: (kind: ChaoxingLoginErrorKind, message: string) => void;
   /** 一轮同步成功后通知，用于「有新作业」这类后续动作 */
-  onSynced?: (summary: ChaoxingTickResult) => void;
-}
-
-export interface ChaoxingTickResult {
-  ok: boolean;
-  inserted: number;
-  updated: number;
-  skipped: number;
-  ignored: number;
+  onSynced?: (summary: SyncSuccess) => void;
 }
 
 export interface ChaoxingPoller {
-  tick(): Promise<ChaoxingTickResult>;
+  tick(): Promise<SyncResult>;
   start(): void;
+  /** 停定时器，并作废已发出或排队的旧轮；之后仍可手动 tick 或重新 start。 */
   stop(): void;
-}
-
-function emptyResult(ok: boolean): ChaoxingTickResult {
-  return { ok, inserted: 0, updated: 0, skipped: 0, ignored: 0 };
 }
 
 export function createChaoxingPoller(options: ChaoxingPollerOptions): ChaoxingPoller {
   const now = options.now ?? ((): Date => new Date());
   let timer: NodeJS.Timeout | null = null;
-  let running: Promise<ChaoxingTickResult> | null = null;
+  let generation = 0;
+  let running: { generation: number; result: Promise<SyncResult> } | null = null;
 
-  async function doTick(): Promise<ChaoxingTickResult> {
+  async function doTick(owner: number): Promise<SyncResult> {
+    if (owner !== generation) return { status: 'cancelled' };
     try {
       const fetched = await options.client.fetchHomeworkHtml();
+      // 换账号或关闭时不等网络；旧响应不能再写库、更新登录状态或触发通知。
+      if (owner !== generation) return { status: 'cancelled' };
       if (!fetched.ok) {
-        reportFetchError(fetched.error);
-        return emptyResult(false);
+        return fetchFailure(fetched.error);
       }
 
       const parsed = parseHomeworkHtml(fetched.html, {
@@ -70,7 +64,7 @@ export function createChaoxingPoller(options: ChaoxingPollerOptions): ChaoxingPo
       });
       if (!parsed.ok) {
         options.onError?.(`学习通解析失败：${parsed.error.message}`);
-        return emptyResult(false);
+        return { status: 'failed', reason: 'parse' };
       }
 
       for (const warning of parsed.warnings) options.onInfo?.(`学习通：${warning}`);
@@ -85,8 +79,8 @@ export function createChaoxingPoller(options: ChaoxingPollerOptions): ChaoxingPo
         `学习通：发现 ${String(parsed.assignments.length)} 条作业，新增 ${String(imported.inserted.length)}，更新 ${String(imported.updated.length)}，跳过 ${String(imported.skipped)}，忽略 ${String(imported.ignored)}`,
       );
 
-      const summary: ChaoxingTickResult = {
-        ok: true,
+      const summary: SyncSuccess = {
+        status: 'success',
         inserted: imported.inserted.length,
         updated: imported.updated.length,
         skipped: imported.skipped,
@@ -101,17 +95,17 @@ export function createChaoxingPoller(options: ChaoxingPollerOptions): ChaoxingPo
       }
       return summary;
     } catch (error) {
+      if (owner !== generation) return { status: 'cancelled' };
       if (error instanceof ChaoxingLoginError) {
-        reportFetchError(error);
-        return emptyResult(false);
+        return fetchFailure(error);
       }
       options.onError?.(`学习通同步异常：${messageOf(error)}`);
-      return emptyResult(false);
+      return { status: 'failed', reason: 'internal' };
     }
   }
 
   /** 把同步/登录失败同时喂给日志与登录状态两条通道。 */
-  function reportFetchError(error: { kind?: string; message: string }): void {
+  function fetchFailure(error: ChaoxingError): SyncResult {
     options.onError?.(`学习通同步失败：${error.message}`);
     const kind = error.kind;
     if (
@@ -120,19 +114,24 @@ export function createChaoxingPoller(options: ChaoxingPollerOptions): ChaoxingPo
       kind === 'network' ||
       kind === 'http'
     ) {
-      options.onLoginError?.(kind as ChaoxingLoginErrorKind, error.message);
+      options.onLoginError?.(kind, error.message);
     }
+    return { status: 'failed', reason: kind === 'http' || kind === 'unknown' ? 'upstream' : kind };
   }
 
   const poller: ChaoxingPoller = {
-    tick(): Promise<ChaoxingTickResult> {
-      if (running !== null) return running;
+    tick(): Promise<SyncResult> {
+      const owner = generation;
+      if (running?.generation === owner) return running.result;
 
-      const attempt = doTick().finally(() => {
-        if (running === attempt) running = null;
+      // 同一个客户端先让旧请求退场，但不让它的结果冒充新一轮同步。
+      const start = () => doTick(owner);
+      const work = running === null ? start() : running.result.then(start, start);
+      const result = work.finally(() => {
+        if (running?.result === result) running = null;
       });
-      running = attempt;
-      return attempt;
+      running = { generation: owner, result };
+      return result;
     },
 
     start(): void {
@@ -146,6 +145,7 @@ export function createChaoxingPoller(options: ChaoxingPollerOptions): ChaoxingPo
     },
 
     stop(): void {
+      generation += 1;
       if (timer !== null) {
         clearInterval(timer);
         timer = null;

@@ -13,26 +13,26 @@ import { createChaoxingPoller } from "./sources/chaoxing/poller.js";
 import { createChaoxingQuestionClient } from "./sources/chaoxing/question-client.js";
 import { createChaoxingRequestGate } from "./sources/chaoxing/request.js";
 export function createChaoxingRuntime(options) {
-    // 凭据与当前实例放在闭包里：重建时两者必须一起换，不能出现
-    // 「新实例 + 旧凭据」这种自相矛盾的状态。
-    let auth = options.auth;
-    let source = options.source;
-    let current = build();
-    function build() {
+    // 换会话不会取消上一代已经发出的写入；所有代的草稿与正式提交须共用同一把锁。
+    const submissionLock = createSubmissionLock();
+    let current = activate(options.auth, options.source);
+    // 凭据切换、重新登录和手动同步必须串行：否则旧实例可能在新实例之后再次
+    // start，形成两个轮询器同时运行、两个会话同时刷新 Cookie 的竞态。
+    let lifecycleQueue = Promise.resolve();
+    function activate(auth, source) {
+        const services = auth === null ? null : buildServices(auth);
         options.statusTracker.setCredentialSource(source);
-        if (auth === null) {
+        if (auth === null)
             options.statusTracker.recordLogin({ kind: 'unconfigured' });
-            return null;
-        }
-        const credential = auth;
+        return { auth, source, services };
+    }
+    function buildServices(credential) {
         const session = buildSession(credential, options.connection.loginBaseUrl);
         // 作业轮询和面板取题共用一把门闩：同一时刻只发一个学习通请求，
         // 避免并发请求/会话刷新互相踩 Cookie。
         const gate = createChaoxingRequestGate();
         // 收件箱入口同时用于电脑端抓题与正式提交，复用同一个客户端。
         const inbox = createChaoxingInboxClient({ session, gate });
-        // 草稿保存与正式提交互斥：同一道作业不能一边走多页草稿、一边正式提交。
-        const submissionLock = createSubmissionLock();
         const baseUrl = options.connection.baseUrl;
         const poller = createChaoxingPoller({
             client: createChaoxingClient({ baseUrl, session, gate }),
@@ -66,52 +66,62 @@ export function createChaoxingRuntime(options) {
         const assignmentSubmitter = createSubmitSubmissionService({
             submitClient: createChaoxingSubmitClient({ baseUrl, session, gate, inbox }),
             lock: submissionLock,
-            // 学习通明确返回成功后立即标完成：既让面板状态跟上，也阻止同一次运行
-            // 内刷新页面/换标签页后重复提交。平台后续状态仍由同步核对。
+            // 学习通明确返回成功才更新面板；done 不会阻止用户再次手动确认提交。
             onSubmitted: (assignmentId) => {
                 options.store.updateAssignment(assignmentId, { status: 'done' });
             },
         });
-        return { poller, questionService, draftSubmitter, assignmentSubmitter, session };
+        return { poller, questionService, draftSubmitter, assignmentSubmitter };
     }
     /** 换掉当前实例；旧轮询器先停，避免两个定时器同时打学习通。 */
-    async function replace(next) {
-        const previous = current;
-        previous?.poller.stop();
+    async function replace(auth, source) {
+        // 只在轮到这项操作时发布新实例及其凭据；尚未执行的重配不能改变先排队的重新登录。
+        const next = activate(auth, source);
+        current.services?.poller.stop();
         current = next;
-        if (next === null)
+        if (next.services === null)
             return;
-        await next.poller.tick();
-        next.poller.start();
+        // start() 本身会触发一次立即 tick；先启动再 await 同一个 in-flight promise，
+        // 这样替换队列不会在这次首轮同步仍未结束时进入下一套运行时。
+        next.services.poller.start();
+        await next.services.poller.tick();
+    }
+    function enqueueLifecycle(task) {
+        const operation = lifecycleQueue.then(task, task);
+        // 失败要回传给当前调用方，但不能让后续操作永久卡在 rejected queue 上。
+        lifecycleQueue = operation.then(() => undefined, () => undefined);
+        return operation;
     }
     return {
-        configured: () => current !== null,
-        credentialSource: () => source,
+        configured: () => current.services !== null,
+        credentialSource: () => current.source,
         async reconfigure(nextAuth, nextSource) {
-            auth = nextAuth;
-            source = nextSource;
-            await replace(build());
+            await enqueueLifecycle(() => replace(nextAuth, nextSource));
         },
         async syncNow() {
-            if (current === null)
-                return null;
-            return current.poller.tick();
+            return enqueueLifecycle(async () => {
+                if (current.services === null)
+                    return null;
+                return current.services.poller.tick();
+            });
         },
         async relogin() {
-            if (current === null)
-                return;
-            // 重建会话即清掉登录失败冷却；这是「重新登录」按钮的语义。
-            await replace(build());
+            await enqueueLifecycle(async () => {
+                if (current.auth === null)
+                    return;
+                // 重建会话即清掉登录失败冷却；这是「重新登录」按钮的语义。
+                await replace(current.auth, current.source);
+            });
         },
         startPolling() {
-            current?.poller.start();
+            current.services?.poller.start();
         },
         stopPolling() {
-            current?.poller.stop();
+            current.services?.poller.stop();
         },
-        questionService: () => current?.questionService ?? null,
-        draftSubmitter: () => current?.draftSubmitter ?? null,
-        assignmentSubmitter: () => current?.assignmentSubmitter ?? null,
+        questionService: () => current.services?.questionService ?? null,
+        draftSubmitter: () => current.services?.draftSubmitter ?? null,
+        assignmentSubmitter: () => current.services?.assignmentSubmitter ?? null,
     };
 }
 function buildSession(auth, loginBaseUrl) {

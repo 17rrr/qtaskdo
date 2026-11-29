@@ -1,17 +1,17 @@
 /**
  * AI 答案文本 → 学习通选项/填空的通用格式判断。
  *
- * 手机端草稿与电脑端正式提交使用不同的表单，但「A」「A,C」「对/错」
- * 这些答案写法是同一套。这里只做纯文本解析，不碰任何 HTML 或请求。
+ * 手机端草稿、电脑端正式提交、题目解析都使用同一套答案写法，
+ * 所以放在顶层共享；这里只做纯文本解析，不碰任何 HTML 或请求。
  */
 export const TRUE_OPTION_VALUES = new Set(['true', '1', '对', '正确', '是', '√']);
 export const FALSE_OPTION_VALUES = new Set(['false', '0', '错', '错误', '否', '×', 'x']);
 /** 单选题答案应为单个选项字母；允许「选 A」「A. ...」等模型常见写法。 */
 export function singleChoiceLetter(answer) {
-    const explicit = /选\s*([A-Z])/i.exec(answer);
+    const explicit = answer.match(/选\s*([A-Z])/i);
     if (explicit?.[1] !== undefined)
         return explicit[1].toUpperCase();
-    const match = /^\s*([A-Z])(?:\b|[.、．:：\s])/i.exec(answer);
+    const match = answer.match(/^\s*([A-Z])(?:\b|[.、．:：\s])/i);
     return match?.[1] === undefined ? null : match[1].toUpperCase();
 }
 /**
@@ -34,7 +34,7 @@ export function multipleChoiceLetters(answer) {
     if (letters.size > 0)
         return [...letters].sort();
     // 没有分隔符时再接受连续的选项字母：AC、ABCD。
-    const run = /\b([A-Z]{2,6})\b/.exec(upper);
+    const run = upper.match(/\b([A-Z]{2,6})\b/);
     return run?.[1] === undefined ? [] : [...new Set(run[1].split(''))].sort();
 }
 export function trueFalsePolarity(answer) {

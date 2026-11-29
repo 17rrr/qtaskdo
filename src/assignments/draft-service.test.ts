@@ -47,6 +47,10 @@ function fakeClient(
     targets,
     answers,
     client: {
+      async preview(target) {
+        targets.push(target);
+        return { ok: true, questions: [{ questionId: 'q1', index: 1, stem: '1+1=?', options: [], answers: ['B'] }] };
+      },
       async save(target, nextAnswers) {
         targets.push(target);
         answers.push(nextAnswers);
@@ -135,13 +139,31 @@ test('草稿客户端失败映射为 upstream', async () => {
   }
 });
 
-test('同一道作业并发保存只允许一个请求', async () => {
+test('预览只读取所选待办的草稿，缺少目标或已结束时不访问学习通', async () => {
+  const { client, targets, answers } = fakeClient();
+  const service = createDraftSubmissionService({ draftClient: client });
+  const result = await service.preview(assignment());
+  assert.deepEqual(result, { ok: true, questions: [
+    { questionId: 'q1', index: 1, stem: '1+1=?', options: [], answers: ['B'] },
+  ] });
+  for (const status of ['done', 'dismissed'] as const) {
+    const denied = await service.preview(assignment({ status }));
+    assert.equal(denied.ok ? null : denied.code, 'not_pending');
+  }
+  const missing = await service.preview(assignment({ url: null }));
+  assert.equal(missing.ok ? null : missing.code, 'missing_target');
+  assert.deepEqual(targets.map((target) => target.workId), ['42']);
+  assert.deepEqual(answers, []);
+});
+
+test('保存期间不能对同一道作业重复写入或读取半份草稿', async () => {
   const deferred: { release: (() => void) | null } = { release: null };
   const gate = new Promise<void>((resolve) => {
     deferred.release = resolve;
   });
   const service = createDraftSubmissionService({
     draftClient: {
+      ...fakeClient().client,
       async save() {
         await gate;
         return { ok: true, saved: 1, failed: [], rejected: [], warnings: [] };
@@ -155,6 +177,9 @@ test('同一道作业并发保存只允许一个请求', async () => {
   ]);
   assert.equal(second.ok, false);
   if (!second.ok) assert.equal(second.code, 'busy');
+  const preview = await service.preview(assignment());
+  assert.equal(preview.ok ? null : preview.code, 'busy');
   deferred.release?.();
   assert.equal((await first).ok, true);
+  assert.equal((await service.preview(assignment())).ok, true);
 });

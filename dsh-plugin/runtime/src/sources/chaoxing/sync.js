@@ -87,22 +87,18 @@ function changedFields(existing, assignment, now) {
     const patch = {};
     if (existing.title !== assignment.title)
         patch.title = assignment.title;
-    // 平台后来给出确定的状态/截止时间时，要撤掉之前的「待确认」。
-    const needsReview = needsReviewFor(assignment);
+    // 保留上次已知截止时间时仍需核对；比较最终标记，避免每轮重复改同一行。
+    const needsReview = needsReviewFor(assignment) ||
+        (assignment.dueAt === null && existing.dueAt !== null);
     if (existing.needsReview !== needsReview)
         patch.needsReview = needsReview;
     const detail = buildDetail(assignment);
     if (existing.detail !== detail)
         patch.detail = detail;
-    if (assignment.dueAt !== null) {
-        if (existing.dueAt !== assignment.dueAt) {
-            patch.dueAt = assignment.dueAt;
-            // 只在截止时间变化时重算优先级，避免覆盖用户手工调整过的优先级。
-            patch.priority = priorityOf(assignment, now);
-        }
-    }
-    else if (existing.dueAt !== null) {
-        patch.needsReview = true;
+    if (assignment.dueAt !== null && existing.dueAt !== assignment.dueAt) {
+        patch.dueAt = assignment.dueAt;
+        // 只在截止时间变化时重算优先级，避免覆盖用户手工调整过的优先级。
+        patch.priority = priorityOf(assignment, now);
     }
     const summary = buildSummary(assignment);
     if (existing.summary !== summary)

@@ -5,6 +5,8 @@
 //
 // 仍然无构建、无框架；通过 list/api/setStatus 注入依赖，不读全局变量。
 
+import { buildSaveBar, updateSaveBar, writeBlockReason } from './answer-controls.js';
+
 export function createAnswerPanel({ list, api, setStatus }) {
   const cache = new Map();
   const loading = new Set();
@@ -14,7 +16,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
   const submitted = new Set();
   // 提交请求超时/302，结果未知；必须先到学习通网页确认，不能直接重试。
   const unknown = new Set();
-  const statusById = new Map();
+  const actionsById = new Map();
   // 最近一次草稿/提交结果；列表 15 秒重绘后仍要能看到成功或逐题失败原因。
   const outcomes = new Map();
 
@@ -70,8 +72,8 @@ export function createAnswerPanel({ list, api, setStatus }) {
       saving: saving.has(todoId),
       submitting: submitting.has(todoId),
       submitted: submitted.has(todoId),
-      // 学习通允许多次提交；只有用户明确忽略的作业才禁止。
-      submittable: (statusById.get(todoId) ?? 'pending') !== 'dismissed',
+      loading: loading.has(todoId),
+      actions: actionsById.get(todoId),
       unknown: unknown.has(todoId),
       onSaveDraft: () => void saveDraft(todoId),
       onSubmit: () => void submitAll(todoId),
@@ -81,51 +83,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
   /** 列表重绘后原按钮可能已被替换，状态要按当前 DOM 重新设置。 */
   function setSaveButtonState(todoId) {
     const container = containerFor(todoId);
-    if (container === null) return;
-    const busy = saving.has(todoId) || submitting.has(todoId);
-    const isSubmitted = submitted.has(todoId);
-    const isUnknown = unknown.has(todoId);
-    const notSubmittable = (statusById.get(todoId) ?? 'pending') === 'dismissed';
-    // 正式提交成功后仍可再次提交；草稿保存则会覆盖已提交的答案，继续禁用。
-    const saveBlocked = busy || isSubmitted || isUnknown || notSubmittable;
-    const submitBlocked = busy || isUnknown || notSubmittable;
-
-    const saveButton = container.querySelector('.answer-save');
-    if (saveButton !== null) {
-      saveButton.disabled = saveBlocked;
-      saveButton.textContent = saving.has(todoId)
-        ? '保存中…'
-        : isSubmitted
-          ? '已提交'
-          : notSubmittable
-            ? '不可保存'
-            : '保存到学习通草稿';
-    }
-
-    const submitButton = container.querySelector('.answer-submit');
-    if (submitButton !== null) {
-      submitButton.disabled = submitBlocked;
-      submitButton.textContent = submitting.has(todoId)
-        ? '提交中…'
-        : isUnknown
-          ? '结果未知'
-          : notSubmittable
-            ? '不可提交'
-            : isSubmitted
-              ? '再次提交'
-              : '正式提交到学习通';
-    }
-
-    const submitNote = container.querySelector('.answer-submit-note');
-    if (submitNote !== null) {
-      submitNote.textContent = isUnknown
-        ? '请先到学习通网页确认'
-        : notSubmittable
-          ? '作业已忽略'
-          : isSubmitted
-            ? '已提交过，可再次提交（会覆盖上一次）'
-            : '正式提交不可撤回';
-    }
+    if (container !== null) updateSaveBar(container, saveOptions(todoId));
   }
 
   function showError(todoId, message) {
@@ -180,6 +138,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
     } finally {
       loading.delete(todo.id);
       setButtonState(todo.id);
+      setSaveButtonState(todo.id);
     }
   }
 
@@ -202,14 +161,8 @@ export function createAnswerPanel({ list, api, setStatus }) {
    */
   async function saveDraft(todoId) {
     if (saving.has(todoId) || submitting.has(todoId) || loading.has(todoId)) return;
-    if (submitted.has(todoId) || unknown.has(todoId)) {
-      setStatus('这条作业已正式提交或提交结果未知，不能再写草稿', true);
-      return;
-    }
-    if ((statusById.get(todoId) ?? 'pending') !== 'pending') {
-      setStatus('作业已完成或已忽略，不能保存草稿', true);
-      return;
-    }
+    const reason = writeBlockReason('draft', saveOptions(todoId));
+    if (reason) { setStatus(reason, true); return; }
     const answers = currentAnswers(todoId);
     if (answers.length === 0) {
       setStatus('还没有填写任何答案', true);
@@ -249,14 +202,8 @@ export function createAnswerPanel({ list, api, setStatus }) {
    */
   async function submitAll(todoId) {
     if (submitting.has(todoId) || saving.has(todoId) || loading.has(todoId)) return;
-    if (unknown.has(todoId)) {
-      setStatus('上次提交结果未知，请先到学习通网页确认，不能直接重试', true);
-      return;
-    }
-    if ((statusById.get(todoId) ?? 'pending') === 'dismissed') {
-      setStatus('作业已忽略，不能正式提交；如需提交请先恢复为待办状态', true);
-      return;
-    }
+    const reason = writeBlockReason('submit', saveOptions(todoId));
+    if (reason) { setStatus(reason, true); return; }
     const view = cache.get(todoId);
     if (view === undefined) return;
 
@@ -286,12 +233,11 @@ export function createAnswerPanel({ list, api, setStatus }) {
     try {
       const result = await api(`/api/assignments/${encodeURIComponent(String(todoId))}/submit`, {
         method: 'POST',
+        headers: { 'x-qtaskdo-ui': '1' },
         body: JSON.stringify({ confirm: true, answers }),
       });
       submitted.add(todoId);
       unknown.delete(todoId);
-      // 服务端已把作业标完成；本地也同步，避免下一次刷新又把按钮恢复。
-      statusById.set(todoId, 'done');
       outcomes.set(todoId, { kind: 'result', result, mode: 'submit' });
       const container = containerFor(todoId);
       if (container !== null) showSaveResult(container, result, 'submit');
@@ -325,7 +271,7 @@ export function createAnswerPanel({ list, api, setStatus }) {
 
     /** 给学习通作业追加题目容器和按钮；缓存命中时直接恢复上次视图。 */
     decorate(article, todo) {
-      statusById.set(todo.id, todo.status);
+      actionsById.set(todo.id, todo.actions);
       const answers = document.createElement('div');
       answers.className = 'todo-answers';
       answers.hidden = true;
@@ -432,71 +378,6 @@ function renderAnswers(container, data, options = {}) {
     }
     container.append(warnings);
   }
-}
-
-function buildSaveBar(options) {
-  const bar = document.createElement('div');
-  bar.className = 'answer-actions';
-  const busy = options.saving === true || options.submitting === true;
-  const isSubmitted = options.submitted === true;
-  const isUnknown = options.unknown === true;
-  const notSubmittable = options.submittable === false;
-
-  const draftGroup = document.createElement('span');
-  draftGroup.className = 'answer-action-group';
-
-  const draftButton = document.createElement('button');
-  draftButton.type = 'button';
-  draftButton.className = 'answer-save';
-  draftButton.disabled = busy || isSubmitted || isUnknown || notSubmittable;
-  draftButton.textContent = options.saving === true
-    ? '保存中…'
-    : isSubmitted
-      ? '已提交'
-      : notSubmittable
-        ? '不可保存'
-        : '保存到学习通草稿';
-  draftButton.addEventListener('click', () => options.onSaveDraft());
-
-  const draftNote = document.createElement('span');
-  draftNote.className = 'answer-save-note';
-  draftNote.textContent = '只保存草稿，不会正式提交';
-  draftGroup.append(draftButton, draftNote);
-
-  const submitGroup = document.createElement('span');
-  submitGroup.className = 'answer-action-group';
-
-  const submitBlocked = busy || isUnknown || notSubmittable;
-
-  const submitButton = document.createElement('button');
-  submitButton.type = 'button';
-  submitButton.className = 'answer-submit';
-  submitButton.disabled = submitBlocked;
-  submitButton.textContent =
-    options.submitting === true
-      ? '提交中…'
-      : isUnknown
-        ? '结果未知'
-        : notSubmittable
-          ? '不可提交'
-          : isSubmitted
-            ? '再次提交'
-            : '正式提交到学习通';
-  submitButton.addEventListener('click', () => options.onSubmit());
-
-  const submitNote = document.createElement('span');
-  submitNote.className = 'answer-save-note answer-submit-note';
-  submitNote.textContent = isUnknown
-    ? '请先到学习通网页确认'
-    : notSubmittable
-      ? '作业已忽略'
-      : isSubmitted
-        ? '已提交过，可再次提交（会覆盖上一次）'
-        : '正式提交不可撤回';
-  submitGroup.append(submitButton, submitNote);
-
-  bar.append(draftGroup, submitGroup);
-  return bar;
 }
 
 function showSaveResult(container, result, mode = 'draft') {

@@ -9,16 +9,21 @@ import {
   type ApiResponse,
 } from './api.ts';
 import { openStore, type Store } from '../store/index.ts';
-import type {
-  DraftSubmissionAnswer,
-  DraftSubmissionService,
+import {
+  createDraftSubmissionService,
+  type DraftSubmissionAnswer,
+  type DraftSubmissionService,
 } from '../assignments/draft-service.ts';
-import type { SubmitSubmissionService } from '../assignments/submit-service.ts';
+import { createSubmitSubmissionService, type SubmitSubmissionService } from '../assignments/submit-service.ts';
 import type { AssignmentQuestionService } from '../assignments/service.ts';
-import type { AssignmentQuestion } from '../assignments/types.ts';
+import type { AssignmentQuestion } from '../questions.ts';
 import type { NewAssignment } from '../domain.ts';
 
 const TZ = 'Asia/Shanghai';
+
+async function unexpectedDraftPreview(): Promise<never> {
+  throw new Error('写入请求不应调用草稿预览');
+}
 
 function deps(store?: Store): ApiDeps {
   const s = store ?? openStore({ dataDir: ':memory:' });
@@ -38,6 +43,7 @@ function req(
     query?: Record<string, string>;
     body?: unknown;
     contentType?: string | null;
+    uiConfirmed?: boolean;
   } = {},
 ): ApiRequest {
   return {
@@ -46,6 +52,7 @@ function req(
     query: new URLSearchParams(options.query ?? {}),
     body: options.body,
     contentType: options.contentType === undefined ? 'application/json' : options.contentType,
+    uiConfirmed: options.uiConfirmed === true,
   };
 }
 
@@ -108,6 +115,52 @@ test('GET /api/assignments/:id 读取单条，不存在返回 404，非法 id �
   assert.equal(call(req('GET', '/api/assignments/9999'), d).status, 404);
   assert.equal(call(req('GET', '/api/assignments/abc'), d).status, 400);
   d.store.close();
+});
+
+test('作业列表、详情、PATCH 与实际写入使用相同的操作规则', async (t) => {
+  const d = deps(); t.after(() => d.store.close());
+  const row = insertAssignment(d.store);
+  const path = '/api/assignments/' + row.id;
+  let upstream = 0;
+  d.assignmentsDraft = createDraftSubmissionService({ draftClient: {
+    preview: unexpectedDraftPreview,
+    async save() { upstream++; throw new Error('不应调用草稿上游'); },
+  } });
+  d.assignmentsSubmit = createSubmitSubmissionService({ submitClient: {
+    async submit() { upstream++; return { ok: true, submitted: 1, warnings: [] }; },
+  } });
+  const allow = { allowed: true };
+  type Wire = { actions: { draft: { allowed: boolean; code?: string; message?: string }; submit: { allowed: boolean; code?: string; message?: string } } };
+  const detail = () => (call(req('GET', path), d).json as Wire).actions;
+  const list = () => (call(req('GET', '/api/assignments'), d).json as { assignments: Wire[] }).assignments[0]?.actions;
+  const original = detail();
+  assert.deepEqual(original, { draft: allow, submit: allow });
+  assert.deepEqual(list(), original);
+
+  const payload = { confirm: true, actions: original, answers: [{ questionId: 'q1', answer: 'A' }] };
+  for (const status of ['done', 'dismissed'] as const) {
+    const updated = call(req('PATCH', path, { body: { status } }), d).json as Wire;
+    const actions = detail();
+    assert.deepEqual(actions, updated.actions);
+    assert.deepEqual(actions, list());
+    assert.equal(actions.draft.allowed, false);
+    assert.equal(actions.draft.code, 'not_savable');
+    const draft = await handleApiRequest(req('POST', path + '/draft', { body: payload }), d);
+    assert.deepEqual(draft.json, { error: actions.draft.code, message: actions.draft.message });
+    assert.equal(actions.submit.allowed, status === 'done');
+    const submit = await handleApiRequest(req('POST', path + '/submit', { uiConfirmed: true, body: payload }), d);
+    if (status === 'done') assert.equal(submit.status, 200);
+    else assert.deepEqual(submit.json, { error: actions.submit.code, message: actions.submit.message });
+  }
+  assert.equal(upstream, 1, '只有已完成作业经过人工确认的再次提交可以到达上游');
+
+  call(req('PATCH', path, { body: { status: 'pending' } }), d);
+  d.store.updateAssignment(row.id, { url: null });
+  assert.equal(detail().draft.code, 'missing_target');
+  assert.equal(detail().submit.code, 'missing_target');
+  d.assignmentsDraft = null;
+  assert.equal(detail().draft.code, 'chaoxing_not_configured');
+  assert.equal(detail().submit.code, 'missing_target');
 });
 
 // ── 作业：写 ───────────────────────────────────────────────
@@ -390,6 +443,31 @@ test('取题路由把抓题失败映射成 502，把非法目标映射成 400', 
   assert.equal(busy.status, 409);
   d.store.close();
 });
+
+test('GET /draft 只调用预览，未配置、作业不存在与读取失败有各自回执', async (t) => {
+  const d = deps();
+  t.after(() => d.store.close());
+  const row = insertAssignment(d.store);
+  const path = `/api/assignments/${row.id}/draft`;
+  assert.equal((await handleApiRequest(req('GET', path), d)).status, 503);
+  assert.equal((await handleApiRequest(req('GET', '/api/assignments/999/draft'), d)).status, 404);
+  const questions = [{ questionId: 'q1', index: 1, stem: '1+1=?', options: [], answers: ['2'] }];
+  d.assignmentsDraft = {
+    async save() { throw new Error('预览不应写草稿'); },
+    async preview(assignment) {
+      assert.equal(assignment.id, row.id);
+      return { ok: true, questions };
+    },
+  };
+  const request = req('GET', path, { contentType: null });
+  assert.deepEqual(await handleApiRequest(request, d), { status: 200, json: { ok: true, questions } });
+  for (const [code, status] of [['upstream', 502], ['busy', 409], ['not_pending', 409], ['missing_target', 400]] as const) {
+    d.assignmentsDraft.preview = async () => ({ ok: false, code, message: '读取失败' });
+    const response = await handleApiRequest(request, d);
+    assert.deepEqual(response, { status, json: { error: code, message: '读取失败' } });
+  }
+});
+
 test('POST /api/assignments/:id/draft 需要显式确认，并调用草稿保存服务', async () => {
   const d = deps();
   const assignment = insertAssignment(d.store);
@@ -403,6 +481,7 @@ test('POST /api/assignments/:id/draft 需要显式确认，并调用草稿保存
 
   const calls: Array<{ id: number; answers: DraftSubmissionAnswer[] }> = [];
   const service: DraftSubmissionService = {
+    preview: unexpectedDraftPreview,
     async save(target, answers) {
       calls.push({ id: target.id, answers });
       return {
@@ -457,7 +536,7 @@ test('POST /api/assignments/:id/submit 需要显式确认，并调用正式提�
   const path = `/api/assignments/${String(assignment.id)}/submit`;
 
   const withoutService = await handleApiRequest(
-    req('POST', path, { body: { confirm: true, answers: [] } }),
+    req('POST', path, { uiConfirmed: true, body: { confirm: true, answers: [] } }),
     d,
   );
   assert.equal(withoutService.status, 503);
@@ -478,8 +557,21 @@ test('POST /api/assignments/:id/submit 需要显式确认，并调用正式提�
   };
   d.assignmentsSubmit = service;
 
+  const withoutUiConfirmation = await handleApiRequest(
+    req('POST', path, {
+      body: {
+        confirm: true,
+        answers: [{ questionId: 'q1', index: 1, answer: '测试提交' }],
+      },
+    }),
+    d,
+  );
+  assert.equal(withoutUiConfirmation.status, 403);
+  assert.equal((withoutUiConfirmation.json as { error: string }).error, 'ui_confirmation_required');
+  assert.equal(calls.length, 0);
+
   const noConfirm = await handleApiRequest(
-    req('POST', path, { body: { answers: [{ questionId: 'q1', answer: 'B' }] } }),
+    req('POST', path, { uiConfirmed: true, body: { answers: [{ questionId: 'q1', answer: 'B' }] } }),
     d,
   );
   assert.equal(noConfirm.status, 400);
@@ -487,6 +579,7 @@ test('POST /api/assignments/:id/submit 需要显式确认，并调用正式提�
 
   const wrongType = await handleApiRequest(
     req('POST', path, {
+      uiConfirmed: true,
       contentType: 'application/x-www-form-urlencoded',
       body: { confirm: true, answers: [] },
     }),
@@ -496,6 +589,7 @@ test('POST /api/assignments/:id/submit 需要显式确认，并调用正式提�
 
   const response = await handleApiRequest(
     req('POST', path, {
+      uiConfirmed: true,
       body: {
         confirm: true,
         answers: [{ questionId: 'q1', index: 1, answer: '测试提交' }],
@@ -525,7 +619,7 @@ test('正式提交的 incomplete / busy / upstream / unknown 映射为 400 / 409
       };
     },
   };
-  const incomplete = await handleApiRequest(req('POST', path, { body }), d);
+  const incomplete = await handleApiRequest(req('POST', path, { uiConfirmed: true, body }), d);
   assert.equal(incomplete.status, 400);
   assert.deepEqual((incomplete.json as { issues: unknown }).issues, [
     { questionId: 'q2', index: 2, message: '未作答' },
@@ -536,21 +630,21 @@ test('正式提交的 incomplete / busy / upstream / unknown 映射为 400 / 409
       return { ok: false, code: 'busy', message: '正在提交' };
     },
   };
-  assert.equal((await handleApiRequest(req('POST', path, { body }), d)).status, 409);
+  assert.equal((await handleApiRequest(req('POST', path, { uiConfirmed: true, body }), d)).status, 409);
 
   d.assignmentsSubmit = {
     async submit() {
       return { ok: false, code: 'upstream', message: '登录失效' };
     },
   };
-  assert.equal((await handleApiRequest(req('POST', path, { body }), d)).status, 502);
+  assert.equal((await handleApiRequest(req('POST', path, { uiConfirmed: true, body }), d)).status, 502);
 
   d.assignmentsSubmit = {
     async submit() {
       return { ok: false, code: 'unknown', message: '提交结果未知' };
     },
   };
-  const ambiguous = await handleApiRequest(req('POST', path, { body }), d);
+  const ambiguous = await handleApiRequest(req('POST', path, { uiConfirmed: true, body }), d);
   assert.equal(ambiguous.status, 502);
   assert.equal((ambiguous.json as { error: string }).error, 'unknown');
   d.store.close();
@@ -563,6 +657,7 @@ test('草稿保存的 busy / upstream / invalid_answers 映射为 409 / 502 / 40
   const body = { confirm: true, answers: [{ questionId: 'q1', answer: 'B' }] };
 
   d.assignmentsDraft = {
+    preview: unexpectedDraftPreview,
     async save() {
       return { ok: false, code: 'busy', message: '正在保存' };
     },
@@ -570,6 +665,7 @@ test('草稿保存的 busy / upstream / invalid_answers 映射为 409 / 502 / 40
   assert.equal((await handleApiRequest(req('POST', path, { body }), d)).status, 409);
 
   d.assignmentsDraft = {
+    preview: unexpectedDraftPreview,
     async save() {
       return { ok: false, code: 'upstream', message: '登录失效' };
     },
@@ -577,6 +673,7 @@ test('草稿保存的 busy / upstream / invalid_answers 映射为 409 / 502 / 40
   assert.equal((await handleApiRequest(req('POST', path, { body }), d)).status, 502);
 
   d.assignmentsDraft = {
+    preview: unexpectedDraftPreview,
     async save() {
       return { ok: false, code: 'invalid_answers', message: '答案包含控制字符' };
     },
@@ -587,28 +684,33 @@ test('草稿保存的 busy / upstream / invalid_answers 映射为 409 / 502 / 40
 
 // ── 设置 / 同步 / 批量 ─────────────────────────────────────
 
-test('GET /api/settings 未接线返回 503，接线后返回脱敏视图', () => {
+test('GET 和 PUT /api/settings 共用公开字段白名单，不透传读取实现的额外属性', async (t) => {
   const d = deps();
+  t.after(() => d.store.close());
   assert.equal(call(req('GET', '/api/settings'), d).status, 503);
 
+  const publicView = {
+    source: 'settings' as const,
+    locked: false,
+    configured: true,
+    usernameMasked: '138*****000',
+    fid: '503',
+    path: 'data/settings.json',
+  };
+  // 结构类型允许提供方携带额外字段，HTTP 不能仅依赖类型声明来脱敏。
   d.settings = {
     read: () => ({
-      source: 'settings' as const,
-      locked: false,
-      configured: true,
-      username: '13800138000',
-      usernameMasked: '138*****000',
-      fid: null,
-      path: 'data/settings.json',
+      ...publicView,
+      username: '13800138000', password: 'fixture-secret', cookie: 'fixture-cookie',
+      internal: { other: 'not public' },
     }),
-    save: async () => ({ ok: true as const }),
+    save: async () => ({ ok: true }),
   };
-  const response = call(req('GET', '/api/settings'), d);
-  assert.equal(response.status, 200);
-  const view = response.json as Record<string, unknown>;
-  assert.equal(view.usernameMasked, '138*****000');
-  assert.equal('password' in view, false, '响应里绝不能出现密码字段');
-  d.store.close();
+  assert.deepEqual(call(req('GET', '/api/settings'), d), { status: 200, json: publicView });
+  const saved = await handleApiRequest(req('PUT', '/api/settings', {
+    body: { username: '13800138000', password: 'fixture-secret', fid: '503' },
+  }), d);
+  assert.deepEqual(saved, { status: 200, json: { ok: true, settings: publicView } });
 });
 
 test('PUT /api/settings 校验入参并把错误透给前端', async () => {
@@ -619,8 +721,7 @@ test('PUT /api/settings 校验入参并把错误透给前端', async () => {
       source: 'settings' as const,
       locked: false,
       configured: true,
-      username: 'u',
-      usernameMasked: 'u',
+      usernameMasked: '*',
       fid: null,
       path: 'data/settings.json',
     }),
@@ -678,8 +779,7 @@ test('PUT /api/settings 把「.env 已锁定」这类拒绝映射成 400', async
       source: 'env' as const,
       locked: true,
       configured: true,
-      username: 'u',
-      usernameMasked: 'u',
+      usernameMasked: '*',
       fid: null,
       path: 'data/settings.json',
     }),
@@ -696,6 +796,32 @@ test('PUT /api/settings 把「.env 已锁定」这类拒绝映射成 400', async
   d.store.close();
 });
 
+test('手动同步失败或已取消都不能返回 HTTP 成功和零计数', async (t) => {
+  const d = deps();
+  t.after(() => d.store.close());
+  const path = req('POST', '/api/sync');
+  for (const [reason, status] of [['auth', 502], ['parse', 502], ['internal', 500]] as const) {
+    d.sync = async () => ({ status: 'failed', reason });
+    const response = await handleApiRequest(path, d);
+    assert.equal(response.status, status);
+    assert.deepEqual(response.json, {
+      ok: false, status: 'failed', error: 'sync_failed', reason, message: (response.json as { message: string }).message,
+    });
+    assert.ok((response.json as { message: string }).message);
+  }
+  d.sync = async () => { throw new Error('private fixture diagnostic'); };
+  const unexpected = await handleApiRequest(path, d);
+  assert.equal(unexpected.status, 500);
+  assert.equal((unexpected.json as { reason: string }).reason, 'internal');
+  assert.doesNotMatch(JSON.stringify(unexpected.json), /private fixture diagnostic/);
+  d.sync = async () => ({ status: 'cancelled' });
+  const cancelled = await handleApiRequest(path, d);
+  assert.equal(cancelled.status, 409);
+  assert.equal((cancelled.json as { error: string }).error, 'sync_cancelled');
+  assert.equal((cancelled.json as { status: string }).status, 'cancelled');
+  assert.ok(!Object.hasOwn(cancelled.json as object, 'inserted'));
+});
+
 test('POST /api/sync 未配置凭据时返回 409，配置后回同步结果', async () => {
   const d = deps();
   assert.equal((await handleApiRequest(req('POST', '/api/sync'), d)).status, 503);
@@ -707,10 +833,10 @@ test('POST /api/sync 未配置凭据时返回 409，配置后回同步结果', a
   assert.equal(body.error, 'chaoxing_not_configured');
   assert.match(body.message, /账号/);
 
-  d.sync = async () => ({ ok: true, inserted: 2, updated: 1, skipped: 0, ignored: 3 });
+  d.sync = async () => ({ status: 'success', inserted: 2, updated: 1, skipped: 0, ignored: 3 });
   const ok = await handleApiRequest(req('POST', '/api/sync'), d);
   assert.equal(ok.status, 200);
-  assert.deepEqual(ok.json, { ok: true, inserted: 2, updated: 1, skipped: 0, ignored: 3 });
+  assert.deepEqual(ok.json, { ok: true, status: 'success', inserted: 2, updated: 1, skipped: 0, ignored: 3 });
 
   // GET 不允许：同步是写操作（会打学习通）
   assert.equal((await handleApiRequest(req('GET', '/api/sync'), d)).status, 405);

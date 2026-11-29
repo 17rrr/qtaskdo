@@ -194,6 +194,10 @@ test('平台不再给出截止时间时保留最后一次已知值，并标待�
   const updated = store.getAssignment(created.id);
   assert.equal(updated?.dueAt, '2026-11-09T09:00:00+08:00', '不能把旧截止时间抹掉');
   assert.equal(updated?.needsReview, true);
+
+  const repeated = run(store, [assignment({ dueAt: null, deadlineLabel: null })]);
+  assert.equal(repeated.updated.length, 0, '不能把保留上次截止时间误算成新变更');
+  assert.equal(repeated.skipped, 1);
   store.close();
 });
 

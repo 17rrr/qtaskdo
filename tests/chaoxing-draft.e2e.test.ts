@@ -8,13 +8,14 @@ import { readAssignments, startServer, waitForOutput } from './e2e-harness.ts';
  * 真进程 + 假学习通，面板 API 一路走到 doNormalHomeWorkSubmit。
  * 关键在于断言请求里只有 tempSave=true，绝不出现 tempSave=false。
  */
-test('人工确认后只保存学习通草稿，请求里没有正式提交参数', async () => {
+test('从学习通预览空草稿、已保存及后来更改的答案，全程只有明确保存才写入', async (t) => {
   const posts: Array<{ url: string; body: string; cookie: string | null }> = [];
   const postPaths: string[] = [];
   const paths: string[] = [];
   let fakeBase = '';
 
-  const questionPage = `<!doctype html><html><body>
+  let savedChoice = '';
+  const questionPage = () => `<!doctype html><html><body>
     <input id="courseId" value="7" />
     <input id="classId" value="8" />
     <input id="workRelationId" value="42" />
@@ -26,8 +27,8 @@ test('人工确认后只保存学习通草稿，请求里没有正式提交参�
     <input name="typeq1" value="0" />
     <div class="titType">【单选题】1 + 1 = ?</div>
     <form id="submitTest">
-      <input type="radio" name="answerq1" value="A" />
-      <input type="radio" name="answerq1" value="B" />
+      <input type="radio" name="answerq1" value="A" ${savedChoice === 'A' ? 'checked' : ''} />
+      <input type="radio" name="answerq1" value="B" ${savedChoice === 'B' ? 'checked' : ''} />
       <input type="hidden" name="questionId" value="q1" />
     </form>
   </body></html>`;
@@ -58,7 +59,7 @@ test('人工确认后只保存学习通草稿，请求里没有正式提交参�
 
     if (url.pathname === '/mooc-ans/work/phone/doHomeWork') {
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      response.end(url.searchParams.get('index') === '0' ? questionPage : '<html><body>没有更多题目</body></html>');
+      response.end(url.searchParams.get('index') === '0' ? questionPage() : '<html><body>没有更多题目</body></html>');
       return;
     }
 
@@ -66,9 +67,11 @@ test('人工确认后只保存学习通草稿，请求里没有正式提交参�
       const chunks: Buffer[] = [];
       request.on('data', (chunk: Buffer) => chunks.push(chunk));
       request.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        savedChoice = new URLSearchParams(body).get('answerq1') ?? '';
         posts.push({
           url: request.url ?? '',
-          body: Buffer.concat(chunks).toString('utf8'),
+          body,
           cookie: request.headers.cookie ?? null,
         });
         response.writeHead(200, { 'content-type': 'application/json' });
@@ -82,6 +85,7 @@ test('人工确认后只保存学习通草稿，请求里没有正式提交参�
   });
 
   await new Promise<void>((resolve) => fake.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve) => fake.close(() => resolve())));
   const address = fake.address();
   const fakePort = typeof address === 'object' && address !== null ? address.port : 0;
   fakeBase = `http://127.0.0.1:${String(fakePort)}`;
@@ -96,8 +100,17 @@ test('人工确认后只保存学习通草稿，请求里没有正式提交参�
     const assignment = readAssignments(server.dataDir)[0];
     assert.ok(assignment, '应先导入学习通作业');
 
+    const draftUrl = `http://127.0.0.1:${server.port}/api/assignments/${assignment.id}/draft`;
+    const readPreview = async () => {
+      const response = await fetch(draftUrl);
+      assert.equal(response.status, 200);
+      const body = await response.json() as { questions: { questionId: string; answers: string[] }[] };
+      assert.equal(body.questions[0]?.questionId, 'q1');
+      return body.questions[0]?.answers;
+    };
+    assert.deepEqual(await readPreview(), []);
     const response = await fetch(
-      `http://127.0.0.1:${String(server.port)}/api/assignments/${String(assignment.id)}/draft`,
+      draftUrl,
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -119,6 +132,10 @@ test('人工确认后只保存学习通草稿，请求里没有正式提交参�
     assert.equal(body.saved, 1);
     assert.deepEqual(body.failed, []);
     assert.deepEqual(body.rejected, []);
+    assert.deepEqual(await readPreview(), ['B']);
+    // 模拟用户在学习通另开一页改选；重新打开预览应读到平台当前值。
+    savedChoice = 'A';
+    assert.deepEqual(await readPreview(), ['A']);
 
     assert.deepEqual(postPaths, ['/mooc-ans/work/phone/doNormalHomeWorkSubmit']);
     assert.equal(posts.length, 1, `只应发出一次保存请求。实际路径：${paths.join(', ')}`);
@@ -137,6 +154,5 @@ test('人工确认后只保存学习通草稿，请求里没有正式提交参�
     }
   } finally {
     await server.stop();
-    await new Promise<void>((resolve) => fake.close(() => resolve()));
   }
 });

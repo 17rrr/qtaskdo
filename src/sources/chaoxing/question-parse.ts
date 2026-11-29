@@ -2,7 +2,7 @@ import type {
   AssignmentQuestion,
   QuestionOption,
   QuestionType,
-} from '../../assignments/types.ts';
+} from '../../questions.ts';
 import { extractDesktopOptions } from './desktop-options.ts';
 import { cleanHtmlText, readAttribute } from './html.ts';
 import {

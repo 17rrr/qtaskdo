@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createWebServer } from './server.ts';
-import { createStatusTracker } from './api.ts';
+import { createStatusTracker, type ApiDeps } from './api.ts';
 import { openStore, type Store } from '../store/index.ts';
 
 const TZ = 'Asia/Shanghai';
@@ -17,7 +17,13 @@ interface Harness {
 }
 
 /** 起真实 HTTP 服务，返回可 fetch 的地址。 */
-async function start(options: { password?: string | null; staticDir?: string } = {}): Promise<Harness> {
+async function start(
+  options: {
+    password?: string | null;
+    staticDir?: string;
+    api?: Partial<ApiDeps>;
+  } = {},
+): Promise<Harness> {
   const dataDir = mkdtempSync(join(tmpdir(), 'qtaskdo-web-'));
   const store = openStore({ dataDir });
   store.migrate();
@@ -39,6 +45,7 @@ async function start(options: { password?: string | null; staticDir?: string } =
       store,
       timeZone: TZ,
       status: () => tracker.snapshot({ timeZone: TZ }),
+      ...options.api,
     },
   });
   const port = await server.start();
@@ -248,6 +255,50 @@ test('口令错误时不泄露任何数据，也不透露口令长度', async ()
       });
       assert.equal(response.status, 401, `${attempt} 应被拒`);
     }
+  } finally {
+    await h.stop();
+  }
+});
+
+test('正式提交必须同时满足 body confirm 与服务端 UI 标记', async () => {
+  const h = await start({
+    api: {
+      assignmentsSubmit: {
+        async submit(_assignment, answers) {
+          return {
+            ok: true,
+            submitted: answers.length,
+            failed: [],
+            rejected: [],
+            warnings: [],
+            message: '已正式提交',
+          };
+        },
+      },
+    },
+  });
+  try {
+    const assignment = insertAssignment(h.store);
+    const url = `${h.baseUrl}/api/assignments/${String(assignment.id)}/submit`;
+    const init = {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ confirm: true, answers: [{ questionId: 'q1', answer: 'A' }] }),
+    };
+
+    const withoutUi = await fetch(url, init);
+    assert.equal(withoutUi.status, 403);
+    assert.deepEqual(await withoutUi.json(), {
+      error: 'ui_confirmation_required',
+      message: '正式提交只能由界面确认请求发起',
+    });
+
+    const withUi = await fetch(url, {
+      ...init,
+      headers: { ...init.headers, 'x-qtaskdo-ui': '1' },
+    });
+    assert.equal(withUi.status, 200);
+    assert.equal(((await withUi.json()) as { ok: boolean }).ok, true);
   } finally {
     await h.stop();
   }

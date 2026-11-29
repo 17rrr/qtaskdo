@@ -185,20 +185,22 @@ export function createChaoxingSubmitClient(
         userAgent: options.userAgent,
         gate: options.gate,
         referer: page.url,
-        // 正式提交不可撤回：302/401 时不自动重登重发，避免一次操作提交两遍；
-        // 302 也不能当成「登录失效」，否则会诱导用户重复提交。
-        retryOnAuth: false,
-        postRedirectAsUnknown: true,
-        networkAsUnknown: true,
+        intent: 'final-submit',
       });
       if (!response.ok) return response;
 
-      const status = parseFormStatus(response.body, '正式提交');
-      if (!status.ok) {
-        return { ok: false, error: { kind: 'http', message: status.message } };
+      const receipt = parseFormStatus(response.body, '正式提交');
+      switch (receipt.outcome) {
+        case 'accepted':
+          return { ok: true, submitted: built.submitted, warnings: built.warnings };
+        case 'rejected':
+          return { ok: false, error: { kind: 'http', message: receipt.message } };
+        case 'unknown':
+          return {
+            ok: false,
+            error: { kind: 'unknown', message: `正式提交结果未知：${receipt.message}，不要直接重试` },
+          };
       }
-
-      return { ok: true, submitted: built.submitted, warnings: built.warnings };
     },
   };
 }

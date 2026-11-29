@@ -124,6 +124,7 @@ export function createChaoxingInboxClient(
           `${noticeBaseUrl}/pc/notice/getNoticeList`,
           Object.fromEntries(form),
           {
+            intent: 'query',
             session: options.session,
             fetchImpl: options.fetchImpl,
             timeoutMs: options.timeoutMs,

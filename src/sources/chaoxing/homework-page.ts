@@ -1,4 +1,9 @@
-import { decodeHtmlEntities } from './html.ts';
+import type { DraftPreviewQuestion } from '../../questions.ts';
+import { cleanHtmlText, decodeHtmlEntities } from './html.ts';
+import { extractBlocksByClass } from './html-blocks.ts';
+import { displayChoiceAnswer, isCheckedInput, parsePhoneOptions, type HomeworkChoiceOption } from './phone-options.ts';
+
+export type { HomeworkChoiceOption } from './phone-options.ts';
 
 /**
  * 学习通手机端 doHomeWork 页面的解析与「草稿保存」表单构造。
@@ -35,12 +40,6 @@ export interface HomeworkBlank {
   current: string;
 }
 
-export interface HomeworkChoiceOption {
-  name: string;
-  value: string;
-  checked: boolean;
-}
-
 export interface PhoneHomeworkQuestion {
   index: number;
   questionId: string;
@@ -60,8 +59,8 @@ export interface DraftPageAnswer {
 }
 
 export function parseHomeworkSession(html: string): HomeworkSessionFields {
-  const pick = (id: string, name = id): string =>
-    readIdValue(html, id) ?? readNamedValue(html, name) ?? '';
+  const fields = readScalarFields(html);
+  const pick = (name: string): string => fields.get(name) ?? '';
 
   return {
     courseId: pick('courseId'),
@@ -77,28 +76,23 @@ export function parseHomeworkSession(html: string): HomeworkSessionFields {
 }
 
 export function parsePhoneQuestion(html: string): PhoneHomeworkQuestion {
-  const questionId = readIdValue(html, 'questionId') ?? readNamedValue(html, 'questionId') ?? '';
-  const indexRaw = readIdValue(html, 'index') ?? readNamedValue(html, 'index') ?? '0';
-  const parsedIndex = Number.parseInt(indexRaw, 10);
-  const index = Number.isFinite(parsedIndex) ? parsedIndex : 0;
-  const type = parseQuestionType(html, questionId);
+  // 脚本和注释里可能有未渲染的示例控件，不能用它们推断学生作答。
+  html = html.replace(/<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+  const fields = readScalarFields(html);
+  const questionId = fields.get('questionId')?.trim() ?? '';
+  const index = Number(fields.get('index') ?? 0);
+  const type = parseQuestionType(fields, questionId);
   const title = parseTitle(html);
   const stem = parseStem(html);
-  const blanks = parseBlanks(html, questionId, type);
-  const choice = parseChoiceOptions(html, questionId);
-  let currentAnswer = choice.current;
-  if (currentAnswer === null && blanks.length > 0) {
-    const filled = blanks.map((blank) => blank.current).filter((value) => value !== '');
-    currentAnswer = filled.length > 0 ? filled.join('\n') : null;
-  }
-  if (currentAnswer === null) {
-    const editor =
-      readIdValue(html, 'answerEditor') ?? readNamedValue(html, `answer${questionId}`);
-    if (editor !== null && editor.trim() !== '') currentAnswer = editor;
-  }
+  const blanks = parseBlanks(fields, questionId, type);
+  const choiceOptions = parsePhoneOptions(html, questionId);
+  const checked = choiceOptions.filter((option) => option.checked).map((option) => option.value);
+  const currentAnswer = checked.join(',') || blanks.map((blank) => blank.current).filter(Boolean).join('\n') ||
+    fields.get(`answers${questionId}`)?.trim() || fields.get(`answer${questionId}`)?.trim() ||
+    fields.get('answerEditor')?.trim() || null;
   const supportsSave =
     !RICH_TEXT_TYPES.has(type) &&
-    (SAVEABLE_TYPES.has(type) || blanks.length > 0 || choice.options.length > 0);
+    (SAVEABLE_TYPES.has(type) || blanks.length > 0 || choiceOptions.length > 0);
 
   return {
     index,
@@ -107,10 +101,32 @@ export function parsePhoneQuestion(html: string): PhoneHomeworkQuestion {
     title,
     stemText: stem,
     blanks,
-    choiceOptions: choice.options,
+    choiceOptions,
     currentAnswer,
     supportsSave,
   };
+}
+
+export function previewPhoneQuestion(question: PhoneHomeworkQuestion): DraftPreviewQuestion {
+  const raw = readableAnswer(question.currentAnswer ?? '');
+  const choice = question.choiceOptions.length > 0 || [0, 1, 3, 21].includes(question.type);
+  const answer = choice ? displayChoiceAnswer(raw, question.choiceOptions, question.type) : raw;
+  const answers = question.blanks.length > 0
+    ? question.blanks.map((blank) => readableAnswer(blank.current))
+    : answer === '' ? [] : [answer];
+  return {
+    questionId: question.questionId,
+    index: question.index + 1,
+    stem: question.stemText ?? question.title,
+    options: question.choiceOptions.map(({ label, text }) => ({ label, text })),
+    answers,
+  };
+}
+
+function readableAnswer(value: string): string {
+  // 富文本编辑器会回传段落，普通答案里的 List<T> 等字面文本应原样展示。
+  if (!/^\s*<(?:p|div|span|br)\b/i.test(value)) return value.trim();
+  return value.split(/<br\b[^>]*>|<\/(?:p|div)\s*>/gi).map(cleanHtmlText).join('\n').trim();
 }
 
 /** 构造草稿保存表单；最后两处硬编码 `tempSave=true` 是防误提交的最后一道闸门。 */
@@ -124,12 +140,11 @@ export function buildDraftSaveForm(
   }
   fields.tempSave = 'true';
 
-  const questionId =
-    fields.questionId ?? readIdValue(html, 'questionId') ?? readNamedValue(html, 'questionId') ?? '';
+  const question = parsePhoneQuestion(html);
+  const questionId = fields.questionId ?? question.questionId;
   if (questionId !== '' && fields.questionId === undefined) fields.questionId = questionId;
 
   mergeSessionFields(fields, parseHomeworkSession(html));
-  const question = parsePhoneQuestion(html);
 
   if (answer.blanks !== undefined && answer.blanks.length > 0) {
     if (question.blanks.length > 0) {
@@ -262,7 +277,7 @@ function applyNamedField(
   const name = readAttribute(attrs, 'name');
   if (name === null) return;
   const type = (readAttribute(attrs, 'type') ?? 'text').toLowerCase();
-  if ((type === 'radio' || type === 'checkbox') && !/\bchecked\b/i.test(attrs)) return;
+  if ((type === 'radio' || type === 'checkbox') && !isCheckedInput(attrs)) return;
   const value = readAttribute(attrs, 'value') ?? decodeHtmlEntities(body ?? '');
   if (name in fields && (type === 'checkbox' || name.startsWith('answers'))) {
     fields[name] = `${fields[name]},${value}`;
@@ -271,42 +286,32 @@ function applyNamedField(
   }
 }
 
-function parseQuestionType(html: string, questionId: string): number {
-  const typed = readNamedValue(html, `type${questionId}`);
-  if (typed !== null && /^\d+$/.test(typed)) return Number.parseInt(typed, 10);
-  const dataType = readIdValue(html, 'questionDataType');
-  if (dataType !== null && /^\d+$/.test(dataType)) return Number.parseInt(dataType, 10);
+function parseQuestionType(fields: Map<string, string>, questionId: string): number {
+  for (const key of [`type${questionId}`, 'questionDataType']) {
+    const value = fields.get(key);
+    if (value !== undefined && /^\d+$/.test(value)) return Number(value);
+  }
   return -1;
 }
 
 function parseTitle(html: string): string {
-  const match = /<[^>]*\bclass=["'][^"']*\btitType\b[^"']*["'][^>]*>([\s\S]*?)<\/[^>]+>/i.exec(
-    html,
-  );
-  if (match !== null) return stripTags(match[1] ?? '');
-  return '';
+  return cleanHtmlText(extractBlocksByClass(html, 'titType')[0]?.inner ?? '');
 }
 
 function parseStem(html: string): string | null {
-  const open = /<([a-zA-Z][\w:-]*)\b[^>]*\bclass=["'][^"']*\bworkWrap\b[^"']*["'][^>]*>/i.exec(
-    html,
+  // 选项正文也带 workWrap，不能在缺少题干时用第一项冒充题干。
+  const stem = extractBlocksByClass(html, 'workWrap').find((block) =>
+    !(readAttribute(block.opening, 'class') ?? '').split(/\s+/).includes('centerSpan'),
   );
-  if (open === null || open.index === undefined) return null;
-  const start = open.index + open[0].length;
-  const close = findMatchingClose(html, start, open[1] ?? 'div');
-  const text = stripTags(html.slice(start, close));
-  return text === '' ? null : text;
+  return cleanHtmlText(stem?.inner ?? '') || null;
 }
 
-function parseBlanks(html: string, questionId: string, type: number): HomeworkBlank[] {
+function parseBlanks(fields: Map<string, string>, questionId: string, type: number): HomeworkBlank[] {
   if (NESTED_BLANK_TYPES.has(type)) {
-    const nested = parseNestedBlanks(html, questionId);
+    const nested = parseNestedBlanks(fields, questionId);
     if (nested.length > 0) return nested;
   }
-  const blankNum =
-    readIdValue(html, `blankNum${questionId}`) ??
-    readNamedValue(html, `blankNum${questionId}`) ??
-    '';
+  const blankNum = fields.get(`blankNum${questionId}`) ?? '';
   const slots = blankNum
     .split(',')
     .map((part) => part.trim())
@@ -314,92 +319,34 @@ function parseBlanks(html: string, questionId: string, type: number): HomeworkBl
   if (slots.length > 0) {
     return slots.map((slot) => {
       const name = `answer${questionId}${slot}`;
-      return { slot, name, current: readNamedValue(html, name) ?? readIdValue(html, name) ?? '' };
+      return { slot, name, current: fields.get(name) ?? '' };
     });
   }
   const found: HomeworkBlank[] = [];
-  const pattern = new RegExp(
-    `\\b(?:name|id)=["']answer${escapeRegExp(questionId)}(\\d+)["']`,
-    'gi',
-  );
-  for (const match of html.matchAll(pattern)) {
-    const slot = match[1] ?? '';
-    if (slot === '' || found.some((blank) => blank.slot === slot)) continue;
-    const name = `answer${questionId}${slot}`;
-    found.push({ slot, name, current: readNamedValue(html, name) ?? readIdValue(html, name) ?? '' });
+  const pattern = new RegExp(`^answer${escapeRegExp(questionId)}(\\d+)$`, 'i');
+  for (const [name, current] of fields) {
+    const slot = pattern.exec(name)?.[1];
+    if (slot !== undefined) found.push({ slot, name, current });
   }
   return found;
 }
 
-function parseNestedBlanks(html: string, questionId: string): HomeworkBlank[] {
+function parseNestedBlanks(fields: Map<string, string>, questionId: string): HomeworkBlank[] {
   const blanks: HomeworkBlank[] = [];
-  const pattern = new RegExp(
-    `\\bid=["']blankName${escapeRegExp(questionId)}([^"']+)["'][^>]*\\bvalue=["']([^"']*)["']`,
-    'gi',
-  );
-  for (const match of html.matchAll(pattern)) {
-    const itemId = match[1] ?? '';
-    for (const slot of (match[2] ?? '').split(',').map((part) => part.trim())) {
-      if (slot === '') continue;
+  const prefix = `blankName${questionId}`;
+  for (const [key, value] of fields) {
+    if (!key.startsWith(prefix)) continue;
+    const itemId = key.slice(prefix.length);
+    for (const slot of value.split(',').map((part) => part.trim()).filter(Boolean)) {
       const name = `my-content${itemId}-${slot}`;
-      blanks.push({ slot: `${itemId}-${slot}`, name, current: readIdValue(html, name) ?? '' });
+      blanks.push({ slot: `${itemId}-${slot}`, name, current: fields.get(name) ?? '' });
     }
   }
   if (blanks.length > 0) return blanks;
-  for (const match of html.matchAll(
-    /<(?:textarea|input)\b[^>]*\bid=["'](my-content[^"']+)["'][^>]*>/gi,
-  )) {
-    const name = match[1] ?? '';
-    if (name === '') continue;
-    blanks.push({ slot: name.replace(/^my-content/, ''), name, current: readIdValue(html, name) ?? '' });
+  for (const [name, current] of fields) {
+    if (name.startsWith('my-content')) blanks.push({ slot: name.slice('my-content'.length), name, current });
   }
   return blanks;
-}
-
-function parseChoiceOptions(html: string, questionId: string): {
-  options: HomeworkChoiceOption[];
-  current: string | null;
-} {
-  const options: HomeworkChoiceOption[] = [];
-  const seen = new Set<string>();
-  const push = (name: string, value: string, checked: boolean): void => {
-    const cleaned = value.trim();
-    if (cleaned === '') return;
-    const key = `${name}\u0000${cleaned}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    options.push({ name, value: cleaned, checked });
-  };
-
-  const matchesQuestion = (name: string): boolean =>
-    questionId === '' || name === `answer${questionId}` || name === `answers${questionId}`;
-
-  for (const match of html.matchAll(
-    /<input\b([^>]*\btype=["'](?:radio|checkbox)["'][^>]*)>/gi,
-  )) {
-    const attrs = match[1] ?? '';
-    const name = readAttribute(attrs, 'name');
-    const value = readAttribute(attrs, 'value');
-    if (name === null || value === null || !matchesQuestion(name)) continue;
-    push(name, value, /\bchecked\b/i.test(attrs));
-  }
-
-  // 手机端答题页不用 radio/checkbox，而是：
-  //   <span data="answer<qid>" class="choose check" orichoice="A">A</span>
-  // 选中状态靠 class="checked"，答案写回隐藏 input answer<qid>。
-  for (const match of html.matchAll(
-    /<span\b([^>]*\bclass=["'][^"']*\bchoose\b[^"']*["'][^>]*)>([\s\S]*?)<\/span>/gi,
-  )) {
-    const attrs = match[1] ?? '';
-    const name = readAttribute(attrs, 'data');
-    if (name === null || !matchesQuestion(name)) continue;
-    const value = readAttribute(attrs, 'orichoice') ?? stripTags(match[2] ?? '');
-    const className = readAttribute(attrs, 'class') ?? '';
-    push(name, value, /\bchecked\b/i.test(className));
-  }
-
-  const checked = options.filter((option) => option.checked).map((option) => option.value);
-  return { options, current: checked.length === 0 ? null : checked.join(',') };
 }
 
 function buildNestedBlankAnswer(
@@ -410,16 +357,17 @@ function buildNestedBlankAnswer(
   const answerField = `answer${questionId}`;
   const answerObj: Record<string, { answer: Array<{ name: string; content: string }>; type: number }> =
     {};
+  const fields = readScalarFields(html);
   for (const match of html.matchAll(/<ul\b([^>]*\bclass=["'][^"']*\bblankList\b[^"']*["'][^>]*)>/gi)) {
     const attrs = match[1] ?? '';
     const data = readAttribute(attrs, 'data');
     const itemId = readAttribute(attrs, 'data-itemId');
     if (data !== answerField || itemId === null) continue;
-    const blankName = readIdValue(html, `blankName${questionId}${itemId}`) ?? '1,';
+    const blankName = fields.get(`blankName${questionId}${itemId}`) ?? '1,';
     const slots = blankName.split(',').map((part) => part.trim()).filter((part) => part !== '');
     const answer = slots.map((slot, index) => {
       const fieldName = `my-content${itemId}-${slot}`;
-      const raw = blankValues[fieldName] ?? readIdValue(html, fieldName) ?? '';
+      const raw = blankValues[fieldName] ?? fields.get(fieldName) ?? '';
       return { name: String(index + 1), content: wrapBlank(raw) };
     });
     answerObj[itemId] = { answer, type: readInnerQuestionType(html, itemId) };
@@ -464,43 +412,25 @@ function mergeSessionFields(fields: Record<string, string>, session: HomeworkSes
   }
 }
 
-function readNamedValue(html: string, name: string): string | null {
-  const escaped = escapeRegExp(name);
-  const patterns = [
-    new RegExp(`<input\\b[^>]*\\bname=["']${escaped}["'][^>]*\\bvalue=["']([^"']*)["']`, 'i'),
-    new RegExp(`<input\\b[^>]*\\bvalue=["']([^"']*)["'][^>]*\\bname=["']${escaped}["']`, 'i'),
-    new RegExp(
-      `<textarea\\b[^>]*\\bname=["']${escaped}["'][^>]*>([\\s\\S]*?)<\\/textarea>`,
-      'i',
-    ),
-  ];
-  for (const pattern of patterns) {
-    const match = pattern.exec(html);
-    if (match?.[1] !== undefined) return decodeHtmlEntities(match[1]);
+/** 单选/复选控件的 value 是候选值；它们的作答状态只在 parsePhoneOptions 里读取。 */
+function readScalarFields(html: string): Map<string, string> {
+  const fields = new Map<string, string>();
+  const controls = /<input\b((?:[^"'<>]|"[^"]*"|'[^']*')*)>|<textarea\b([^>]*)>([\s\S]*?)<\/textarea\s*>/gi;
+  for (const match of html.matchAll(controls)) {
+    const attrs = match[1] ?? match[2] ?? '';
+    const type = readAttribute(attrs, 'type') ?? 'text';
+    if (/^(radio|checkbox|button|reset|submit|image|file)$/i.test(type)) continue;
+    const value = match[3] === undefined ? readAttribute(attrs, 'value') ?? '' : decodeHtmlEntities(match[3]);
+    for (const key of [readAttribute(attrs, 'name'), readAttribute(attrs, 'id')]) {
+      if (key && !fields.get(key)) fields.set(key, value);
+    }
   }
-  return null;
-}
-
-function readIdValue(html: string, id: string): string | null {
-  const escaped = escapeRegExp(id);
-  const patterns = [
-    new RegExp(`<input\\b[^>]*\\bid=["']${escaped}["'][^>]*\\bvalue=["']([^"']*)["']`, 'i'),
-    new RegExp(`<input\\b[^>]*\\bvalue=["']([^"']*)["'][^>]*\\bid=["']${escaped}["']`, 'i'),
-    new RegExp(
-      `<textarea\\b[^>]*\\bid=["']${escaped}["'][^>]*>([\\s\\S]*?)<\\/textarea>`,
-      'i',
-    ),
-  ];
-  for (const pattern of patterns) {
-    const match = pattern.exec(html);
-    if (match?.[1] !== undefined) return decodeHtmlEntities(match[1]);
-  }
-  return null;
+  return fields;
 }
 
 function readAttribute(attrs: string, name: string): string | null {
-  const match = new RegExp(`\\b${escapeRegExp(name)}=["']([^"']*)["']`, 'i').exec(attrs);
-  return match?.[1] === undefined ? null : decodeHtmlEntities(match[1]);
+  const match = new RegExp(`(?:^|\\s)${escapeRegExp(name)}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i').exec(attrs);
+  return match === null ? null : decodeHtmlEntities(match[1] ?? match[2] ?? match[3] ?? '');
 }
 
 function findMatchingClose(html: string, start: number, tag: string): number {
@@ -528,12 +458,6 @@ function findMatchingClose(html: string, start: number, tag: string): number {
     }
   }
   return html.length;
-}
-
-function stripTags(html: string): string {
-  return decodeHtmlEntities(html.replace(/<[^>]+>/g, ' '))
-    .replace(/\s+/g, ' ')
-    .trim();
 }
 
 function escapeRegExp(value: string): string {

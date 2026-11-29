@@ -20,15 +20,18 @@ export interface ChaoxingRequestGate {
   run<T>(action: () => Promise<T>): Promise<T>;
 }
 
-export interface ChaoxingRequestOptions {
+interface TransportOptions {
   session: ChaoxingSession;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   userAgent?: string;
   referer?: string;
-  accept?: string;
   /** 不传则不加锁（单元测试/单请求场景）；生产由 main 传入共享 gate。 */
   gate?: ChaoxingRequestGate;
+}
+
+export interface ChaoxingRequestOptions extends TransportOptions {
+  accept?: string;
   /**
    * 是否跟随学习通站内跳转；默认 false。
    *
@@ -37,20 +40,11 @@ export interface ChaoxingRequestOptions {
    * 只跟随同一主机或 *.chaoxing.com 的 http(s) 地址，登录页/外部域一律拒绝。
    */
   followRedirects?: boolean;
-  /**
-   * 表单 POST 遇到 302/401 时是否自动重登并重发；默认 true。
-   *
-   * 正式提交必须设为 false：提交请求可能已经被服务端接受后返回 302，
-   * 自动重发会变成重复提交，且正式提交不可撤回。
-   */
-  retryOnAuth?: boolean;
-  /**
-   * 表单 POST 收到 3xx 时按「提交结果未知」而不是「登录失效」处理。
-   * 正式提交使用：服务端可能已经接受提交后返回跳转，不能让用户直接重试。
-   */
-  postRedirectAsUnknown?: boolean;
-  /** 表单 POST 的网络超时/中断按「提交结果未知」处理；正式提交使用 */
-  networkAsUnknown?: boolean;
+}
+
+interface FormOptions extends TransportOptions {
+  /** 收件箱的只读查询也是 POST；不能单凭 HTTP 方法决定是否重放。 */
+  intent: 'query' | 'save-draft' | 'final-submit';
 }
 
 export function createChaoxingRequestGate(): ChaoxingRequestGate {
@@ -162,15 +156,13 @@ export function requestChaoxingHtml(
 }
 
 /**
- * 提交表单（目前只用于 tempSave=true 的作业草稿保存）。
- *
- * 只对 302/401 做一次重登重试：这两种响应通常表示请求没有被业务逻辑接受；
- * 403/429 不重登，避免撞风控。网络超时不自动重试，交给上层决定。
+ * 查询与覆盖草稿遇到登录失效可重登重放一次；正式提交不可撤回，绝不重放。
+ * 提交时的重定向或网络中断不能证明平台未收件，统一返回结果未知。
  */
 export function postChaoxingForm(
   url: string,
   form: Record<string, string>,
-  options: ChaoxingRequestOptions,
+  options: FormOptions,
 ): Promise<ChaoxingFormResult> {
   const action = (): Promise<ChaoxingFormResult> => performForm(url, form, options);
   return options.gate === undefined ? action() : options.gate.run(action);
@@ -179,8 +171,9 @@ export function postChaoxingForm(
 async function performForm(
   url: string,
   form: Record<string, string>,
-  options: ChaoxingRequestOptions,
+  options: FormOptions,
 ): Promise<ChaoxingFormResult> {
+  const replayable = options.intent === 'query' || options.intent === 'save-draft';
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
@@ -202,7 +195,7 @@ async function performForm(
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
-      if (options.networkAsUnknown === true) {
+      if (!replayable) {
         return formFail(
           'unknown',
           `提交学习通表单超时或中断，提交结果未知；请先到学习通网页确认，不要直接重试（${messageOf(error)}）`,
@@ -214,7 +207,7 @@ async function performForm(
     options.session.update(response.headers);
 
     if (response.status >= 300 && response.status < 400) {
-      if (options.postRedirectAsUnknown === true) {
+      if (!replayable) {
         return formFail(
           'unknown',
           `学习通返回 ${String(response.status)} 重定向，提交结果未知；请先到学习通网页确认是否已提交，不要直接重试`,
@@ -242,7 +235,7 @@ async function performForm(
     try {
       body = await response.text();
     } catch (error) {
-      if (options.networkAsUnknown === true) {
+      if (!replayable) {
         return formFail(
           'unknown',
           `读取学习通提交响应失败，提交结果未知；请先到学习通网页确认，不要直接重试（${messageOf(error)}）`,
@@ -275,8 +268,7 @@ async function performForm(
   }
 
   const first = await send(cookie);
-  if (first.ok || first.error.kind !== 'auth') return first;
-  if (options.retryOnAuth === false) return first;
+  if (first.ok || first.error.kind !== 'auth' || !replayable) return first;
 
   let refreshed: string;
   try {

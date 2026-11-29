@@ -86,16 +86,15 @@ export function requestChaoxingHtml(url, options) {
     return options.gate === undefined ? action() : options.gate.run(action);
 }
 /**
- * 提交表单（目前只用于 tempSave=true 的作业草稿保存）。
- *
- * 只对 302/401 做一次重登重试：这两种响应通常表示请求没有被业务逻辑接受；
- * 403/429 不重登，避免撞风控。网络超时不自动重试，交给上层决定。
+ * 查询与覆盖草稿遇到登录失效可重登重放一次；正式提交不可撤回，绝不重放。
+ * 提交时的重定向或网络中断不能证明平台未收件，统一返回结果未知。
  */
 export function postChaoxingForm(url, form, options) {
     const action = () => performForm(url, form, options);
     return options.gate === undefined ? action() : options.gate.run(action);
 }
 async function performForm(url, form, options) {
+    const replayable = options.intent === 'query' || options.intent === 'save-draft';
     const fetchImpl = options.fetchImpl ?? fetch;
     const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     async function send(cookie) {
@@ -117,14 +116,14 @@ async function performForm(url, form, options) {
             });
         }
         catch (error) {
-            if (options.networkAsUnknown === true) {
+            if (!replayable) {
                 return formFail('unknown', `提交学习通表单超时或中断，提交结果未知；请先到学习通网页确认，不要直接重试（${messageOf(error)}）`);
             }
             return formFail('network', `提交学习通表单失败：${messageOf(error)}`);
         }
         options.session.update(response.headers);
         if (response.status >= 300 && response.status < 400) {
-            if (options.postRedirectAsUnknown === true) {
+            if (!replayable) {
                 return formFail('unknown', `学习通返回 ${String(response.status)} 重定向，提交结果未知；请先到学习通网页确认是否已提交，不要直接重试`);
             }
             return formFail('auth', `学习通返回 ${String(response.status)} 重定向，登录状态可能已失效`);
@@ -146,7 +145,7 @@ async function performForm(url, form, options) {
             body = await response.text();
         }
         catch (error) {
-            if (options.networkAsUnknown === true) {
+            if (!replayable) {
                 return formFail('unknown', `读取学习通提交响应失败，提交结果未知；请先到学习通网页确认，不要直接重试（${messageOf(error)}）`);
             }
             return formFail('network', `读取学习通表单响应失败：${messageOf(error)}`);
@@ -172,9 +171,7 @@ async function performForm(url, form, options) {
         return formLoginFail(error);
     }
     const first = await send(cookie);
-    if (first.ok || first.error.kind !== 'auth')
-        return first;
-    if (options.retryOnAuth === false)
+    if (first.ok || first.error.kind !== 'auth' || !replayable)
         return first;
     let refreshed;
     try {

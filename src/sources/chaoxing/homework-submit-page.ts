@@ -5,7 +5,7 @@ import {
   splitBlankAnswer,
   TRUE_OPTION_VALUES,
   trueFalsePolarity,
-} from '../../assignments/answer-format.ts';
+} from '../../answer-format.ts';
 import {
   extractDesktopOptions,
   type DesktopOption,

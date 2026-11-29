@@ -24,9 +24,20 @@ export interface RunningServer {
 
 /** 启动真实进程，等它把面板端口打到 stdout 后返回。 */
 export async function startServer(extraEnv: Record<string, string> = {}): Promise<RunningServer> {
+  // 没有注入假端点的用例（例如只检查 .env 锁定）也可能启动首轮轮询。
+  // 此时绝不回落到真实学习通；端口 1 在 fetch 的禁用端口列表中。
+  const offline = 'http://127.0.0.1:1';
+  const baseUrl = extraEnv.CHAOXING_BASE_URL || offline;
+  const loginBaseUrl = extraEnv.CHAOXING_LOGIN_BASE_URL || offline;
+  for (const endpoint of [baseUrl, loginBaseUrl]) {
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(new URL(endpoint).hostname)) {
+      throw new Error('E2E 学习通端点必须指向本机夹具');
+    }
+  }
+
   // 每个用例一个独立数据目录，避免互相污染，也不写仓库里的 data/。
   const dataDir = mkdtempSync(join(tmpdir(), 'qtaskdo-e2e-'));
-  const child = spawn(process.execPath, ['--env-file-if-exists=.env', 'src/main.ts'], {
+  const child = spawn(process.execPath, ['src/main.ts'], {
     env: {
       ...process.env,
       // 面板端口必须动态分配：多个测试文件并发跑时不能抢默认的 8787。
@@ -45,12 +56,23 @@ export async function startServer(extraEnv: Record<string, string> = {}): Promis
       CHAOXING_PASSWORD: '',
       CHAOXING_FID: '',
       CHAOXING_POLL_MS: '',
-      CHAOXING_BASE_URL: '',
-      CHAOXING_LOGIN_BASE_URL: '',
       ...extraEnv,
+      CHAOXING_BASE_URL: baseUrl,
+      CHAOXING_LOGIN_BASE_URL: loginBaseUrl,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+
+  const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+  let cleanup: Promise<void> | null = null;
+  const stop = (): Promise<void> => {
+    cleanup ??= (async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+      await closed;
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 3 });
+    })();
+    return cleanup;
+  };
 
   let buffer = '';
   let port: number;
@@ -74,7 +96,8 @@ export async function startServer(extraEnv: Record<string, string> = {}): Promis
         buffer += chunk.toString();
       });
 
-      child.on('exit', (code) => {
+      child.once('error', (error) => { clearTimeout(timer); reject(error); });
+      child.once('exit', (code) => {
         clearTimeout(timer);
         reject(new Error(`服务提前退出，退出码 ${String(code)}。输出：\n${buffer}`));
       });
@@ -82,7 +105,7 @@ export async function startServer(extraEnv: Record<string, string> = {}): Promis
   } catch (error) {
     // 拿不到端口时 startServer 会抛错，调用方的 finally 还没建立，
     // 子进程会继续监听端口并让 node --test 静默挂住。这里先杀掉它。
-    child.kill('SIGTERM');
+    await stop();
     throw error;
   }
 
@@ -91,23 +114,7 @@ export async function startServer(extraEnv: Record<string, string> = {}): Promis
     port,
     dataDir,
     output: () => buffer,
-    stop: () =>
-      new Promise<void>((resolve) => {
-        const cleanup = (): void => {
-          try {
-            rmSync(dataDir, { recursive: true, force: true });
-          } catch {
-            // 目录可能已被其它用例清理，忽略。
-          }
-          resolve();
-        };
-        if (child.exitCode !== null) {
-          cleanup();
-          return;
-        }
-        child.on('exit', cleanup);
-        child.kill('SIGTERM');
-      }),
+    stop,
   };
 }
 

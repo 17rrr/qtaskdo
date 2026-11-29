@@ -180,6 +180,8 @@ export function createWebServer(options: WebServerOptions): WebServer {
         query: url.searchParams,
         body,
         contentType: request.headers['content-type'] ?? null,
+        // Host/UI 代理已经用同源自定义头确认这是界面动作；提交路由还会在 API 层复核。
+        uiConfirmed: request.headers['x-qtaskdo-ui'] === '1',
       },
       options.api,
     );

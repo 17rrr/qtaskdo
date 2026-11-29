@@ -1,4 +1,4 @@
-import { FALSE_OPTION_VALUES, multipleChoiceLetters, singleChoiceLetter, splitBlankAnswer, TRUE_OPTION_VALUES, trueFalsePolarity, } from "../../assignments/answer-format.js";
+import { FALSE_OPTION_VALUES, multipleChoiceLetters, singleChoiceLetter, splitBlankAnswer, TRUE_OPTION_VALUES, trueFalsePolarity, } from "../../answer-format.js";
 import { extractDesktopOptions, } from "./desktop-options.js";
 import { decodeHtmlEntities, readAttribute } from "./html.js";
 import { extractBlocksByClass, findClosingTag, innermostBlocks, } from "./html-blocks.js";

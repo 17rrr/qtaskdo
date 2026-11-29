@@ -3,7 +3,7 @@ import { createLogger } from './logger.ts';
 import { openStore } from './store/index.ts';
 import { createSettingsStore, maskUsername, type SettingsStore } from './settings.ts';
 import { createChaoxingRuntime, type ChaoxingRuntime } from './chaoxing-runtime.ts';
-import { createStatusTracker, type CredentialSource } from './web/api.ts';
+import { createStatusTracker, type CredentialSource, type SettingsApi, type SettingsView } from './web/api.ts';
 import { createWebServer } from './web/server.ts';
 import { resolve } from 'node:path';
 
@@ -146,24 +146,6 @@ function resolveCredentials(
   };
 }
 
-interface SettingsApi {
-  read(): {
-    source: CredentialSource;
-    /** `.env` 里是否已经给了账号（此时面板字段只读） */
-    locked: boolean;
-    configured: boolean;
-    username: string | null;
-    /** 脱敏账号，只露首尾 */
-    usernameMasked: string | null;
-    fid: string | null;
-    /** 凭据文件路径，供排障展示 */
-    path: string;
-  };
-  save(input: { username: string; password: string; fid: string | null }): Promise<
-    { ok: true } | { ok: false; message: string }
-  >;
-}
-
 function createSettingsApi(deps: {
   envAuth: ChaoxingAuth | null;
   settings: SettingsStore;
@@ -171,21 +153,15 @@ function createSettingsApi(deps: {
   logger: { info(message: string): void };
 }): SettingsApi {
   return {
-    read() {
-      const locked = deps.envAuth !== null;
-      const saved = deps.settings.read().chaoxing;
-      const username = locked
-        ? deps.envAuth?.kind === 'password'
-          ? deps.envAuth.username
-          : null
-        : (saved?.username ?? null);
+    read(): SettingsView {
+      const { auth, source } = resolveCredentials(deps.envAuth, deps.settings);
+      const account = auth?.kind === 'password' ? auth : null;
       return {
-        source: locked ? 'env' : saved === null ? 'none' : 'settings',
-        locked,
-        configured: locked || saved !== null,
-        username,
-        usernameMasked: username === null ? null : maskUsername(username),
-        fid: locked ? null : (saved?.fid ?? null),
+        source,
+        locked: source === 'env',
+        configured: auth !== null,
+        usernameMasked: account === null ? null : maskUsername(account.username),
+        fid: source === 'settings' ? (account?.fid ?? null) : null,
         path: deps.settings.path,
       };
     },

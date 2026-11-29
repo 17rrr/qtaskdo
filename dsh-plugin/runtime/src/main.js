@@ -133,20 +133,14 @@ function resolveCredentials(envAuth, settings) {
 function createSettingsApi(deps) {
     return {
         read() {
-            const locked = deps.envAuth !== null;
-            const saved = deps.settings.read().chaoxing;
-            const username = locked
-                ? deps.envAuth?.kind === 'password'
-                    ? deps.envAuth.username
-                    : null
-                : (saved?.username ?? null);
+            const { auth, source } = resolveCredentials(deps.envAuth, deps.settings);
+            const account = auth?.kind === 'password' ? auth : null;
             return {
-                source: locked ? 'env' : saved === null ? 'none' : 'settings',
-                locked,
-                configured: locked || saved !== null,
-                username,
-                usernameMasked: username === null ? null : maskUsername(username),
-                fid: locked ? null : (saved?.fid ?? null),
+                source,
+                locked: source === 'env',
+                configured: auth !== null,
+                usernameMasked: account === null ? null : maskUsername(account.username),
+                fid: source === 'settings' ? (account?.fid ?? null) : null,
                 path: deps.settings.path,
             };
         },

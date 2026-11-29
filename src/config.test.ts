@@ -106,6 +106,15 @@ test('学习通轮询间隔不能低于一分钟', () => {
   assert.ok(errors.some((e) => e.includes('CHAOXING_POLL_MS')));
 });
 
+test('轮询延迟卡在 Node 定时器范围内，过长间隔拒绝启动而不是退化为 1ms', () => {
+  assert.equal(loadConfig({ CHAOXING_POLL_MS: '2147483647' }).config?.chaoxing.pollMs, 2_147_483_647);
+  for (const value of ['2147483648', '2592000000']) {
+    const { config, errors } = loadConfig({ CHAOXING_POLL_MS: value });
+    assert.equal(config, null);
+    assert.ok(errors.some((error) => error.includes('CHAOXING_POLL_MS')));
+  }
+});
+
 test('学习通 Cookie 含控制字符时拒绝启动（防头注入）', () => {
   for (const cookie of ['UID=1\r\nX-Injected: 1', 'UID=1\u0000X-Injected: 1']) {
     const { config, errors } = loadConfig({ CHAOXING_COOKIE: cookie });

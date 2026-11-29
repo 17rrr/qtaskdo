@@ -1,19 +1,21 @@
 import { ChaoxingLoginError } from "./auth.js";
 import { parseHomeworkHtml } from "./parse.js";
 import { importChaoxingAssignments } from "./sync.js";
-function emptyResult(ok) {
-    return { ok, inserted: 0, updated: 0, skipped: 0, ignored: 0 };
-}
 export function createChaoxingPoller(options) {
     const now = options.now ?? (() => new Date());
     let timer = null;
+    let generation = 0;
     let running = null;
-    async function doTick() {
+    async function doTick(owner) {
+        if (owner !== generation)
+            return { status: 'cancelled' };
         try {
             const fetched = await options.client.fetchHomeworkHtml();
+            // 换账号或关闭时不等网络；旧响应不能再写库、更新登录状态或触发通知。
+            if (owner !== generation)
+                return { status: 'cancelled' };
             if (!fetched.ok) {
-                reportFetchError(fetched.error);
-                return emptyResult(false);
+                return fetchFailure(fetched.error);
             }
             const parsed = parseHomeworkHtml(fetched.html, {
                 now: now(),
@@ -22,7 +24,7 @@ export function createChaoxingPoller(options) {
             });
             if (!parsed.ok) {
                 options.onError?.(`学习通解析失败：${parsed.error.message}`);
-                return emptyResult(false);
+                return { status: 'failed', reason: 'parse' };
             }
             for (const warning of parsed.warnings)
                 options.onInfo?.(`学习通：${warning}`);
@@ -33,7 +35,7 @@ export function createChaoxingPoller(options) {
             });
             options.onInfo?.(`学习通：发现 ${String(parsed.assignments.length)} 条作业，新增 ${String(imported.inserted.length)}，更新 ${String(imported.updated.length)}，跳过 ${String(imported.skipped)}，忽略 ${String(imported.ignored)}`);
             const summary = {
-                ok: true,
+                status: 'success',
                 inserted: imported.inserted.length,
                 updated: imported.updated.length,
                 skipped: imported.skipped,
@@ -50,16 +52,17 @@ export function createChaoxingPoller(options) {
             return summary;
         }
         catch (error) {
+            if (owner !== generation)
+                return { status: 'cancelled' };
             if (error instanceof ChaoxingLoginError) {
-                reportFetchError(error);
-                return emptyResult(false);
+                return fetchFailure(error);
             }
             options.onError?.(`学习通同步异常：${messageOf(error)}`);
-            return emptyResult(false);
+            return { status: 'failed', reason: 'internal' };
         }
     }
     /** 把同步/登录失败同时喂给日志与登录状态两条通道。 */
-    function reportFetchError(error) {
+    function fetchFailure(error) {
         options.onError?.(`学习通同步失败：${error.message}`);
         const kind = error.kind;
         if (kind === 'auth' ||
@@ -68,17 +71,22 @@ export function createChaoxingPoller(options) {
             kind === 'http') {
             options.onLoginError?.(kind, error.message);
         }
+        return { status: 'failed', reason: kind === 'http' || kind === 'unknown' ? 'upstream' : kind };
     }
     const poller = {
         tick() {
-            if (running !== null)
-                return running;
-            const attempt = doTick().finally(() => {
-                if (running === attempt)
+            const owner = generation;
+            if (running?.generation === owner)
+                return running.result;
+            // 同一个客户端先让旧请求退场，但不让它的结果冒充新一轮同步。
+            const start = () => doTick(owner);
+            const work = running === null ? start() : running.result.then(start, start);
+            const result = work.finally(() => {
+                if (running?.result === result)
                     running = null;
             });
-            running = attempt;
-            return attempt;
+            running = { generation: owner, result };
+            return result;
         },
         start() {
             if (timer !== null)
@@ -91,6 +99,7 @@ export function createChaoxingPoller(options) {
             timer.unref();
         },
         stop() {
+            generation += 1;
             if (timer !== null) {
                 clearInterval(timer);
                 timer = null;

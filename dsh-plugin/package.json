@@ -1,6 +1,6 @@
 {
   "name": "qtaskdo-dsh-plugin",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": false,
   "description": "在 DSH 内查看学习通作业、取题交给 agent 作答，并把答案写回草稿或经人工确认提交。",
   "type": "module",
@@ -16,6 +16,7 @@
   },
   "files": [
     "index.js",
+    "host",
     "client.js",
     "cordis.patch.yml",
     "locale",
@@ -24,11 +25,11 @@
     "runtime"
   ],
   "scripts": {
-    "test": "node --test test/proxy.test.mjs",
+    "test": "node --test --test-concurrency=1 \"test/*.test.mjs\"",
     "prepare-runtime": "node scripts/prepare-runtime.mjs",
     "prepack": "node scripts/prepare-runtime.mjs",
     "pack:check": "npm pack --dry-run",
-    "install:local": "npm pack && dsh plugin --profile desktop add ./qtaskdo-dsh-plugin-0.3.0.tgz"
+    "pack:local": "npm pack"
   },
   "dsh": {
     "bundle": {

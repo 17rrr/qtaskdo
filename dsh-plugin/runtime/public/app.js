@@ -4,6 +4,7 @@
 // 一个本地单人面板不值得为此引入几百个依赖。用原生 ES 模块 + fetch 已经够。
 
 import { createAnswerPanel } from './answers.js';
+import { createAssignmentList } from './assignment-list.js';
 
 const STATUS_LABELS = { pending: '待办', done: '已完成', dismissed: '已忽略' };
 const PRIORITY_LABELS = { low: '低', normal: '普通', high: '高' };
@@ -57,10 +58,18 @@ const els = {
 
 const answerPanel = createAnswerPanel({ list: els.list, api, setStatus });
 
-/** 内存里的上次数据，用于渲染与避免不必要的重绘 */
-let assignments = [];
-/** 当前勾选的作业 id；批量操作只作用于这些 */
-const selected = new Set();
+const assignmentList = createAssignmentList({
+  readQuery: () => currentFilter().toString(),
+  readRows: async (query, signal) => (await api(`/api/assignments?${query}`, { signal })).assignments,
+  onQueryChange() {
+    els.list.setAttribute('aria-busy', 'true');
+    els.assignmentCount.textContent = '—';
+    renderSkeleton();
+    renderBatchBar();
+  },
+  onRows: renderAssignments,
+});
+const loadAssignments = assignmentList.load;
 /** 最近一次设置视图，用于决定是否显示首屏引导 */
 let settingsView = null;
 
@@ -214,7 +223,8 @@ function safeChaoxingUrl(raw) {
   }
 }
 
-function renderAssignments() {
+function renderAssignments(assignments) {
+  renderBatchBar();
   els.list.textContent = '';
   els.list.setAttribute('aria-busy', 'false');
   els.assignmentCount.textContent = String(assignments.length);
@@ -302,12 +312,11 @@ function renderAssignments() {
     node.querySelector('.act-edit').addEventListener('click', () => editAssignment(assignment));
     node.querySelector('.act-delete').addEventListener('click', () => deleteAssignment(assignment.id));
 
-    // 勾选框：批量操作只作用于勾选的作业。重绘后按 selected 恢复。
+    // 作业列表状态只接受当前可见的 ID。
     const checkbox = node.querySelector('.act-select');
-    checkbox.checked = selected.has(assignment.id);
+    checkbox.checked = assignmentList.isSelected(assignment.id);
     checkbox.addEventListener('change', () => {
-      if (checkbox.checked) selected.add(assignment.id);
-      else selected.delete(assignment.id);
+      assignmentList.setSelected(assignment.id, checkbox.checked);
       renderBatchBar();
     });
 
@@ -317,19 +326,13 @@ function renderAssignments() {
     fragment.append(node);
   }
   els.list.append(fragment);
-  renderBatchBar();
 }
 
 function renderBatchBar() {
-  // 列表重绘后可能有些 id 已经不在当前筛选结果里，先清掉这些残留。
-  const visible = new Set(assignments.map((a) => a.id));
-  for (const id of [...selected]) {
-    if (!visible.has(id)) selected.delete(id);
-  }
-
-  els.batchBar.hidden = selected.size === 0;
-  els.batchCount.textContent = `已选 ${String(selected.size)} 条`;
-  const busy = selected.size === 0;
+  const count = assignmentList.selectedIds().length;
+  els.batchBar.hidden = count === 0;
+  els.batchCount.textContent = `已选 ${String(count)} 条`;
+  const busy = count === 0;
   els.batchDone.disabled = busy;
   els.batchDismiss.disabled = busy;
   els.batchDelete.disabled = busy;
@@ -342,7 +345,7 @@ function renderBatchBar() {
  * 否则用户会以为作业从平台上消失了。
  */
 async function batchAction(action) {
-  const ids = [...selected];
+  const ids = assignmentList.selectedIds();
   if (ids.length === 0) return;
 
   if (action === 'delete') {
@@ -358,7 +361,7 @@ async function batchAction(action) {
       method: 'POST',
       body: JSON.stringify({ action, ids }),
     });
-    selected.clear();
+    for (const id of result.succeeded) assignmentList.setSelected(id, false);
     await loadAssignments();
     const failed = Array.isArray(result.failed) ? result.failed.length : 0;
     setStatus(
@@ -381,11 +384,8 @@ function currentFilter() {
   return params;
 }
 
-async function loadAssignments() {
-  const params = currentFilter();
-  const data = await api(`/api/assignments?${params.toString()}`);
-  assignments = data.assignments;
-  renderAssignments();
+function reloadFilter() {
+  void loadAssignments().catch((error) => setStatus(error.message, true));
 }
 
 async function loadStatus() {
@@ -491,12 +491,16 @@ async function syncNow() {
   els.syncNow.textContent = '同步中…';
   try {
     const summary = await api('/api/sync', { method: 'POST', body: '{}' });
+    if (summary?.ok !== true || (summary.status !== undefined && summary.status !== 'success')) {
+      setStatus('同步失败，没有完成本次同步。', true);
+      return;
+    }
     await refreshAll();
     setStatus(
       `同步完成：新增 ${String(summary.inserted)}，更新 ${String(summary.updated)}，跳过 ${String(summary.skipped)}`,
     );
   } catch (error) {
-    setStatus(error.message, true);
+    setStatus(error.message, error.code !== 'sync_cancelled');
   } finally {
     els.syncNow.disabled = false;
     els.syncNow.textContent = '立即同步';
@@ -606,20 +610,19 @@ els.batchDone.addEventListener('click', () => void batchAction('done'));
 els.batchDismiss.addEventListener('click', () => void batchAction('dismiss'));
 els.batchDelete.addEventListener('click', () => void batchAction('delete'));
 els.batchClear.addEventListener('click', () => {
-  selected.clear();
+  assignmentList.clearSelection();
   for (const box of els.list.querySelectorAll('.act-select')) box.checked = false;
   renderBatchBar();
 });
-els.filterStatus.addEventListener('change', () => void loadAssignments());
+els.filterStatus.addEventListener('change', reloadFilter);
 
 let keywordTimer = null;
 els.filterKeyword.addEventListener('input', () => {
   if (keywordTimer !== null) clearTimeout(keywordTimer);
-  keywordTimer = setTimeout(() => void loadAssignments(), 250);
+  keywordTimer = setTimeout(reloadFilter, 250);
 });
 
 void (async () => {
-  renderSkeleton();
   try {
     await refreshAll();
   } catch (error) {

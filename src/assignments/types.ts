@@ -1,32 +1,17 @@
-/** 作业题目的领域类型。 */
+import type { AssignmentQuestion } from '../questions.ts';
 
-export type QuestionType =
-  | 'single_choice'
-  | 'multiple_choice'
-  | 'true_false'
-  | 'fill_blank'
-  | 'short_answer'
-  | 'unknown';
+/**
+ * 取题编排的结果类型。
+ *
+ * 题目本身的形状在 `src/questions.ts`；这里保留 re-export，避免调用方
+ * 为了一个类型同时 import 两个模块。
+ */
 
-export interface QuestionOption {
-  /** A/B/C/D... */
-  label: string;
-  text: string;
-}
-
-export interface AssignmentQuestion {
-  /** 作业内稳定标识；用于把答案对回题目 */
-  externalId: string;
-  /** 1-based 展示序号 */
-  index: number;
-  type: QuestionType;
-  /** 服务端给出的原始题型文案，如「单选题」；没有则为 null */
-  typeLabel: string | null;
-  stem: string;
-  options: QuestionOption[];
-  /** 题目里的图片地址；文本 agent 读不到时只作为提示 */
-  images: string[];
-}
+export type {
+  AssignmentQuestion,
+  QuestionOption,
+  QuestionType,
+} from '../questions.ts';
 
 export type AssignmentAnswerErrorCode = 'missing_target' | 'fetch' | 'parse' | 'busy';
 

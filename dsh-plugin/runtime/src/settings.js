@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 const FILE_NAME = 'settings.json';
@@ -71,18 +72,31 @@ export function createSettingsStore(dataDir) {
         write(next) {
             mkdirSync(dataDir, { recursive: true });
             const body = JSON.stringify({ chaoxing: next.chaoxing === null ? null : { ...next.chaoxing } }, null, 2);
-            // 先写临时文件再 rename：避免进程中途退出留下半个 JSON。
-            const temp = `${path}.tmp`;
-            writeFileSync(temp, `${body}\n`, { mode: 0o600 });
-            renameSync(temp, path);
-            restrictPermissions(path);
+            // 多个进程可共用数据目录：只替换最终文件，不复用或清理别人的临时文件。
+            const temp = `${path}.${randomUUID()}.tmp`;
+            const fd = openSync(temp, 'wx', 0o600);
+            try {
+                try {
+                    restrictPermissions(temp);
+                    writeFileSync(fd, `${body}\n`);
+                }
+                finally {
+                    closeSync(fd);
+                }
+                renameSync(temp, path);
+            }
+            catch (error) {
+                rmSync(temp, { force: true });
+                throw error;
+            }
         },
     };
 }
 /** 面板展示用：只露账号首尾，绝不返回密码。 */
 export function maskUsername(username) {
     const trimmed = username.trim();
-    if (trimmed.length <= 4)
+    // 首尾各保留三位时，六位及以下的账号会全部暴露。
+    if (trimmed.length <= 6)
         return '*'.repeat(trimmed.length);
     const head = trimmed.slice(0, 3);
     const tail = trimmed.slice(-3);

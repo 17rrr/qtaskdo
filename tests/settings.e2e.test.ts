@@ -66,14 +66,11 @@ test('没有学习通凭据也能启动，面板里填账号后立刻同步出�
     assert.equal(statusBefore.credentialSource, 'none');
     assert.equal(statusBefore.login.kind, 'unconfigured');
 
-    const settingsBefore = (await (await fetch(`${base}/api/settings`)).json()) as {
-      configured: boolean;
-      locked: boolean;
-      username: string | null;
-    };
-    assert.equal(settingsBefore.configured, false);
-    assert.equal(settingsBefore.locked, false);
-    assert.equal(settingsBefore.username, null);
+    const settingsPath = join(server.dataDir, 'settings.json');
+    const settingsBefore = await (await fetch(`${base}/api/settings`)).json();
+    assert.deepEqual(settingsBefore, {
+      source: 'none', locked: false, configured: false, usernameMasked: null, fid: null, path: settingsPath,
+    });
 
     // 2. 未配置时同步应明确拒绝，而不是报一个看不懂的上游错误
     const syncWithoutCreds = await fetch(`${base}/api/sync`, {
@@ -87,18 +84,15 @@ test('没有学习通凭据也能启动，面板里填账号后立刻同步出�
     const saved = await fetch(`${base}/api/settings`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username: 'student', password: 'secret', fid: null }),
+      body: JSON.stringify({ username: 'student', password: 'secret', fid: '503' }),
     });
     assert.equal(saved.status, 200);
-    const savedBody = (await saved.json()) as {
-      ok: boolean;
-      settings: { configured: boolean; source: string; usernameMasked: string };
+    const publicView = {
+      source: 'settings', locked: false, configured: true,
+      usernameMasked: 'stu***ent', fid: '503', path: settingsPath,
     };
-    assert.equal(savedBody.ok, true);
-    assert.equal(savedBody.settings.source, 'settings');
-    assert.equal(savedBody.settings.configured, true);
-    // 响应里绝不能出现明文密码或完整账号
-    assert.doesNotMatch(JSON.stringify(savedBody), /secret/);
+    assert.deepEqual(await saved.json(), { ok: true, settings: publicView });
+    assert.deepEqual(await (await fetch(`${base}/api/settings`)).json(), publicView);
 
     // 4. 凭据落到 data/settings.json，权限收紧，内容不含日志痕迹
     const file = join(server.dataDir, 'settings.json');
@@ -133,7 +127,8 @@ test('没有学习通凭据也能启动，面板里填账号后立刻同步出�
       body: '{}',
     });
     assert.equal(sync.status, 200);
-    const summary = (await sync.json()) as { ok: boolean; inserted: number; updated: number };
+    const summary = (await sync.json()) as { status: string; ok: boolean; inserted: number; updated: number };
+    assert.equal(summary.status, 'success');
     assert.equal(summary.ok, true);
     assert.equal(summary.inserted, 0, '第二轮同步不应重复入库');
   } finally {
@@ -153,15 +148,11 @@ test('.env 里已有账号时面板只读，不允许覆盖', async () => {
     await waitForOutput(server, (out) => out.includes('面板已就绪'), 8000);
     const base = `http://127.0.0.1:${String(server.port)}`;
 
-    const view = (await (await fetch(`${base}/api/settings`)).json()) as {
-      source: string;
-      locked: boolean;
-      usernameMasked: string | null;
-    };
-    assert.equal(view.source, 'env');
-    assert.equal(view.locked, true);
-    // 'env-user' 8 位：留首 3 尾 3，中间补足 3 个星号
-    assert.equal(view.usernameMasked, 'env***ser');
+    const view = await (await fetch(`${base}/api/settings`)).json();
+    assert.deepEqual(view, {
+      source: 'env', locked: true, configured: true, usernameMasked: 'env***ser',
+      fid: null, path: join(server.dataDir, 'settings.json'),
+    });
 
     const attempt = await fetch(`${base}/api/settings`, {
       method: 'PUT',
@@ -175,6 +166,30 @@ test('.env 里已有账号时面板只读，不允许覆盖', async () => {
 
     // 面板不能覆盖，就不该在磁盘上留下 settings.json
     assert.equal(existsSync(join(server.dataDir, 'settings.json')), false);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('Cookie 登录没有可展示的账号，GET 设置视图也不返回 Cookie', async () => {
+  const server = await startServer({ CHAOXING_COOKIE: 'UID=fixture-uid; fid=503' });
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.port}/api/settings`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      source: 'env', locked: true, configured: true, usernameMasked: null,
+      fid: null, path: join(server.dataDir, 'settings.json'),
+    });
+  } finally {
+    await server.stop();
+  }
+});
+
+test('测试服务拒绝非回环学习通地址，且清理可以重复等待', async () => {
+  await assert.rejects(startServer({ CHAOXING_LOGIN_BASE_URL: 'https://example.invalid' }), /本机夹具/);
+  const server = await startServer();
+  try {
+    await Promise.all([server.stop(), server.stop()]);
   } finally {
     await server.stop();
   }

@@ -7,6 +7,7 @@ import {
   extractDoHomeworkUrls,
   parseHomeworkSession,
   parsePhoneQuestion,
+  previewPhoneQuestion,
 } from './homework-page.ts';
 
 const SESSION_INPUTS = `
@@ -126,6 +127,39 @@ test('填空题把每个空映射到 answer{qid}{slot}', () => {
   assert.equal(form.tempSave, 'true');
   assert.equal(form.answerq21, '甲');
   assert.equal(form.answerq22, '乙');
+});
+
+test('预览区分候选值和已存的选项，并用本页的可见字母展示答案', () => {
+  const page = `<input id="questionId" value="q1"><input name="typeq1" value="1">
+    <div class="workWrap">请选择两个城市。</div>
+    <span class="choose check" data="answersq1" orichoice="10" aria-label="选项A.上海">A</span>
+    <span class="choose check" data="answersq1" orichoice="20">B</span><div class="centerSpan workWrap">北京</div>
+    <input type="checkbox" name="answersq1" value="10" aria-checked="false">
+    <input type="hidden" name="answersq1" value="10,20">`;
+  const preview = previewPhoneQuestion(parsePhoneQuestion(page));
+  assert.equal(preview.stem, '请选择两个城市。');
+  assert.deepEqual(preview.options, [{ label: 'A', text: '上海' }, { label: 'B', text: '北京' }]);
+  assert.deepEqual(preview.answers, ['A,B']);
+  assert.deepEqual(previewPhoneQuestion(parsePhoneQuestion(page.replace('value="10,20"', 'value=""'))).answers, []);
+  assert.deepEqual(previewPhoneQuestion(parsePhoneQuestion(SINGLE_PAGE)).answers, []);
+});
+
+test('预览保留每个填空的位置，并将判断题的平台值显示为对错', () => {
+  const fields = `<input id="questionId" value="q2"><input name="typeq2" value="2">
+    <input id="blankNumq2" value="1,2,3"><textarea name="answerq21">甲 &amp; 乙</textarea>
+    <textarea name="answerq23">丙</textarea>`;
+  assert.deepEqual(previewPhoneQuestion(parsePhoneQuestion(fields)).answers, ['甲 & 乙', '', '丙']);
+  const judgment = `<input id="questionId" value="q3"><input name="typeq3" value="3">
+    <input type="radio" name="answerq3" value="true"><input type="radio" name="answerq3" value="false" checked>`;
+  assert.deepEqual(previewPhoneQuestion(parsePhoneQuestion(judgment)).answers, ['错']);
+});
+
+test('文本草稿保留字面尖括号与富文本段落', () => {
+  const preview = (text: string) => previewPhoneQuestion(parsePhoneQuestion(
+    `<input id="questionId" value="q4"><textarea name="answerq4">${text}</textarea>`,
+  )).answers;
+  assert.deepEqual(preview('List&lt;T&gt;'), ['List<T>']);
+  assert.deepEqual(preview('&lt;p&gt;第一段&lt;/p&gt;&lt;p&gt;第二段&lt;/p&gt;'), ['第一段\n第二段']);
 });
 
 test('doHomeWork / draft save 地址带正确参数，且草稿地址只含 tempSave=true', () => {

@@ -8,6 +8,8 @@ const DEFAULT_CHAOXING_LOGIN_BASE_URL = 'https://passport2.chaoxing.com';
 const DEFAULT_CHAOXING_POLL_MS = 30 * 60 * 1000;
 /** 学习通有风控，轮询不能太快；一分钟是硬下限。 */
 const MIN_CHAOXING_POLL_MS = 60 * 1000;
+/** Node 对更大的 setInterval 延迟会改用 1ms，而不是按上限截断。 */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 function isLoopbackHost(hostname) {
     // URL.hostname 对 IPv6 会保留方括号（如 [::1]），比较前去掉。
     const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
@@ -15,26 +17,13 @@ function isLoopbackHost(hostname) {
 }
 export function loadConfig(env) {
     const errors = [];
-    const port = (key, fallback) => {
+    const integerInRange = (key, fallback, min, max) => {
         const raw = env[key];
         if (raw === undefined || raw.trim() === '')
             return fallback;
         const n = Number(raw);
-        // 0 表示由操作系统分配端口（测试用），其余必须在合法端口范围内。
-        if (!Number.isInteger(n) || n < 0 || n > 65535) {
-            errors.push(`配置 ${key} 必须是 0-65535 之间的整数，当前为 "${raw}"`);
-            return fallback;
-        }
-        return n;
-    };
-    /** 正整数配置项。min 为下界（含）。 */
-    const positiveInt = (key, fallback, min) => {
-        const raw = env[key];
-        if (raw === undefined || raw.trim() === '')
-            return fallback;
-        const n = Number(raw);
-        if (!Number.isInteger(n) || n < min) {
-            errors.push(`配置 ${key} 必须是不小于 ${min} 的整数，当前为 "${raw}"`);
+        if (!Number.isInteger(n) || n < min || n > max) {
+            errors.push(`配置 ${key} 必须是 ${min}-${max} 之间的整数，当前为 "${raw}"`);
             return fallback;
         }
         return n;
@@ -81,7 +70,7 @@ export function loadConfig(env) {
             return raw.replace(/\/+$/, '');
         }
     };
-    const httpPort = port('HTTP_PORT', DEFAULT_HTTP_PORT);
+    const httpPort = integerInRange('HTTP_PORT', DEFAULT_HTTP_PORT, 0, 65535);
     // 面板默认只监听回环地址：不配置就绝不暴露到局域网。
     const httpHost = optional('HTTP_HOST') ?? DEFAULT_HTTP_HOST;
     // 外网访问必须显式设口令，否则任何人都能改你的作业。
@@ -107,7 +96,7 @@ export function loadConfig(env) {
         errors.push('配置 CHAOXING_PASSWORD 不能只包含空白字符');
     }
     // 连接参数与凭据分开：面板里保存的凭据也要用同一套基址与轮询间隔。
-    const chaoxingPollMs = positiveInt('CHAOXING_POLL_MS', DEFAULT_CHAOXING_POLL_MS, MIN_CHAOXING_POLL_MS);
+    const chaoxingPollMs = integerInRange('CHAOXING_POLL_MS', DEFAULT_CHAOXING_POLL_MS, MIN_CHAOXING_POLL_MS, MAX_TIMER_DELAY_MS);
     const chaoxingBaseUrl = httpBaseUrl('CHAOXING_BASE_URL', optional('CHAOXING_BASE_URL') ?? DEFAULT_CHAOXING_BASE_URL);
     const loginBaseUrl = httpBaseUrl('CHAOXING_LOGIN_BASE_URL', optional('CHAOXING_LOGIN_BASE_URL') ?? DEFAULT_CHAOXING_LOGIN_BASE_URL);
     let auth = null;

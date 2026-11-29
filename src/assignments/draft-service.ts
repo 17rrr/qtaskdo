@@ -1,4 +1,5 @@
 import type { Assignment } from '../domain.ts';
+import type { DraftPreviewQuestion } from '../questions.ts';
 import type {
   ChaoxingDraftClient,
   ChaoxingDraftResult,
@@ -8,8 +9,8 @@ import {
   normalizeSubmissionAnswers,
   type SubmissionAnswer,
 } from './submission-answers.ts';
-import { createSubmissionLock, type SubmissionLock } from './submission-lock.ts';
-import { buildSubmissionTarget } from './service.ts';
+import { createSubmissionLock, SUBMISSION_BUSY, type SubmissionLock } from './submission-lock.ts';
+import { planAssignmentWrites } from './action-policy.ts';
 
 /**
  * 「人工确认后保存到学习通草稿」的编排层。
@@ -39,7 +40,12 @@ export type DraftSubmissionResult =
     }
   | { ok: false; code: DraftSubmissionErrorCode; message: string };
 
+export type DraftPreviewResult =
+  | { ok: true; questions: DraftPreviewQuestion[] }
+  | { ok: false; code: 'not_pending' | 'missing_target' | 'busy' | 'upstream'; message: string };
+
 export interface DraftSubmissionService {
+  preview(assignment: Assignment): Promise<DraftPreviewResult>;
   save(assignment: Assignment, answers: DraftSubmissionAnswer[]): Promise<DraftSubmissionResult>;
 }
 
@@ -55,43 +61,34 @@ export function createDraftSubmissionService(
   const lock = options.lock ?? createSubmissionLock();
 
   return {
-    async save(assignment, answers): Promise<DraftSubmissionResult> {
-      if (assignment.status !== 'pending') {
-        return {
-          ok: false,
-          code: 'not_savable',
-          message: '只有待办状态的作业可以保存草稿；已完成/已忽略的作业请到学习通网页处理',
-        };
+    async preview(assignment): Promise<DraftPreviewResult> {
+      const plan = planAssignmentWrites(assignment).draft;
+      if (!plan.allowed) {
+        return plan.code === 'not_savable'
+          ? { ok: false, code: 'not_pending', message: '只有待办作业可以预览未提交的草稿' }
+          : { ok: false, code: 'missing_target', message: '缺少作业标识、课程或链接，无法读取学习通草稿' };
       }
+      if (!lock.tryAcquire(assignment.id)) return SUBMISSION_BUSY;
+      try {
+        const result = await options.draftClient.preview(plan.target);
+        return result.ok ? result : { ok: false, code: 'upstream', message: result.error.message };
+      } finally {
+        lock.release(assignment.id);
+      }
+    },
 
-      // taskrefId 作业没有 workId；草稿客户端需要的是收件箱入口 ID。
-      const target = buildSubmissionTarget(assignment);
-      if (target === null || assignment.url === null) {
-        return {
-          ok: false,
-          code: 'missing_target',
-          message: '这条作业缺少 workId / courseId / 作业链接，无法保存草稿',
-        };
-      }
+    async save(assignment, answers): Promise<DraftSubmissionResult> {
+      const plan = planAssignmentWrites(assignment).draft;
+      if (!plan.allowed) return { ok: false, code: plan.code, message: plan.message };
 
       const cleaned = normalizeSubmissionAnswers(answers, '保存');
       if (!cleaned.ok) {
         return { ok: false, code: cleaned.code, message: cleaned.message };
       }
 
-      if (!lock.tryAcquire(assignment.id)) {
-        return { ok: false, code: 'busy', message: '正在保存草稿或提交，请稍候再试' };
-      }
+      if (!lock.tryAcquire(assignment.id)) return SUBMISSION_BUSY;
       try {
-        const result = await options.draftClient.save(
-          {
-            workId: target.workId,
-            courseId: target.courseId,
-            classId: target.classId,
-            entryUrl: assignment.url,
-          },
-          cleaned.answers,
-        );
+        const result = await options.draftClient.save(plan.target, cleaned.answers);
         if (!result.ok) {
           return { ok: false, code: 'upstream', message: result.error.message };
         }

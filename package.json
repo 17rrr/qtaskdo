@@ -9,12 +9,18 @@
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env src/main.ts",
-    "test": "node --test",
-    "typecheck": "tsc --noEmit"
+    "test": "node --test \"src/**/*.test.ts\" \"tests/*.test.ts\" \"tests/*.test.mjs\"",
+    "test:unit": "node --test \"src/**/*.test.ts\"",
+    "test:e2e": "node --test \"tests/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "arch": "depcruise src public dsh-plugin/index.js dsh-plugin/client.js dsh-plugin/host --config .dependency-cruiser.cjs",
+    "check:runtime": "node dsh-plugin/scripts/prepare-runtime.mjs --check",
+    "check": "npm run typecheck && npm run arch && npm test && npm run check:runtime"
   },
   "devDependencies": {
     "@deepseek-ai/schemastery": "^3.18.5",
     "@types/node": "^24.0.0",
+    "dependency-cruiser": "^18.8.0",
     "typescript": "^5.6.0"
   }
 }

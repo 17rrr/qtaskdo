@@ -178,7 +178,34 @@ test('学习通返回失败状态时透出服务端消息', async () => {
     ],
   );
   assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.error.message, '作业已截止');
+  if (!result.ok) {
+    assert.equal(result.error.kind, 'http', '明确拒绝不是提交结果未知');
+    assert.equal(result.error.message, '作业已截止');
+  }
+});
+
+test('正式提交收到 HTTP 200 但无明确回执时结果未知，不能提示直接重试', async () => {
+  const unconfirmed = ['', '<html>正在处理</html>', '{"status":', '{"stuStatus":3}', '{"status":"processing"}'];
+  for (const body of unconfirmed) {
+    const { calls, fetchImpl } = harness(PAGE_HTML, body);
+    const client = createChaoxingSubmitClient({
+      baseUrl: BASE, session: createCookieSession('UID=1'), inbox: okInbox(), fetchImpl,
+    });
+    const result = await client.submit(
+      { workId: '42', courseId: '7' },
+      [
+        { questionId: 'questionq1', index: 1, answer: 'B' },
+        { questionId: 'questionq2', index: 2, answer: 'hello' },
+      ],
+    );
+    assert.equal(result.ok, false);
+    if (!result.ok) {
+      assert.equal(result.error.kind, 'unknown', body);
+      assert.match(result.error.message, /网页确认/);
+      assert.match(result.error.message, /不要直接重试/);
+    }
+    assert.equal(calls.filter((call) => call.method === 'POST').length, 1);
+  }
 });
 
 test('提交地址不是 addStudentWorkNewWeb 时拒绝', async () => {

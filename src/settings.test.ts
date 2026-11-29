@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSettingsStore, maskUsername } from './settings.ts';
@@ -38,7 +38,7 @@ test('写入后能读回账号、密码与 fid', () => {
   });
 });
 
-test('写入是原子替换：不留 .tmp 残file', () => {
+test('写入是原子替换：不留临时文件', () => {
   withTempDir((dir) => {
     const store = createSettingsStore(dir);
     store.write({ chaoxing: { username: 'u', password: 'p', fid: null } });
@@ -49,6 +49,23 @@ test('写入是原子替换：不留 .tmp 残file', () => {
     assert.doesNotMatch(text, /"u"/);
     // 临时文件应已被 rename 掉
     assert.throws(() => statSync(join(dir, 'settings.json.tmp')));
+  });
+});
+
+test('另一个写入者的临时文件不被覆盖，失败也不留带凭据的临时文件', () => {
+  withTempDir((dir) => {
+    const store = createSettingsStore(dir);
+    const other = join(dir, 'settings.json.tmp');
+    writeFileSync(other, 'another writer');
+    store.write({ chaoxing: null });
+    assert.equal(readFileSync(other, 'utf8'), 'another writer');
+    assert.deepEqual(readdirSync(dir).sort(), ['settings.json', 'settings.json.tmp']);
+
+    rmSync(store.path);
+    mkdirSync(store.path); // 阻止 rename，就像目标被占用或无法替换。
+    assert.throws(() => store.write({ chaoxing: { username: 'fixture', password: 'test-only', fid: null } }));
+    assert.deepEqual(readdirSync(dir).sort(), ['settings.json', 'settings.json.tmp']);
+    assert.ok(statSync(store.path).isDirectory());
   });
 });
 
@@ -96,6 +113,8 @@ test('写入 null 等于清空', () => {
 test('账号脱敏只露首尾，短账号全遮', () => {
   // 11 位：留首 3 尾 3，中间至少 3 个星号
   assert.equal(maskUsername('12345678901'), '123*****901');
+  assert.equal(maskUsername('abcdef'), '******');
+  assert.equal(maskUsername('abcde'), '*****');
   assert.equal(maskUsername('abcd'), '****');
   assert.equal(maskUsername('abc'), '***');
   // 中间段不能泄露完整账号

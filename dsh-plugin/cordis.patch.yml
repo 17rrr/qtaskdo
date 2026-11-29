@@ -18,7 +18,6 @@
         baseUrl: 'http://127.0.0.1:8787'
         autoStart: true
         requestTimeoutMs: 120000
-        httpPassword: ''
         # 作业会话默认用 DSH 默认预设（工具齐全）。不要收紧：
         # 实验作业需要真的操作电脑（跑脚本、处理文件），砍掉工具会废掉那类作业。
         agentPreset: ''

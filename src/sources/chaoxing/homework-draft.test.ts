@@ -145,6 +145,29 @@ test('保存单选与填空草稿：只 POST tempSave=true，不提交', async (
   assert.match(q2Post.body, /answerq22=/);
 });
 
+test('手机草稿预览逐页读取，题页缺失、跳号时不返回残缺的题单', async () => {
+  const target = { workId: '42', courseId: '7', classId: '8', entryUrl: 'https://mooc1.chaoxing.com/task?workId=42' };
+  for (const second of [Q2, '<html>页面异常</html>', Q2.replace('id="index" value="1"', 'id="index" value="3"')]) {
+    const { calls, fetchImpl } = harness();
+    const client = createChaoxingDraftClient({
+      baseUrl: 'https://mooc1.chaoxing.com', session: createCookieSession('UID=1'),
+      async fetchImpl(input, init) {
+        const response = await fetchImpl(input, init);
+        return new URL(String(input)).searchParams.get('index') === '1' ? new Response(second) : response;
+      },
+    });
+    const result = await client.preview(target);
+    assert.ok(calls.every((call) => call.method === 'GET'));
+    if (second === Q2) {
+      assert.ok(result.ok);
+      assert.deepEqual(result.questions.map(({ index, answers }) => [index, answers]), [[1, []], [2, ['', '']]]);
+      assert.doesNotMatch(JSON.stringify(result), /enc-1|cpi-1|workRelationAnswerId/);
+    } else {
+      assert.equal(result.ok, false);
+    }
+  }
+});
+
 test('简答题拒绝草稿保存，不发出 POST', async () => {
   const calls: Call[] = [];
   const q4 = questionPage({

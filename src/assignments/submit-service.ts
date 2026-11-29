@@ -5,8 +5,8 @@ import {
   normalizeSubmissionAnswers,
   type SubmissionAnswer,
 } from './submission-answers.ts';
-import { createSubmissionLock, type SubmissionLock } from './submission-lock.ts';
-import { buildSubmissionTarget } from './service.ts';
+import { createSubmissionLock, SUBMISSION_BUSY, type SubmissionLock } from './submission-lock.ts';
+import { planAssignmentWrites } from './action-policy.ts';
 
 /**
  * 「人工确认后正式提交学习通作业」的编排层。
@@ -66,35 +66,17 @@ export function createSubmitSubmissionService(
 
   return {
     async submit(assignment, answers): Promise<SubmitSubmissionResult> {
-      // 学习通允许多次提交；done 只代表上一次提交成功，不能因此禁止再次提交。
-      // dismissed 是用户明确忽略，才拒绝。
-      if (assignment.status === 'dismissed') {
-        return {
-          ok: false,
-          code: 'not_submittable',
-          message: '已忽略的作业不能正式提交；如需提交请先把作业恢复为待办状态',
-        };
-      }
-
-      const target = buildSubmissionTarget(assignment);
-      if (target === null || assignment.url === null) {
-        return {
-          ok: false,
-          code: 'missing_target',
-          message: '这条作业缺少 workId / courseId / 作业链接，无法正式提交',
-        };
-      }
+      const plan = planAssignmentWrites(assignment).submit;
+      if (!plan.allowed) return { ok: false, code: plan.code, message: plan.message };
 
       const cleaned = normalizeSubmissionAnswers(answers, '提交');
       if (!cleaned.ok) {
         return { ok: false, code: cleaned.code, message: cleaned.message };
       }
 
-      if (!lock.tryAcquire(assignment.id)) {
-        return { ok: false, code: 'busy', message: '正在保存草稿或提交，请稍候再试' };
-      }
+      if (!lock.tryAcquire(assignment.id)) return SUBMISSION_BUSY;
       try {
-        const result = await options.submitClient.submit(target, cleaned.answers);
+        const result = await options.submitClient.submit(plan.target, cleaned.answers);
         if (!result.ok) {
           if (result.issues !== undefined) {
             return {

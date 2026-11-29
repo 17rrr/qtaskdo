@@ -6,7 +6,7 @@ import type {
   ChaoxingQuestionClient,
   ChaoxingQuestionTarget,
 } from '../sources/chaoxing/question-client.ts';
-import { buildQuestionTarget, createAssignmentQuestionService } from './service.ts';
+import { createAssignmentQuestionService } from './service.ts';
 
 const HTML = `
   <div class="TiMu" data-question-id="q1">
@@ -67,40 +67,6 @@ function desktopClient(
     },
   };
 }
-
-test('从作业还原 workId/courseId/classId，workId 可从链接兜底', () => {
-  assert.deepEqual(buildQuestionTarget(assignment()), {
-    workId: '42',
-    courseId: '7',
-    classId: '8',
-    referer:
-      'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=7&classId=8&workId=42',
-  });
-
-  const fromUrl = buildQuestionTarget(
-    assignment({
-      externalId: 'not-a-number',
-      url:
-        'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?workId=99&courseId=7&clazzId=10',
-    }),
-  );
-  assert.equal(fromUrl?.workId, '99');
-  assert.equal(fromUrl?.classId, '10');
-
-  // taskrefId 不是 workId，不能拿它去查题目
-  assert.equal(
-    buildQuestionTarget(
-      assignment({
-        externalId: '100',
-        url:
-          'https://mooc1.chaoxing.com/mooc-ans/mtaskmsgspecial?taskrefId=100&courseId=7',
-      }),
-    ),
-    null,
-  );
-
-  assert.equal(buildQuestionTarget(assignment({ courseId: null })), null);
-});
 
 test('取题返回题目与警告，不调用任何模型', async () => {
   const { client, targets } = questionClient({ ok: true, html: HTML, url: 'u' });
@@ -225,4 +191,22 @@ test('没有电脑端题目源时 taskrefId 作业返回 missing_target', async 
   );
   assert.equal(result.ok, false);
   if (!result.ok) assert.equal(result.code, 'missing_target');
+});
+
+test('入库后的小写 taskrefid 走收件箱，不能拿该 ID 直接查询题目', async () => {
+  const mobile = questionClient({ ok: true, html: HTML, url: 'mobile' });
+  const desktop = desktopClient({ ok: true, html: HTML, url: 'desktop' });
+  const service = createAssignmentQuestionService({
+    questionClient: mobile.client,
+    desktopQuestionClient: desktop.client,
+    baseUrl: 'https://mooc1.chaoxing.com',
+  });
+  const result = await service.questions(assignment({
+    externalId: '100',
+    url: 'https://mooc1.chaoxing.com/mooc-ans/android/mtaskmsgspecial?taskrefid=100',
+  }));
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(mobile.targets, []);
+  assert.deepEqual(desktop.workIds, ['100']);
 });
